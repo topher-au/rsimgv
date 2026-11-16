@@ -2,7 +2,8 @@
 #   flatpak-builder --user --install --force-clean build-flatpak packaging/flatpak/au.topher.rsimgv.yml
 #
 # The GNOME 50 runtime provides GTK 4.22 and libadwaita 1.9. mpv and OpenCV are built here. Python plugin
-# support is left out, and the build downloads crates, so this manifest is for GitHub releases, not Flathub.
+# Python plugins run on the runtime's CPython and PyGObject. The build downloads crates, so this manifest is for
+# GitHub releases, not Flathub.
 app-id: au.topher.rsimgv
 runtime: org.gnome.Platform
 runtime-version: '50'
@@ -18,6 +19,7 @@ finish-args:
   - --device=dri
   - --socket=pulseaudio
   - --filesystem=host
+  - --share=network
 build-options:
   append-path: /usr/lib/sdk/rust-stable/bin:/usr/lib/sdk/llvm20/bin
   prepend-ld-library-path: /usr/lib/sdk/llvm20/lib
@@ -104,7 +106,7 @@ modules:
   - name: rsimgv
     buildsystem: meson
     config-opts:
-      - -Dpython=disabled
+      - -Dpython=enabled
     sources:
       - type: dir
         path: ../..
