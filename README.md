@@ -16,8 +16,8 @@ Written in Rust with GTK 4 and libadwaita.
 [![Status](https://img.shields.io/badge/Status-WIP-bf8700?style=for-the-badge&labelColor=24292f)](https://www.repostatus.org/#wip)
 
 [![Rust](https://img.shields.io/badge/Rust-stable-b7410e?style=for-the-badge&logo=rust&logoColor=white&labelColor=24292f)](https://www.rust-lang.org)
-[![GTK](https://img.shields.io/badge/GTK-4.22%2B-4a86cf?style=for-the-badge&logo=gtk&logoColor=white&labelColor=24292f)](https://www.gtk.org)
-[![libadwaita](https://img.shields.io/badge/libadwaita-1.9%2B-3584e4?style=for-the-badge&logo=gnome&logoColor=white&labelColor=24292f)](https://gnome.pages.gitlab.gnome.org/libadwaita/)
+[![GTK](https://img.shields.io/badge/GTK-4.14%2B-4a86cf?style=for-the-badge&logo=gtk&logoColor=white&labelColor=24292f)](https://www.gtk.org)
+[![libadwaita](https://img.shields.io/badge/libadwaita-1.6%2B-3584e4?style=for-the-badge&logo=gnome&logoColor=white&labelColor=24292f)](https://gnome.pages.gitlab.gnome.org/libadwaita/)
 [![Linux](https://img.shields.io/badge/Linux-platform-fcc624?style=for-the-badge&logo=linux&logoColor=black&labelColor=24292f)](https://www.kernel.org)
 </div>
 
@@ -101,7 +101,7 @@ Build-time requirements:
 - Rust (stable) with `cargo`
 - A C compiler and `pkg-config`
 - Meson 1.2 or newer, and Ninja
-- GTK 4.22 or newer (`gtk4`) and libadwaita 1.9 or newer (`libadwaita-1`)
+- GTK 4.14 or newer (`gtk4`) and libadwaita 1.6 or newer (`libadwaita-1`)
 - libmpv (`mpv`) and OpenCV 4.5 or newer (`opencv`), with Clang (`clang`) for the OpenCV bindings
 - `sassc`, to compile the stylesheets
 - `glib-compile-resources` and `glib-compile-schemas` (part of GLib)
