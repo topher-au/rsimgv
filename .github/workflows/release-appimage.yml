@@ -14,7 +14,8 @@ jobs:
       - name: Install build dependencies
         run: |
           pacman -Syu --noconfirm base-devel git cargo clang meson ninja sassc pkgconf wget file patchelf \
-            desktop-file-utils squashfs-tools gtk4 libadwaita mpv opencv glib2 librsvg
+            desktop-file-utils squashfs-tools gtk4 libadwaita mpv opencv glib2 librsvg \
+            openssl-3 libffi sqlite xz zlib bzip2 expat gobject-introspection cairo curl
       - uses: actions/checkout@v4
         with:
           submodules: recursive
@@ -24,6 +25,7 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             build-appimage/build
+            build-appimage/python
           key: appimage-${{ hashFiles('Cargo.lock', 'third_party/open-svpflow/Cargo.lock') }}
           restore-keys: appimage-
       - run: packaging/appimage/build.sh dist

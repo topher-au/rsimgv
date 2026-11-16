@@ -2,12 +2,13 @@
 # Builds rsimgv-VERSION-x86_64.AppImage. Run it inside an Arch Linux environment (CI uses the archlinux
 # container), as the build needs GTK >= 4.22 and libadwaita >= 1.9, which only current distributions ship.
 # The AppImage bundles GTK, libadwaita, mpv and OpenCV, but not glibc, so it runs only on systems whose
-# glibc is as new as the build environment's. Python plugin support is left out, as it would bundle CPython.
+# glibc is as new as the build environment's. Python plugins run on a CPython that is built here (see
+# build-python.sh) and bundled with PyGObject and the GObject typelibs, so the AppImage needs no Python on the host.
 #
 #   packaging/appimage/build.sh [OUTPUT_DIR]     default: dist
 #
 # Needs: base-devel, cargo, clang, meson, ninja, sassc, gtk4, libadwaita, mpv, opencv, wget, file, patchelf,
-# desktop-file-utils, squashfs-tools. Downloads linuxdeploy and its GTK plugin.
+# desktop-file-utils, squashfs-tools, and what build-python.sh needs. Downloads linuxdeploy and its GTK plugin.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 root=$PWD
@@ -20,13 +21,53 @@ work=$root/build-appimage
 rm -rf "$work/AppDir" "$work/tools/squashfs-root"
 mkdir -p "$work/tools" "$out"
 
+"$root/packaging/appimage/build-python.sh" "$work"
+python=$work/python
+
+# The build finds the bundled interpreter first, so that PyO3 links its libpython and the PyGObject bridge is built
+# against its headers, and not against the build machine's own Python.
+export PATH="$python/bin:$PATH"
+export PKG_CONFIG_PATH="$python/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
+export PYO3_PYTHON=$python/bin/python3
+
 if [ -d "$work/build/meson-private" ]; then
-  meson setup "$work/build" --reconfigure --prefix=/usr --buildtype=release -Dpython=disabled
+  meson setup "$work/build" --reconfigure --prefix=/usr --buildtype=release -Dpython=enabled
 else
-  meson setup "$work/build" --prefix=/usr --buildtype=release -Dpython=disabled
+  meson setup "$work/build" --prefix=/usr --buildtype=release -Dpython=enabled
 fi
 meson compile -C "$work/build"
 DESTDIR="$work/AppDir" meson install -C "$work/build"
+# A development checkout may hold bytecode that the plugins' own Python left beside their sources.
+find "$work/AppDir/usr/share/rsimgv/plugins" -name __pycache__ -prune -exec rm -rf {} +
+
+# The interpreter goes into the bundle before linuxdeploy runs, so that it finds the libraries the extension modules
+# need. CPython finds its standard library from the executable, in lib/python3.X beside the bin directory. The test
+# suite, IDLE, Tk and pip are left out. Bytecode is compiled now, as the bundle is read-only at run time, and
+# marked as not to be checked against the sources' modification times.
+py_minor=$("$python/bin/python3" -c 'import sys; print("%d.%d" % sys.version_info[:2])')
+lib=$work/AppDir/usr/lib
+mkdir -p "$lib"
+cp -a "$python/lib/python$py_minor" "$python/lib/libpython$py_minor.so.1.0" "$lib/"
+ln -sf "libpython$py_minor.so.1.0" "$lib/libpython$py_minor.so"
+(
+  cd "$lib/python$py_minor"
+  rm -rf test idlelib tkinter turtledemo ensurepip config-* lib-dynload/_tkinter* \
+    site-packages/pip* site-packages/meson* site-packages/ninja* site-packages/mesonbuild*
+  find . -name __pycache__ -prune -exec rm -rf {} +
+)
+"$python/bin/python3" -I -m compileall -q -j0 --invalidation-mode unchecked-hash "$lib/python$py_minor" > /dev/null
+
+# PyGObject loads the typelibs of the bundled libraries. The GTK plugin's hook points GI_TYPELIB_PATH at this
+# directory, but the plugin does not fill it. A typelib from the build machine that does not match the bundled
+# GTK would load and then misbehave, so the whole closure of what plugins use is copied.
+typelibs=$work/AppDir/usr/lib/girepository-1.0
+mkdir -p "$typelibs"
+girepository=$(pkg-config --variable=typelibdir gobject-introspection-1.0 2>/dev/null || true)
+girepository=${girepository:-/usr/lib/girepository-1.0}
+for name in Adw-1 cairo-1.0 freetype2-2.0 Gdk-4.0 GdkPixbuf-2.0 GdkX11-4.0 Gio-2.0 GioUnix-2.0 GLib-2.0 GLibUnix-2.0 \
+  GModule-2.0 GObject-2.0 Graphene-1.0 Gsk-4.0 Gtk-4.0 HarfBuzz-0.0 Pango-1.0 PangoCairo-1.0 xlib-2.0; do
+  install -m644 "$girepository/$name.typelib" "$typelibs/"
+done
 
 cd "$work/tools"
 wget -nc -q https://github.com/linuxdeploy/linuxdeploy/releases/download/1-alpha-20250213-2/linuxdeploy-x86_64.AppImage
@@ -47,10 +88,19 @@ export LINUXDEPLOY_OUTPUT_VERSION=$version
 ln -sf "$(command -v patchelf)" squashfs-root/usr/bin/patchelf
 ln -sf "$(command -v strip)" squashfs-root/usr/bin/strip
 
+# The bundled libpython is not on the loader's path while linuxdeploy inspects the binary, and the extension modules
+# are not linked into it, so both are pointed out to it. Only libpython goes on the loader's path: linuxdeploy also
+# runs strip and patchelf, which must keep using the system's own libraries and not the bundle's.
+mkdir -p "$work/ldpath"
+ln -sf "$lib/libpython$py_minor.so.1.0" "$work/ldpath/"
+export LD_LIBRARY_PATH="$work/ldpath${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 deploy_args=(
   --appdir "$work/AppDir"
   --desktop-file "$work/AppDir/usr/share/applications/au.topher.rsimgv.desktop"
   --icon-file "$root/data/icons/hicolor/256x256/apps/au.topher.rsimgv.png"
+  --deploy-deps-only "$lib/python$py_minor/lib-dynload"
+  --deploy-deps-only "$lib/python$py_minor/site-packages/gi"
+  --deploy-deps-only "$lib/python$py_minor/site-packages/cairo"
 )
 # The GTK plugin copies these module directories unconditionally, but on Arch
 # they only exist when other packages (ibus, webp-pixbuf-loader, ...) install
@@ -62,6 +112,12 @@ squashfs-root/AppRun "${deploy_args[@]}" --plugin gtk
 # The plugin's AppRun hook forces GTK_THEME, which makes GTK load its plain Adwaita theme instead of libadwaita's
 # stylesheet and so breaks the app's styling, and forces the X11 backend even on Wayland. Neither is wanted.
 sed -i '/^export GTK_THEME=/d; /^export GDK_BACKEND=/d' "$work/AppDir/apprun-hooks/linuxdeploy-plugin-gtk.sh"
+
+# The bundled interpreter finds everything it needs beside the executable. Variables from the host, which may name
+# another Python, would only mislead it, and the programs a plugin starts would inherit them too.
+cat > "$work/AppDir/apprun-hooks/rsimgv-python.sh" <<'HOOK'
+unset PYTHONHOME PYTHONPATH PYTHONSTARTUP PYTHONUSERBASE PYTHONSAFEPATH PYTHONUSERSITE
+HOOK
 
 # The GTK plugin copies the build machine's schemas into the bundle, replacing ours with any older copy installed
 # there (such as a distribution package of rsimgv). Put ours back and recompile before the AppImage is written.
