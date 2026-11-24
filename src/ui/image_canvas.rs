@@ -560,6 +560,11 @@ impl ImageCanvas {
         self.set_fit(next);
     }
 
+    /// Fits the picture again in the fit mode it was last in, or the window if it has had none.
+    pub fn reset_zoom(&self) {
+        self.set_fit(self.imp().last_fit.get().unwrap_or(Fit::Window));
+    }
+
     pub fn zoom_in(&self) {
         self.zoom_by(self.imp().zoom_step.get());
     }

@@ -15,6 +15,7 @@ use gtk::prelude::*;
 use gtk::{gdk, glib};
 
 use crate::keybindings::{self, chord::Chord};
+use super::window::Call;
 use super::Window;
 
 /// Routes key presses on a window to the actions their chords are bound to. Both controllers stay attached until
@@ -107,10 +108,8 @@ fn handle(window: &Window, key: gdk::Key, state: gdk::ModifierType, lane: Focus)
         return glib::Propagation::Proceed;
     }
     let scopes = window.active_scopes();
-    let Some((action, value, target, script, notification)) = keybindings::with_table(|table| {
-        table
-            .resolve_binding(&chord.format(), &scopes)
-            .map(|(action, binding)| (action, binding.value, binding.target.clone(), binding.script.clone(), binding.notification.clone()))
+    let Some((action, binding)) = keybindings::with_table(|table| {
+        table.resolve_binding(&chord.format(), &scopes).map(|(action, binding)| (action, binding.clone()))
     }) else {
         return match lane {
             Focus::Window => glib::Propagation::Stop,
@@ -118,7 +117,7 @@ fn handle(window: &Window, key: gdk::Key, state: gdk::ModifierType, lane: Focus)
         };
     };
     if action.takes_notification() {
-        match notification {
+        match binding.notification {
             Some(notification) => {
                 window.show_notification(&notification.message, &notification.level, notification.seconds);
             }
@@ -127,13 +126,15 @@ fn handle(window: &Window, key: gdk::Key, state: gdk::ModifierType, lane: Focus)
         return glib::Propagation::Stop;
     }
     if action.takes_script() {
-        match script {
+        match binding.script {
             Some(name) => window.run_script(&name),
             None => eprintln!("rsimgv: the binding for {} names no script", chord.format()),
         }
         return glib::Propagation::Stop;
     }
-    if window.run_action_with(action.name, value, target.as_deref()) {
+    // The action acts on what the binding's context holds: a binding in the playlist moves the playlist's selection.
+    let call = Call { value: binding.value, target: binding.target.as_deref(), context: Some(binding.context) };
+    if window.perform(action.name, call) {
         glib::Propagation::Stop
     } else {
         glib::Propagation::Proceed

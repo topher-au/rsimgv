@@ -10,9 +10,20 @@ use gtk::{gdk, gio, glib};
 
 use crate::keybindings::{self, chord::Chord};
 
-/// Menu actions whose binding lives under another name. The sort menu's Show Hidden Files item is the browse view's
-/// Toggle Hidden Files binding, and the main menu's Preferences runs the same action as Settings.
-const BOUND_AS: &[(&str, &str)] = &[("win.show-hidden", "browse.toggle-hidden"), ("app.preferences", "win.settings")];
+/// Menu actions whose binding lives under another name, with the target that binding chooses. The sort menu's Show
+/// Hidden Files item is the browse view's Toggle Hidden Files binding, the main menu's Preferences runs the same action
+/// as Settings, and the playlist panel's items run the playlist actions.
+const BOUND_AS: &[(&str, &str, Option<&str>)] = &[
+    ("win.show-hidden", "browse.toggle-hidden", None),
+    ("app.preferences", "win.settings", None),
+    ("win.playlist-play", "playlist.play", None),
+    ("win.playlist-next", "playlist.step", Some("next")),
+    ("win.playlist-previous", "playlist.step", Some("previous")),
+    ("win.playlist-load", "playlist.load", None),
+    ("win.playlist-save", "playlist.save", None),
+    ("win.playlist-clear", "playlist.clear", None),
+    ("win.playlist-shuffle", "playlist.shuffle", None),
+];
 
 /// Key names that GDK spells with capitals, which the chords hold in lowercase.
 const KEY_NAMES: &[(&str, &str)] = &[("backspace", "BackSpace"), ("iso_left_tab", "ISO_Left_Tab"), ("kp_enter", "KP_Enter")];
@@ -25,7 +36,7 @@ thread_local! {
 /// A menu item that runs `action` and shows the shortcut bound to it.
 pub fn item(label: &str, action: &str) -> gio::MenuItem {
     let item = gio::MenuItem::new(Some(label), Some(action));
-    show_shortcut(&item, action);
+    show_shortcut(&item, action, None);
     item
 }
 
@@ -33,7 +44,7 @@ pub fn item(label: &str, action: &str) -> gio::MenuItem {
 pub fn targeted(label: &str, action: &str, target: &glib::Variant) -> gio::MenuItem {
     let item = gio::MenuItem::new(Some(label), None);
     item.set_action_and_target_value(Some(action), Some(target));
-    show_shortcut(&item, action);
+    show_shortcut(&item, action, target.str());
     item
 }
 
@@ -56,9 +67,9 @@ pub fn refresh_tracked() {
     }
 }
 
-/// Sets the shortcut `item` shows for `action`, if the action is bound.
-fn show_shortcut(item: &gio::MenuItem, action: &str) {
-    if let Some(accel) = accelerator(action) {
+/// Sets the shortcut `item` shows for `action` choosing `target`, if a binding makes that choice.
+fn show_shortcut(item: &gio::MenuItem, action: &str, target: Option<&str>) {
+    if let Some(accel) = accelerator(action, target) {
         item.set_attribute_value("accel", Some(&accel.to_variant()));
     }
 }
@@ -87,11 +98,14 @@ fn refresh(menu: &gio::Menu) {
     }
 }
 
-/// The GTK accelerator text for the shortcut bound to `action`, such as `<Control><Shift>p`, if it is bound to one
-/// GTK can name.
-fn accelerator(action: &str) -> Option<String> {
-    let name = BOUND_AS.iter().find(|(menu, _)| *menu == action).map_or(action, |(_, bound)| bound);
-    let chord = Chord::parse(&keybindings::shortcut(name)?).ok()?;
+/// The GTK accelerator text for the shortcut bound to `action` choosing `target`, such as `<Control><Shift>p`, if it
+/// is bound to one GTK can name.
+fn accelerator(action: &str, target: Option<&str>) -> Option<String> {
+    let (name, target) = BOUND_AS
+        .iter()
+        .find(|(menu, _, _)| *menu == action)
+        .map_or((action, target), |(_, bound, bound_target)| (*bound, *bound_target));
+    let chord = Chord::parse(&keybindings::shortcut(name, target)?).ok()?;
     let mut modifiers = gdk::ModifierType::empty();
     for (on, modifier) in [
         (chord.ctrl, gdk::ModifierType::CONTROL_MASK),

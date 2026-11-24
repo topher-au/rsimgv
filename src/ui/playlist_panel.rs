@@ -376,16 +376,19 @@ impl PlaylistPanel {
         reveal_rows(&self.view, &[row]);
     }
 
-    /// Adds the row beyond the selected ones, above them going up, below them going down, to the selection.
+    /// Adds the rows from the selected ones to `step` rows beyond them, above them going up, below them going down, to
+    /// the selection. A step past either end stops there.
     pub fn extend_selection(&self, step: i32) {
         let rows = self.filtered.n_items();
         let selected = selected_rows(&self.selection);
-        let next = match if step < 0 { selected.first() } else { selected.last() } {
-            Some(edge) => edge.checked_add_signed(step).filter(|row| *row < rows),
-            None => return self.select_step(step),
-        };
-        if let Some(row) = next {
-            self.selection.select_item(row, false);
+        let Some(&edge) = (if step < 0 { selected.first() } else { selected.last() }) else { return self.select_step(step) };
+        if rows == 0 {
+            return;
+        }
+        let row = edge.saturating_add_signed(step).min(rows - 1);
+        let (start, end) = if row < edge { (row, edge) } else { (edge, row) };
+        if start != end {
+            self.selection.select_range(start, end - start + 1, false);
             reveal_rows(&self.view, &[row]);
         }
     }

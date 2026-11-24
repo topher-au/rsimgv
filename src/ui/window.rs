@@ -10,13 +10,15 @@ use gtk::{gdk, gio, glib};
 
 use crate::settings::Settings;
 use crate::settings::GuardHandle;
-use crate::keybindings::actions::{target_info, Scope, VolumeTarget, DEFAULT_NOTIFICATION_SECONDS, MAX_NOTIFICATION_SECONDS};
+use crate::keybindings::actions::{
+    find as find_action, renamed_from, Scope, VolumeTarget, ACTIONS, DEFAULT_NOTIFICATION_SECONDS, MAX_NOTIFICATION_SECONDS, NOTIFY_ACTION,
+    SCRIPT_ACTION,
+};
 use super::browse_view::{InfoField, ListedFile};
 use crate::storage::bookmarks::{self, Bookmark};
 use crate::playlist::{self, format::{self, Format}};
 use super::image_canvas::{Fit, OriginalFocus, Scaling, PAN_STEP};
-use super::media_controls::SEEK_STEP;
-use super::media_viewer::{side_from_name, FolderEnd, ZoomIndicator, VOLUME_STEP};
+use super::media_viewer::{side_from_name, FolderEnd, ZoomIndicator};
 use super::key_handler::ActionKeyHandler;
 use super::menus;
 use super::fs_tree::TreeSnapshot;
@@ -1218,8 +1220,9 @@ impl Window {
         self.set_title(Some(&title));
     }
 
-    /// The actions keybindings activate, by group: `win` on the window, and `browse`, `view` and `video` for
-    /// the browse list, the viewer and the video. The catalogue in `keybindings::actions` gives each one's contexts.
+    /// The window's own actions that menus and the playlist panel run, and every catalogue action as a GIO action in the
+    /// group its name starts with, so menus and buttons can name it: `cursor.move` is `move` in the `cursor` group. Each
+    /// runs `perform`, which is also what a key binding runs, with the context the binding is in.
     fn add_binding_actions(&self) {
         let weak = self.downgrade();
         // The notification action takes what to show as its parameter: the message, the level and the seconds.
@@ -1246,51 +1249,11 @@ impl Window {
             }
         });
         self.add_action(&plugin_action);
-        bound_action(self, &weak, "toggle-keybinds", Window::toggle_keybinds_overlay);
-        bound_action(self, &weak, "settings", Window::show_preferences);
         bound_action(self, &weak, "viewing-history", Window::show_viewing_history);
-        bound_action(self, &weak, "settings-keybindings", |window| window.present_preferences(Some("keybindings")));
-        bound_action(self, &weak, "open-folder", Window::open_folder);
-        bound_action(self, &weak, "bookmark-folder", Window::bookmark_current_folder);
-        bound_action(self, &weak, "toggle-bookmarks", |window| {
-            let expander = &window.imp().bookmarks_expander;
-            expander.set_expanded(!expander.is_expanded());
-        });
-        bound_action(self, &weak, "toggle-filesystem", |window| {
-            let expander = &window.imp().filesystem_expander;
-            expander.set_expanded(!expander.is_expanded());
-        });
-        bound_action(self, &weak, "edit-location", Window::edit_location);
-        bound_action(self, &weak, "navigate-back", |window| window.imp().navigation.back());
-        bound_action(self, &weak, "navigate-forward", |window| window.imp().navigation.forward());
-        bound_action(self, &weak, "navigate-up", Window::go_up);
-        // In the viewer, the folder steps go to the next folder with media, and show its first item.
-        bound_action(self, &weak, "next-folder", |window| {
-            if window.viewer_is_open() {
-                window.step_media_folder_later(true);
-            } else {
-                window.step_folder_later(true);
-            }
-        });
-        bound_action(self, &weak, "previous-folder", |window| {
-            if window.viewer_is_open() {
-                window.step_media_folder_later(false);
-            } else {
-                window.step_folder_later(false);
-            }
-        });
-        bound_action(self, &weak, "next-media-folder", |window| {
-            window.step_media_folder_later(true);
-        });
-        bound_action(self, &weak, "previous-media-folder", |window| {
-            window.step_media_folder_later(false);
-        });
-        bound_action(self, &weak, "playlist-toggle", Window::toggle_in_playlist);
+        // The playlist panel's buttons and menu items.
         bound_action(self, &weak, "playlist-play", Window::play_playlist);
         bound_action(self, &weak, "playlist-next", |window| window.step_playlist(true));
         bound_action(self, &weak, "playlist-previous", |window| window.step_playlist(false));
-        bound_action(self, &weak, "playlist-first", |window| window.jump_playlist(false));
-        bound_action(self, &weak, "playlist-last", |window| window.jump_playlist(true));
         bound_action(self, &weak, "playlist-load", Window::choose_playlist_to_load);
         bound_action(self, &weak, "playlist-save", Window::choose_playlist_to_save);
         bound_action(self, &weak, "playlist-clear", Window::confirm_clear_playlist);
@@ -1301,161 +1264,299 @@ impl Window {
         bound_action(self, &weak, "playlist-save-current", Window::save_playlist_current);
         bound_action(self, &weak, "playlist-load-url", Window::ask_playlist_url);
         bound_action(self, &weak, "playlist-pause", |window| window.imp().viewer.pause());
-        bound_action(self, &weak, "toggle-playlist", Window::toggle_playlist_panel);
-        bound_action(self, &weak, "focus-tree", |window| window.focus_pane(FocusPane::Tree));
-        bound_action(self, &weak, "focus-playlist", |window| window.focus_pane(FocusPane::Playlist));
-        bound_action(self, &weak, "focus-viewer", |window| window.focus_pane(FocusPane::Content));
-        bound_action(self, &weak, "toggle-viewer", Window::toggle_viewer);
-        bound_action(self, &weak, "focus-cycle", |window| window.cycle_focus(false));
-        bound_action(self, &weak, "focus-cycle-reverse", |window| window.cycle_focus(true));
-        bound_action(self, &weak, "toggle-sidebar", |window| {
-            let split = &window.imp().split;
-            split.set_show_sidebar(!split.show_sidebar());
-        });
-        bound_action(self, &weak, "toggle-fullscreen", |window| {
-            if window.is_fullscreen() {
-                window.unfullscreen();
-            } else {
-                window.fullscreen();
+
+        let mut groups: Vec<(&'static str, gio::SimpleActionGroup)> = Vec::new();
+        for action in ACTIONS {
+            // The application has its own actions, the notification and script actions need what their bindings carry,
+            // and the playlist's detach toggle is a stateful window action of its own.
+            if matches!(action.name, NOTIFY_ACTION | SCRIPT_ACTION | "win.playlist-detach") {
+                continue;
             }
-        });
+            let Some((group, short)) = action.name.split_once('.') else { continue };
+            if group == "app" {
+                continue;
+            }
+            let signature = match (action.value, action.target) {
+                (Some(_), Some(_)) => Some("(ds)"),
+                (Some(_), None) => Some("md"),
+                (None, Some(_)) => Some("s"),
+                (None, None) => None,
+            };
+            let gio_action = gio::SimpleAction::new(short, signature.map(|signature| glib::VariantTy::new(signature).expect("a valid type")));
+            let name = action.name;
+            let weak = weak.clone();
+            gio_action.connect_activate(move |_, parameter| {
+                let Some(window) = weak.upgrade() else { return };
+                let (value, target) = parameter.map_or((None, None), call_parameter);
+                window.perform(name, Call { value, target: target.as_deref(), context: None });
+            });
+            if group == "win" {
+                self.add_action(&gio_action);
+                continue;
+            }
+            match groups.iter().find(|(prefix, _)| *prefix == group) {
+                Some((_, map)) => map.add_action(&gio_action),
+                None => {
+                    let map = gio::SimpleActionGroup::new();
+                    map.add_action(&gio_action);
+                    groups.push((group, map));
+                }
+            }
+        }
+        for (prefix, map) in groups {
+            self.insert_action_group(prefix, Some(&map));
+        }
+    }
 
-        let browse = gio::SimpleActionGroup::new();
-        bound_action(&browse, &weak, "up-directory", Window::go_up);
-        // Plain keys move the cursor and mark only the item it lands on. Ctrl keys move it and keep the marks, and
-        // Shift keys mark every item from the anchor to where it lands.
-        bound_action(&browse, &weak, "cursor-up", |window| window.with_browse(|view| view.move_cursor_y(-1, CursorMove::Replace)));
-        bound_action(&browse, &weak, "cursor-down", |window| window.with_browse(|view| view.move_cursor_y(1, CursorMove::Replace)));
-        bound_action(&browse, &weak, "cursor-previous", |window| window.with_browse(|view| view.move_cursor_x(-1, CursorMove::Replace)));
-        bound_action(&browse, &weak, "cursor-next", |window| window.with_browse(|view| view.move_cursor_x(1, CursorMove::Replace)));
-        bound_action(&browse, &weak, "cursor-page-up", |window| window.with_browse(|view| view.move_cursor_page(-1, CursorMove::Replace)));
-        bound_action(&browse, &weak, "cursor-page-down", |window| window.with_browse(|view| view.move_cursor_page(1, CursorMove::Replace)));
-        bound_action(&browse, &weak, "keep-up", |window| window.with_browse(|view| view.move_cursor_y(-1, CursorMove::Keep)));
-        bound_action(&browse, &weak, "keep-down", |window| window.with_browse(|view| view.move_cursor_y(1, CursorMove::Keep)));
-        bound_action(&browse, &weak, "keep-previous", |window| window.with_browse(|view| view.move_cursor_x(-1, CursorMove::Keep)));
-        bound_action(&browse, &weak, "keep-next", |window| window.with_browse(|view| view.move_cursor_x(1, CursorMove::Keep)));
-        bound_action(&browse, &weak, "keep-page-up", |window| window.with_browse(|view| view.move_cursor_page(-1, CursorMove::Keep)));
-        bound_action(&browse, &weak, "keep-page-down", |window| window.with_browse(|view| view.move_cursor_page(1, CursorMove::Keep)));
-        bound_action(&browse, &weak, "extend-up", |window| window.with_browse(|view| view.move_cursor_y(-1, CursorMove::Extend)));
-        bound_action(&browse, &weak, "extend-down", |window| window.with_browse(|view| view.move_cursor_y(1, CursorMove::Extend)));
-        bound_action(&browse, &weak, "extend-previous", |window| window.with_browse(|view| view.move_cursor_x(-1, CursorMove::Extend)));
-        bound_action(&browse, &weak, "extend-next", |window| window.with_browse(|view| view.move_cursor_x(1, CursorMove::Extend)));
-        bound_action(&browse, &weak, "extend-page-up", |window| window.with_browse(|view| view.move_cursor_page(-1, CursorMove::Extend)));
-        bound_action(&browse, &weak, "extend-page-down", |window| window.with_browse(|view| view.move_cursor_page(1, CursorMove::Extend)));
-        bound_action(&browse, &weak, "toggle-mark", |window| window.with_browse(|view| view.toggle_mark_at_cursor()));
-        bound_action(&browse, &weak, "first", |window| window.with_browse(|view| view.select_first()));
-        bound_action(&browse, &weak, "last", |window| window.with_browse(|view| view.select_last()));
-        bound_action(&browse, &weak, "select-all", |window| window.with_browse(|view| view.select_all()));
-        bound_action(&browse, &weak, "open", |window| window.with_browse(|view| view.activate_selected()));
-        bound_action(&browse, &weak, "properties", |window| window.show_properties(window.properties_targets()));
-        bound_action(&browse, &weak, "show-tooltip", |window| window.with_browse(|view| view.show_tooltip_now()));
-        bound_action(&browse, &weak, "toggle-hidden", |window| window.toggle_setting("browse.show-hidden"));
-        bound_action(&browse, &weak, "toggle-media-only", |window| window.toggle_setting("browse.media-only"));
-        bound_action(&browse, &weak, "toggle-filename", Window::toggle_filename);
-        bound_action(&browse, &weak, "toggle-item-info", Window::toggle_item_info);
-        bound_action(&browse, &weak, "thumbnail-larger", |window| window.resize_items(THUMBNAIL_STEP));
-        bound_action(&browse, &weak, "thumbnail-smaller", |window| window.resize_items(-THUMBNAIL_STEP));
-        bound_action(&browse, &weak, "toggle-search", Window::toggle_browse_search);
-        self.insert_action_group("browse", Some(&browse));
+    /// The context an action that acts by context acts in: the one its binding is in, or, for a Global binding or a
+    /// caller that is not a binding, the deepest context active now, which is where the focus is. The viewer is the
+    /// picture or the video it shows.
+    fn acting_context(&self, bound: Option<Scope>) -> Scope {
+        let context = match bound {
+            Some(context) if context != Scope::Global => context,
+            _ => self.active_scopes().into_iter().max_by_key(|scope| scope.depth()).unwrap_or(Scope::Browse),
+        };
+        match context {
+            Scope::View if self.imp().viewer.shows_video() => Scope::Video,
+            Scope::View => Scope::Image,
+            context => context,
+        }
+    }
 
-        let view = gio::SimpleActionGroup::new();
-        bound_action(&view, &weak, "previous", |window| window.imp().viewer.step(false));
-        bound_action(&view, &weak, "next", |window| window.imp().viewer.step(true));
-        bound_action(&view, &weak, "first", |window| window.imp().viewer.jump(false));
-        bound_action(&view, &weak, "last", |window| window.imp().viewer.jump(true));
-        bound_action(&view, &weak, "close", Window::close_viewer);
-        bound_action(&view, &weak, "pin", |window| window.imp().viewer.toggle_pinned());
-        bound_action(&view, &weak, "toggle-thumbnail-bar", |window| window.toggle_setting("viewer.thumbnail-bar.shown"));
-        bound_action(&view, &weak, "toggle-slideshow", |window| window.imp().viewer.toggle_auto_advance());
-        bound_action(&view, &weak, "toggle-slideshow-shuffle", Window::toggle_slideshow_shuffle);
-        bound_action(&view, &weak, "toggle-status-bar", |window| window.toggle_setting("viewer.status-bar.shown"));
-        bound_action(&view, &weak, "rotate-clockwise", |window| window.imp().viewer.reorient(Orientation::rotated_clockwise));
-        bound_action(&view, &weak, "rotate-counter-clockwise", |window| window.imp().viewer.reorient(Orientation::rotated_counter_clockwise));
-        valued_action(&view, &weak, "view.set-rotation", |window, degrees| window.imp().viewer.reorient(|orientation| orientation.with_rotation(degrees)));
-        bound_action(&view, &weak, "flip-vertical", |window| window.imp().viewer.reorient(Orientation::flipped_vertically));
-        bound_action(&view, &weak, "flip-horizontal", |window| window.imp().viewer.reorient(Orientation::flipped_horizontally));
-        bound_action(&view, &weak, "toggle-thumbnail-bar-pin", |window| window.toggle_setting("viewer.thumbnail-bar.pinned"));
-        bound_action(&view, &weak, "toggle-thumbnail-bar-overlay", |window| window.toggle_setting("viewer.thumbnail-bar.overlay"));
-        self.insert_action_group("view", Some(&view));
+    /// Runs the catalogue action `name` as `call` asks: with its value and target, or the action's defaults, on what
+    /// its context holds. Returns whether there is such an action to run. The notification and script actions are run
+    /// by their callers, who have what their bindings carry.
+    pub fn perform(&self, name: &str, call: Call) -> bool {
+        let Some(action) = find_action(name) else { return false };
+        if name.starts_with("plugin.") {
+            return crate::plugins::invoke_action(name, self);
+        }
+        let value = call.value.or(action.value.map(|info| info.default)).unwrap_or_default();
+        let target = action.target.map_or("", |info| info.name(call.target));
+        let context = self.acting_context(call.context);
+        let imp = self.imp();
+        let viewer = &imp.viewer;
+        match name {
+            "app.quit" => {
+                let _ = WidgetExt::activate_action(self, "app.quit", None);
+            }
+            "win.settings" => self.present_preferences((target == "keybindings").then_some("keybindings")),
+            "win.toggle-fullscreen" => {
+                if self.is_fullscreen() {
+                    self.unfullscreen();
+                } else {
+                    self.fullscreen();
+                }
+            }
+            "win.toggle-sidebar" => imp.split.set_show_sidebar(!imp.split.show_sidebar()),
+            "win.toggle-bookmarks" => imp.bookmarks_expander.set_expanded(!imp.bookmarks_expander.is_expanded()),
+            "win.toggle-filesystem" => imp.filesystem_expander.set_expanded(!imp.filesystem_expander.is_expanded()),
+            "win.toggle-playlist" => self.toggle_playlist_panel(),
+            "win.playlist-detach" => self.toggle_detached_playlist(),
+            "win.toggle-viewer" => self.toggle_viewer(),
+            "win.focus" => match target {
+                "previous" => self.cycle_focus(true),
+                "tree" => self.focus_pane(FocusPane::Tree),
+                "content" => self.focus_pane(FocusPane::Content),
+                "playlist" => self.focus_pane(FocusPane::Playlist),
+                _ => self.cycle_focus(false),
+            },
+            "win.toggle-keybinds" => self.toggle_keybinds_overlay(),
+            "nav.back" => imp.navigation.back(),
+            "nav.forward" => imp.navigation.forward(),
+            "nav.up" => self.go_up(),
+            // In the viewer, the folder steps go to the next folder with media, and show its first item.
+            "nav.folder" => {
+                let forward = !target.starts_with("previous");
+                if target.ends_with("media") || self.viewer_is_open() {
+                    self.step_media_folder_later(forward);
+                } else {
+                    self.step_folder_later(forward);
+                }
+            }
+            "nav.open-folder" => self.open_folder(),
+            "nav.edit-location" => self.edit_location(),
+            "nav.bookmark" => self.bookmark_current_folder(),
+            // Plain moves mark only the item the cursor lands on. Keeping moves keep the marks, and extending ones mark
+            // every item from the anchor to where it lands.
+            "cursor.move" => self.move_list_cursor(context, target, CursorMove::Replace),
+            "cursor.move-keeping" => self.move_list_cursor(context, target, CursorMove::Keep),
+            "cursor.extend" => self.move_list_cursor(context, target, CursorMove::Extend),
+            "cursor.toggle-mark" => self.with_browse(BrowseView::toggle_mark_at_cursor),
+            "cursor.select-all" => match context {
+                Scope::Playlist => self.with_playlist(PlaylistPanel::select_all),
+                _ => self.with_browse(BrowseView::select_all),
+            },
+            "cursor.activate" => match context {
+                Scope::Playlist => self.with_playlist(|panel| panel.run_selection_action("play")),
+                Scope::Tree => imp.tree.toggle_selected(),
+                _ => self.with_browse(BrowseView::activate_selected),
+            },
+            "browse.properties" => self.show_properties(self.properties_targets()),
+            "browse.show-tooltip" => self.with_browse(BrowseView::show_tooltip_now),
+            "browse.toggle-hidden" => self.toggle_setting("browse.show-hidden"),
+            "browse.toggle-media-only" => self.toggle_setting("browse.media-only"),
+            "browse.toggle-filename" => self.toggle_filename(),
+            "browse.toggle-item-info" => self.toggle_item_info(),
+            "search.toggle" => match context {
+                Scope::Playlist => self.with_playlist(PlaylistPanel::toggle_search),
+                _ => self.toggle_browse_search(),
+            },
+            "search.focus" => match context {
+                Scope::Playlist => self.with_playlist(PlaylistPanel::focus_search),
+                _ => self.focus_browse_search(),
+            },
+            "zoom.in" => self.zoom_context(context, true, target == "pointer"),
+            "zoom.out" => self.zoom_context(context, false, target == "pointer"),
+            "zoom.reset" => match context {
+                Scope::Browse => self.reset_item_size(),
+                Scope::Image => viewer.reset_zoom(),
+                Scope::Video => viewer.reset_video_zoom(),
+                _ => {}
+            },
+            "view.step" => match target {
+                "previous" => viewer.step(false),
+                "first" => viewer.jump(false),
+                "last" => viewer.jump(true),
+                _ => viewer.step(true),
+            },
+            "view.close" => self.close_viewer(),
+            "view.pin" => viewer.toggle_pinned(),
+            "view.toggle-thumbnail-bar" => self.toggle_setting("viewer.thumbnail-bar.shown"),
+            "view.toggle-thumbnail-bar-pin" => self.toggle_setting("viewer.thumbnail-bar.pinned"),
+            "view.toggle-thumbnail-bar-overlay" => self.toggle_setting("viewer.thumbnail-bar.overlay"),
+            "view.toggle-status-bar" => self.toggle_setting("viewer.status-bar.shown"),
+            "view.toggle-slideshow" => viewer.toggle_auto_advance(),
+            "view.toggle-slideshow-shuffle" => self.toggle_slideshow_shuffle(),
+            "view.rotate" => {
+                let quarters = (value / 90.0).round() as i32;
+                viewer.reorient(move |orientation| (0..quarters.rem_euclid(4)).fold(orientation, |turned, _| turned.rotated_clockwise()));
+            }
+            "view.set-rotation" => viewer.reorient(|orientation| orientation.with_rotation(value)),
+            "view.flip" if target == "vertical" => viewer.reorient(Orientation::flipped_vertically),
+            "view.flip" => viewer.reorient(Orientation::flipped_horizontally),
+            "view.pan" => {
+                let (dx, dy) = match target {
+                    "down" => (0.0, 1.0),
+                    "left" => (-1.0, 0.0),
+                    "right" => (1.0, 0.0),
+                    _ => (0.0, -1.0),
+                };
+                match context {
+                    Scope::Video => viewer.pan_video(dx, dy),
+                    _ => viewer.pan(dx * PAN_STEP, dy * PAN_STEP),
+                }
+            }
+            "image.fit" => viewer.set_fit(match target {
+                "width" => Fit::Width,
+                "height" => Fit::Height,
+                "fill" => Fit::Fill,
+                "original" => Fit::Original,
+                _ => Fit::Window,
+            }),
+            "image.fit-cycle" => viewer.cycle_fit(),
+            "image.toggle-upscaled" => self.toggle_upscaled(),
+            "image.compare-upscaled" => self.compare_upscaled(),
+            "video.play-pause" => viewer.toggle_playback(),
+            "video.seek" => viewer.seek((value * 1_000_000.0) as i64),
+            "video.frame-seek" => viewer.frame_seek(value.round() as i64),
+            "video.set-speed" => viewer.set_speed(value),
+            "video.adjust-speed" => viewer.adjust_speed(value / 100.0),
+            "video.volume" => self.adjust_volume(value / 100.0, VolumeTarget::from_name(target).unwrap_or_default()),
+            "video.mute" => viewer.toggle_mute(),
+            "video.repeat" => viewer.toggle_repeat(),
+            "video.toggle-svp" => self.toggle_setting("video.svp.enabled"),
+            "video.toggle-backdrop" => self.toggle_setting("video.backdrop.enabled"),
+            "video.toggle-crop" => self.toggle_crop(),
+            "video.cycle-crop-ratio" => self.cycle_crop_ratio(),
+            "video.edit-crop" => viewer.toggle_manual_crop(),
+            "video.lock-crop" => viewer.toggle_crop_lock(),
+            "video.set-aspect" => self.set_video_aspect(target),
+            "video.cycle-aspect" => self.cycle_video_aspect(),
+            "video.timeline-set" => viewer.timeline_set(),
+            "video.timeline-remove" => viewer.timeline_remove(),
+            "video.timeline-clear" => viewer.timeline_clear(),
+            "video.timeline-step" => viewer.timeline_seek(target == "next"),
+            "video.set-thumbnail-frame" => viewer.set_thumbnail_frame(),
+            "playlist.toggle" => self.toggle_in_playlist(),
+            "playlist.play" => self.play_playlist(),
+            "playlist.step" => match target {
+                "previous" => self.step_playlist(false),
+                "first" => self.jump_playlist(false),
+                "last" => self.jump_playlist(true),
+                _ => self.step_playlist(true),
+            },
+            "playlist.load" => self.choose_playlist_to_load(),
+            "playlist.save" => self.choose_playlist_to_save(),
+            "playlist.clear" => self.confirm_clear_playlist(),
+            "playlist.shuffle" => self.toggle_playlist_shuffle(),
+            "playlist.move" => {
+                let moved = match target {
+                    "down" => "move-down",
+                    "top" => "move-top",
+                    "bottom" => "move-bottom",
+                    _ => "move-up",
+                };
+                self.with_playlist(|panel| panel.run_selection_action(moved));
+            }
+            "playlist.remove-selected" => self.with_playlist(|panel| panel.run_selection_action("remove-selected")),
+            "tree.expand" => imp.tree.set_selected_expanded(true),
+            "tree.collapse" => imp.tree.set_selected_expanded(false),
+            _ => return false,
+        }
+        true
+    }
 
-        let video = gio::SimpleActionGroup::new();
-        bound_action(&video, &weak, "play-pause", |window| window.imp().viewer.toggle_playback());
-        bound_action(&video, &weak, "seek-forward", |window| window.imp().viewer.seek(SEEK_STEP));
-        bound_action(&video, &weak, "seek-backward", |window| window.imp().viewer.seek(-SEEK_STEP));
-        valued_action(&video, &weak, "video.seek", |window, seconds| window.imp().viewer.seek((seconds * 1_000_000.0) as i64));
-        valued_action(&video, &weak, "video.frame-seek", |window, frames| window.imp().viewer.frame_seek(frames.round() as i64));
-        volume_action(&video, &weak, "video.volume", |window, percent, target| window.adjust_volume(percent / 100.0, target));
-        valued_action(&video, &weak, "video.set-speed", |window, speed| window.imp().viewer.set_speed(speed));
-        valued_action(&video, &weak, "video.adjust-speed", |window, percent| window.imp().viewer.adjust_speed(percent / 100.0));
-        volume_action(&video, &weak, "video.volume-up", |window, _, target| window.adjust_volume(VOLUME_STEP, target));
-        volume_action(&video, &weak, "video.volume-down", |window, _, target| window.adjust_volume(-VOLUME_STEP, target));
-        bound_action(&video, &weak, "mute", |window| window.imp().viewer.toggle_mute());
-        bound_action(&video, &weak, "toggle-svp", |window| window.toggle_setting("video.svp.enabled"));
-        bound_action(&video, &weak, "toggle-backdrop", |window| window.toggle_setting("video.backdrop.enabled"));
-        bound_action(&video, &weak, "toggle-crop", Window::toggle_crop);
-        bound_action(&video, &weak, "cycle-crop-ratio", Window::cycle_crop_ratio);
-        target_action(&video, &weak, "video.set-aspect", |window, aspect| window.set_video_aspect(aspect));
-        bound_action(&video, &weak, "cycle-aspect", |window| window.cycle_video_aspect());
-        bound_action(&video, &weak, "edit-crop", |window| window.imp().viewer.toggle_manual_crop());
-        bound_action(&video, &weak, "lock-crop", |window| window.imp().viewer.toggle_crop_lock());
-        bound_action(&video, &weak, "zoom-in", |window| window.imp().viewer.zoom_video(ZOOM_STEP));
-        bound_action(&video, &weak, "zoom-out", |window| window.imp().viewer.zoom_video(1.0 / ZOOM_STEP));
-        bound_action(&video, &weak, "zoom-reset", |window| window.imp().viewer.reset_video_zoom());
-        bound_action(&video, &weak, "pan-left", |window| window.imp().viewer.pan_video(-1.0, 0.0));
-        bound_action(&video, &weak, "pan-right", |window| window.imp().viewer.pan_video(1.0, 0.0));
-        bound_action(&video, &weak, "pan-up", |window| window.imp().viewer.pan_video(0.0, -1.0));
-        bound_action(&video, &weak, "pan-down", |window| window.imp().viewer.pan_video(0.0, 1.0));
-        bound_action(&video, &weak, "timeline-set", |window| window.imp().viewer.timeline_set());
-        bound_action(&video, &weak, "timeline-remove", |window| window.imp().viewer.timeline_remove());
-        bound_action(&video, &weak, "timeline-clear", |window| window.imp().viewer.timeline_clear());
-        bound_action(&video, &weak, "timeline-previous", |window| window.imp().viewer.timeline_seek(false));
-        bound_action(&video, &weak, "timeline-next", |window| window.imp().viewer.timeline_seek(true));
-        bound_action(&video, &weak, "set-thumbnail-frame", |window| window.imp().viewer.set_thumbnail_frame());
-        bound_action(&video, &weak, "repeat", |window| window.imp().viewer.toggle_repeat());
-        self.insert_action_group("video", Some(&video));
+    /// Moves the cursor of the list `context` names in `direction`, one of `CURSOR_DIRECTIONS`: the browse view's, as
+    /// `mode` says, or the selection of the playlist, which extends with `CursorMove::Extend`, or of the folder tree. The
+    /// playlist and the tree have no left or right, and a page there is `LIST_PAGE` rows.
+    fn move_list_cursor(&self, context: Scope, direction: &str, mode: CursorMove) {
+        let rows = match direction {
+            "up" => -1,
+            "down" => 1,
+            "page-up" => -LIST_PAGE,
+            "page-down" => LIST_PAGE,
+            "first" => -i32::MAX,
+            "last" => i32::MAX,
+            _ => 0,
+        };
+        match context {
+            Scope::Playlist if rows != 0 => self.with_playlist(|panel| {
+                if mode == CursorMove::Extend {
+                    panel.extend_selection(rows);
+                } else {
+                    panel.select_step(rows);
+                }
+            }),
+            Scope::Tree if rows != 0 => self.imp().tree.move_selection(rows),
+            Scope::Playlist | Scope::Tree => {}
+            _ => self.with_browse(|view| match direction {
+                "up" => view.move_cursor_y(-1, mode),
+                "down" => view.move_cursor_y(1, mode),
+                "left" => view.move_cursor_x(-1, mode),
+                "right" => view.move_cursor_x(1, mode),
+                "page-up" => view.move_cursor_page(-1, mode),
+                "page-down" => view.move_cursor_page(1, mode),
+                "first" if mode == CursorMove::Replace => view.select_first(),
+                "last" if mode == CursorMove::Replace => view.select_last(),
+                _ => view.move_cursor_x(rows, mode),
+            }),
+        }
+    }
 
-        let image = gio::SimpleActionGroup::new();
-        bound_action(&image, &weak, "zoom-in", |window| window.imp().viewer.zoom_in());
-        bound_action(&image, &weak, "zoom-out", |window| window.imp().viewer.zoom_out());
-        bound_action(&image, &weak, "zoom-in-at-pointer", |window| window.imp().viewer.zoom_in_at_pointer());
-        bound_action(&image, &weak, "zoom-out-at-pointer", |window| window.imp().viewer.zoom_out_at_pointer());
-        bound_action(&image, &weak, "fit-cycle", |window| window.imp().viewer.cycle_fit());
-        bound_action(&image, &weak, "fit-window", |window| window.imp().viewer.set_fit(Fit::Window));
-        bound_action(&image, &weak, "fit-width", |window| window.imp().viewer.set_fit(Fit::Width));
-        bound_action(&image, &weak, "fit-height", |window| window.imp().viewer.set_fit(Fit::Height));
-        bound_action(&image, &weak, "fit-fill", |window| window.imp().viewer.set_fit(Fit::Fill));
-        bound_action(&image, &weak, "fit-original", |window| window.imp().viewer.set_fit(Fit::Original));
-        bound_action(&image, &weak, "toggle-upscaled", |window| window.toggle_upscaled());
-        bound_action(&image, &weak, "compare-upscaled", |window| window.compare_upscaled());
-        bound_action(&image, &weak, "pan-up", |window| window.imp().viewer.pan(0.0, -PAN_STEP));
-        bound_action(&image, &weak, "pan-down", |window| window.imp().viewer.pan(0.0, PAN_STEP));
-        bound_action(&image, &weak, "pan-left", |window| window.imp().viewer.pan(-PAN_STEP, 0.0));
-        bound_action(&image, &weak, "pan-right", |window| window.imp().viewer.pan(PAN_STEP, 0.0));
-        self.insert_action_group("image", Some(&image));
-
-        let playlist = gio::SimpleActionGroup::new();
-        bound_action(&playlist, &weak, "cursor-up", |window| window.with_playlist(|panel| panel.select_step(-1)));
-        bound_action(&playlist, &weak, "cursor-down", |window| window.with_playlist(|panel| panel.select_step(1)));
-        bound_action(&playlist, &weak, "move-up", |window| window.with_playlist(|panel| panel.run_selection_action("move-up")));
-        bound_action(&playlist, &weak, "move-down", |window| window.with_playlist(|panel| panel.run_selection_action("move-down")));
-        bound_action(&playlist, &weak, "move-top", |window| window.with_playlist(|panel| panel.run_selection_action("move-top")));
-        bound_action(&playlist, &weak, "move-bottom", |window| window.with_playlist(|panel| panel.run_selection_action("move-bottom")));
-        bound_action(&playlist, &weak, "select-all", |window| window.with_playlist(PlaylistPanel::select_all));
-        bound_action(&playlist, &weak, "extend-up", |window| window.with_playlist(|panel| panel.extend_selection(-1)));
-        bound_action(&playlist, &weak, "extend-down", |window| window.with_playlist(|panel| panel.extend_selection(1)));
-        bound_action(&playlist, &weak, "toggle-search", |window| window.with_playlist(PlaylistPanel::toggle_search));
-        bound_action(&playlist, &weak, "focus-search", |window| window.with_playlist(PlaylistPanel::focus_search));
-        self.insert_action_group("playlist", Some(&playlist));
-
-        let tree = gio::SimpleActionGroup::new();
-        bound_action(&tree, &weak, "cursor-up", |window| window.imp().tree.move_selection(-1));
-        bound_action(&tree, &weak, "cursor-down", |window| window.imp().tree.move_selection(1));
-        bound_action(&tree, &weak, "first", |window| window.imp().tree.select_edge(false));
-        bound_action(&tree, &weak, "last", |window| window.imp().tree.select_edge(true));
-        bound_action(&tree, &weak, "activate", |window| window.imp().tree.toggle_selected());
-        bound_action(&tree, &weak, "expand", |window| window.imp().tree.set_selected_expanded(true));
-        bound_action(&tree, &weak, "collapse", |window| window.imp().tree.set_selected_expanded(false));
-        self.insert_action_group("tree", Some(&tree));
+    /// Zooms what `context` shows in or out: the picture, keeping the point under the pointer in place if `at_pointer`,
+    /// the video, or the browse view's items.
+    fn zoom_context(&self, context: Scope, zoom_in: bool, at_pointer: bool) {
+        let viewer = &self.imp().viewer;
+        match (context, zoom_in, at_pointer) {
+            (Scope::Browse, _, _) => self.resize_items(if zoom_in { THUMBNAIL_STEP } else { -THUMBNAIL_STEP }),
+            (Scope::Video, _, _) => viewer.zoom_video(if zoom_in { ZOOM_STEP } else { 1.0 / ZOOM_STEP }),
+            (Scope::Image, true, true) => viewer.zoom_in_at_pointer(),
+            (Scope::Image, true, false) => viewer.zoom_in(),
+            (Scope::Image, false, true) => viewer.zoom_out_at_pointer(),
+            (Scope::Image, false, false) => viewer.zoom_out(),
+            _ => {}
+        }
     }
 
     /// Marks the sidebar that holds the focus as the active context.
@@ -2557,17 +2658,17 @@ impl Window {
     /// Runs the window or viewer action that the mouse setting `setting` names, or nothing for `none`.
     fn run_mouse_setting(&self, setting: &str) {
         let Some(settings) = self.imp().settings.get() else { return };
-        let action = match settings.string(setting).as_str() {
-            "back" => "win.navigate-back",
-            "up" => "win.navigate-up",
-            "forward" => "win.navigate-forward",
-            "previous" if self.viewer_is_open() => "view.previous",
-            "previous" => "browse.cursor-previous",
-            "next" if self.viewer_is_open() => "view.next",
-            "next" => "browse.cursor-next",
+        let (action, target) = match settings.string(setting).as_str() {
+            "back" => ("nav.back", None),
+            "up" => ("nav.up", None),
+            "forward" => ("nav.forward", None),
+            "previous" if self.viewer_is_open() => ("view.step", Some("previous")),
+            "previous" => ("cursor.move", Some("left")),
+            "next" if self.viewer_is_open() => ("view.step", Some("next")),
+            "next" => ("cursor.move", Some("right")),
             _ => return,
         };
-        self.run_action(action, None);
+        self.perform(action, Call { target, context: (action == "cursor.move").then_some(Scope::Browse), ..Call::default() });
     }
 
     /// Runs what the scroll wheel does over the viewer's picture or video, as the Mouse settings say, scaled by the
@@ -2607,7 +2708,7 @@ impl Window {
         if notch == 0.0 {
             return false;
         }
-        self.run_action(if notch < 0.0 { "view.previous" } else { "view.next" }, None)
+        self.run_action_with("view.step", None, Some(if notch < 0.0 { "previous" } else { "next" }))
     }
 
     /// Runs the action `name` on this window, as a key binding would, passing `value` if the action takes one.
@@ -2618,11 +2719,13 @@ impl Window {
 
     /// Runs the action `name` on this window, as a key binding would, passing `value` if the action takes one and
     /// choosing `target` if it takes one. Returns whether it ran.
+    /// It acts where the focus is. A name from the earlier catalogue runs the action it became, with the target and
+    /// value that stand for it.
     pub fn run_action_with(&self, name: &str, value: Option<f64>, target: Option<&str>) -> bool {
-        if name.starts_with("plugin.") {
-            return crate::plugins::invoke_action(name, self);
+        match renamed_from(name) {
+            Some(renamed) => self.perform(renamed.new, Call { value: renamed.value.or(value), target: renamed.target.or(target), context: None }),
+            None => self.perform(name, Call { value, target, context: None }),
         }
-        WidgetExt::activate_action(self, name, action_parameter(name, value, target).as_ref()).is_ok()
     }
 
     /// Changes the volume of the video shown, or of the application, by `delta`.
@@ -2960,6 +3063,13 @@ impl Window {
         if let Some(settings) = self.imp().settings.get() {
             let size = (settings.int("browse.item-size") + delta).clamp(ITEM_SIZE_MIN, ITEM_SIZE_MAX);
             let _ = settings.set_int("browse.item-size", size);
+        }
+    }
+
+    /// Puts the browse items back to their default size.
+    fn reset_item_size(&self) {
+        if let Some(settings) = self.imp().settings.get() {
+            settings.reset("browse.item-size");
         }
     }
 
@@ -3850,6 +3960,13 @@ impl Window {
     fn toggle_browse_search(&self) {
         if let Some(search) = self.imp().browse_search.get() {
             search.toggle();
+        }
+    }
+
+    /// Shows the browse view's search bar if it is hidden, and moves the focus to its field.
+    fn focus_browse_search(&self) {
+        if let Some(search) = self.imp().browse_search.get() {
+            search.focus();
         }
     }
 
@@ -4879,85 +4996,28 @@ pub(crate) mod tests {
     }
 }
 
-/// The parameter to activate the action `name` with: `value` for an action that takes one, as a maybe-double, the
-/// target it chooses for one that takes a target, and nothing otherwise.
-pub fn action_parameter(name: &str, value: Option<f64>, target: Option<&str>) -> Option<glib::Variant> {
-    let target = target_info(name).map(|info| info.name(target).to_owned());
-    match (crate::keybindings::actions::value_info(name), target) {
-        (Some(info), Some(target)) => Some((value.unwrap_or(info.default), target).to_variant()),
-        (Some(_), None) => Some(value.to_variant()),
-        (None, Some(target)) => Some(target.to_variant()),
-        (None, None) => None,
+/// What a binding or a caller passes an action: its value and target (`None` for the action's defaults), and the context
+/// the binding is in. A caller that is not a binding, or a Global binding, has the action act where the focus is.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Call<'a> {
+    pub value: Option<f64>,
+    pub target: Option<&'a str>,
+    pub context: Option<Scope>,
+}
+
+/// The value and target a catalogue action's GIO parameter carries: `(ds)` for both, `md` for a value, `s` for a target.
+fn call_parameter(parameter: &glib::Variant) -> (Option<f64>, Option<String>) {
+    if let Some((value, target)) = parameter.get::<(f64, String)>() {
+        return (Some(value), Some(target));
     }
+    if let Some(value) = parameter.get::<Option<f64>>() {
+        return (value, None);
+    }
+    (None, parameter.get::<String>())
 }
 
-/// Adds the action `full_name` (with its group, such as `video.set-aspect`) to `map`, which is that group, running
-/// `run` on the window with the target it is activated with, or the action's default when it is given none.
-fn target_action(map: &impl IsA<gio::ActionMap>, window: &glib::WeakRef<Window>, full_name: &'static str, run: fn(&Window, &str)) {
-    let name = full_name.split_once('.').map_or(full_name, |(_, name)| name);
-    let default = target_info(full_name).map_or("", |info| info.default);
-    let action = gio::SimpleAction::new(name, Some(glib::VariantTy::STRING));
-    let window = window.clone();
-    action.connect_activate(move |_, parameter| {
-        let Some(window) = window.upgrade() else { return };
-        let target = parameter.and_then(|parameter| parameter.get::<String>()).unwrap_or_else(|| default.to_owned());
-        run(&window, &target);
-    });
-    map.add_action(&action);
-}
-
-/// Adds the volume action `full_name` (with its group, such as `video.volume`) to `map`, which is that group,
-/// running `run` on the window with its value and target. An action that takes a value carries it with the target;
-/// one that takes only a target carries that.
-fn volume_action(
-    map: &impl IsA<gio::ActionMap>,
-    window: &glib::WeakRef<Window>,
-    full_name: &'static str,
-    run: fn(&Window, f64, VolumeTarget),
-) {
-    let name = full_name.split_once('.').map_or(full_name, |(_, name)| name);
-    let info = crate::keybindings::actions::value_info(full_name);
-    let default = info.map_or(0.0, |info| info.default);
-    let default_target = target_info(full_name)
-        .and_then(|info| VolumeTarget::from_name(info.default))
-        .unwrap_or_default();
-    let signature = if info.is_some() { "(ds)" } else { "s" };
-    let action = gio::SimpleAction::new(name, Some(glib::VariantTy::new(signature).expect("a valid type")));
-    let window = window.clone();
-    action.connect_activate(move |_, parameter| {
-        let Some(window) = window.upgrade() else { return };
-        let (value, target) = if info.is_some() {
-            parameter
-                .and_then(|parameter| parameter.get::<(f64, String)>())
-                .map_or((default, default_target), |(value, target)| {
-                    (value, VolumeTarget::from_name(&target).unwrap_or(default_target))
-                })
-        } else {
-            let target = parameter
-                .and_then(|parameter| parameter.get::<String>())
-                .and_then(|target| VolumeTarget::from_name(&target))
-                .unwrap_or(default_target);
-            (default, target)
-        };
-        run(&window, value, target);
-    });
-    map.add_action(&action);
-}
-
-/// Adds the action `full_name` (with its group, such as `video.seek`) to `map`, which is that group, running `run`
-/// on the window with the value it is activated with, or the action's default when it is given none.
-fn valued_action(map: &impl IsA<gio::ActionMap>, window: &glib::WeakRef<Window>, full_name: &'static str, run: fn(&Window, f64)) {
-    let name = full_name.split_once('.').map_or(full_name, |(_, name)| name);
-    let default = crate::keybindings::actions::value_info(full_name).map_or(0.0, |info| info.default);
-    let action = gio::SimpleAction::new(name, Some(glib::VariantTy::new("md").expect("a valid type")));
-    let window = window.clone();
-    action.connect_activate(move |_, parameter| {
-        let Some(window) = window.upgrade() else { return };
-        let value = parameter.and_then(|parameter| parameter.get::<Option<f64>>()).flatten();
-        run(&window, value.unwrap_or(default));
-    });
-    map.add_action(&action);
-}
+/// How many rows a page of the playlist or the folder tree is, for the page keys.
+const LIST_PAGE: i32 = 10;
 
 /// Adds an action named `name` to `map` that runs `run` on the window, if the window still exists.
 /// A menu item that runs `action` on `path`.

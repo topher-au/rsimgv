@@ -64,7 +64,8 @@
                       <object class="GtkButton">
                         <property name="icon-name">zoom-out-symbolic</property>
                         <property name="tooltip-text">Zoom out</property>
-                        <property name="action-name">image.zoom-out</property>
+                        <property name="action-name">zoom.out</property>
+                        <property name="action-target">'center'</property>
                       </object>
                     </child>
                     <child>
@@ -77,7 +78,8 @@
                       <object class="GtkButton">
                         <property name="icon-name">zoom-in-symbolic</property>
                         <property name="tooltip-text">Zoom in</property>
-                        <property name="action-name">image.zoom-in</property>
+                        <property name="action-name">zoom.in</property>
+                        <property name="action-target">'center'</property>
                       </object>
                     </child>
                     <child>

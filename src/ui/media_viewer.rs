@@ -1802,6 +1802,11 @@ impl MediaViewer {
         self.imp().canvas.cycle_fit();
     }
 
+    /// Fits the picture shown again in the fit mode it was last in, undoing a zoom.
+    pub fn reset_zoom(&self) {
+        self.imp().canvas.reset_zoom();
+    }
+
     /// Makes each zoom step change the scale by `percent`.
     pub fn set_zoom_step(&self, percent: i32) {
         self.imp().canvas.set_zoom_step(percent);
