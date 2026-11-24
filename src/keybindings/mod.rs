@@ -22,9 +22,10 @@ pub fn with_table<R>(f: impl FnOnce(&mut BindingTable) -> R) -> R {
     TABLE.with(|table| f(&mut table.borrow_mut()))
 }
 
-/// The chord a menu shows beside the action `name`, if the action is bound. See `BindingTable::shortcut`.
-pub fn shortcut(name: &str) -> Option<String> {
-    with_table(|table| table.shortcut(name).map(|binding| binding.chord.clone()))
+/// The chord a menu shows beside the action `name` choosing `target`, if a binding of the action makes that choice. See
+/// `BindingTable::shortcut`.
+pub fn shortcut(name: &str, target: Option<&str>) -> Option<String> {
+    with_table(|table| table.shortcut(name, target).map(|binding| binding.chord.clone()))
 }
 
 /// The bindings file: `keybindings.yaml` beside the settings file.

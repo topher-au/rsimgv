@@ -1,8 +1,13 @@
-//! The catalogue of bindable actions. Each action has a name the window activates, a label for the editor,
-//! the contexts it can be bound in, and its default chords.
+//! The catalogue of bindable actions. Each action has a name the window runs, a label for the editor, the contexts it
+//! can be bound in, and its default keys.
+//!
+//! An action's name says what it acts on (`cursor.`, `zoom.`, `video.` and so on); the contexts it can be bound in are
+//! listed with it, not taken from the name. One action can act in several contexts: `cursor.move` moves the browse
+//! cursor, the playlist's selection or the folder tree's, whichever its binding is in. Variants that differ only in a
+//! direction, a mode or an amount are one action with a target or a value, such as `cursor.move` with `up` or
+//! `video.seek` with `-5`.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
 
 /// Where an action applies. A deeper scope takes a chord from a shallower one when both are active.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -92,15 +97,89 @@ impl Scope {
     }
 }
 
+/// The contexts an action can be bound in. Each starts with Global, where a binding works everywhere.
+const ANYWHERE: &[Scope] = &Scope::ALL;
+const BROWSING: &[Scope] = &[Scope::Global, Scope::Browse];
+const VIEWER: &[Scope] = &[Scope::Global, Scope::View, Scope::Image, Scope::Video];
+const PICTURE: &[Scope] = &[Scope::Global, Scope::Image];
+const VIDEO: &[Scope] = &[Scope::Global, Scope::Video];
+const PLAYLIST: &[Scope] = &[Scope::Global, Scope::Playlist];
+const TREE: &[Scope] = &[Scope::Global, Scope::Tree];
+/// The lists with a cursor or a selection: the browse view, the playlist and the folder tree.
+const LISTS: &[Scope] = &[Scope::Global, Scope::Browse, Scope::Playlist, Scope::Tree];
+/// The lists that can have several items selected at once.
+const MULTI_SELECT: &[Scope] = &[Scope::Global, Scope::Browse, Scope::Playlist];
+/// What zooms: the browse view's items, and the picture or video in the viewer.
+const ZOOMABLE: &[Scope] = &[Scope::Global, Scope::Browse, Scope::View, Scope::Image, Scope::Video];
+
+/// A key an action is bound to by default: the chord, the context it is active in (`None` for the action's own), and
+/// the target and value it passes, for an action that takes them (`None` for the action's default).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DefaultKey {
+    pub chord: &'static str,
+    pub context: Option<Scope>,
+    pub target: Option<&'static str>,
+    pub value: Option<f64>,
+}
+
+/// The default keys of an action: each a chord, then optionally `@ Context`, `=> "target"` and `* value`, such as
+/// `"up" @ Playlist => "up"` or `"left" * -5.0`.
+macro_rules! keys {
+    ($($chord:literal $(@ $context:ident)? $(=> $target:literal)? $(* $value:literal)?),* $(,)?) => {
+        &[$(DefaultKey {
+            chord: $chord,
+            context: keys!(@context $($context)?),
+            target: keys!(@some $($target)?),
+            value: keys!(@some $($value)?),
+        }),*]
+    };
+    (@context) => { None };
+    (@context $context:ident) => { Some(Scope::$context) };
+    (@some) => { None };
+    (@some $value:literal) => { Some($value) };
+}
+
 pub struct ActionInfo {
-    /// The name activated on the window, with its group as prefix, such as `video.toggle-playback`.
+    /// The name the window runs, with what it acts on as prefix, such as `video.play-pause`.
     pub name: &'static str,
     /// What the action does, in a sentence.
     pub description: &'static str,
     pub label: &'static str,
     /// The symbolic icon the editor shows beside the action.
     pub icon: &'static str,
-    pub defaults: &'static [&'static str],
+    /// The contexts the action can be bound in, in the order the editor lists them, Global first.
+    pub contexts: &'static [Scope],
+    /// The context a binding of the action gets unless it picks another.
+    pub home: Scope,
+    pub defaults: &'static [DefaultKey],
+    /// The choice each binding makes, for an action that takes one.
+    pub target: Option<TargetInfo>,
+    /// The number each binding passes, for an action that takes one.
+    pub value: Option<ValueInfo>,
+}
+
+/// An action that runs in any context, with no default keys, target or value: what the builders below start from.
+const fn action(name: &'static str, label: &'static str, icon: &'static str, description: &'static str) -> ActionInfo {
+    ActionInfo { name, description, label, icon, contexts: ANYWHERE, home: Scope::Global, defaults: &[], target: None, value: None }
+}
+
+impl ActionInfo {
+    /// The action, bound in `contexts`, with `home` as the context a binding starts in.
+    const fn within(self, contexts: &'static [Scope], home: Scope) -> Self {
+        Self { contexts, home, ..self }
+    }
+
+    const fn keys(self, defaults: &'static [DefaultKey]) -> Self {
+        Self { defaults, ..self }
+    }
+
+    const fn choosing(self, target: TargetInfo) -> Self {
+        Self { target: Some(target), ..self }
+    }
+
+    const fn taking(self, value: ValueInfo) -> Self {
+        Self { value: Some(value), ..self }
+    }
 }
 
 /// The action that runs a script. Each binding of it names the script it runs.
@@ -128,43 +207,32 @@ impl ActionInfo {
         self.name == NOTIFY_ACTION
     }
 
-    /// The scope the action belongs to, which its name gives: `browse.`, `view.`, `image.`, `video.`, `playlist.` and `tree.` actions to
-    /// their own, and the rest, which act on the window, to Global. A plugin action's scope comes from its manifest.
-    fn home(&self) -> Scope {
-        if let Some(scope) = PLUGIN_SCOPES.with(|scopes| scopes.borrow().get(self.name).copied()) {
-            return scope;
-        }
-        match self.name.split_once('.').map(|(group, _)| group) {
-            Some("browse") => Scope::Browse,
-            Some("view") => Scope::View,
-            Some("image") => Scope::Image,
-            Some("video") => Scope::Video,
-            Some("playlist") => Scope::Playlist,
-            Some("tree") => Scope::Tree,
-            _ => Scope::Global,
-        }
-    }
-
     /// The context a binding of the action gets unless it picks another: the action's own.
     pub fn default_context(&self) -> Scope {
-        self.home()
+        self.home
     }
 
-    /// The contexts the action can be bound in, in the order the editor lists them. An action that acts on the window
-    /// can be bound in any of them. A viewer action can be bound in the viewer as a whole, or only while it shows a
-    /// picture or a video. The actions that need what is shown, the browsing cursor, a picture or a video, are bound
-    /// where it is, or in Global. The two settings that change what the viewer lists as well are bound anywhere.
+    /// The contexts the action can be bound in, in the order the editor lists them.
     pub fn contexts(&self) -> &'static [Scope] {
-        let contexts: &'static [Scope] = match (self.home(), self.name) {
-            (_, "browse.toggle-hidden" | "browse.toggle-media-only") | (Scope::Global, _) => &Scope::ALL,
-            (Scope::Browse, _) => &[Scope::Global, Scope::Browse],
-            (Scope::View, _) => &[Scope::Global, Scope::View, Scope::Image, Scope::Video],
-            (Scope::Image, _) => &[Scope::Global, Scope::Image],
-            (Scope::Video, _) => &[Scope::Global, Scope::Video],
-            (Scope::Playlist, _) => &[Scope::Global, Scope::Playlist],
-            (Scope::Tree, _) => &[Scope::Global, Scope::Tree],
-        };
-        contexts
+        self.contexts
+    }
+
+    /// The group the editor lists the action under, from what its name says it acts on.
+    pub fn group(&self) -> &'static str {
+        match self.name.split_once('.').map_or(self.name, |(group, _)| group) {
+            "nav" => "Navigation",
+            "cursor" => "Lists",
+            "search" => "Search",
+            "browse" => "Browsing",
+            "zoom" => "Zoom",
+            "view" => "Viewer",
+            "image" => "Picture",
+            "video" => "Video",
+            "playlist" => "Playlist",
+            "tree" => "Folder Tree",
+            "plugin" => "Plugins",
+            _ => "Window",
+        }
     }
 }
 
@@ -286,507 +354,557 @@ pub const VOLUME_TARGETS: &[(&str, &str)] = &[(VolumeTarget::Video.name(), "Curr
 pub const ASPECT_TARGETS: &[(&str, &str)] =
     &[("auto", "Original"), ("4:3", "4:3"), ("16:9", "16:9"), ("9:16", "9:16"), ("1:1", "1:1"), ("3:2", "3:2"), ("2:3", "2:3"), ("21:9", "21:9")];
 
+/// Where `cursor.move` and its kin move to.
+pub const CURSOR_DIRECTIONS: &[(&str, &str)] = &[
+    ("up", "Up"),
+    ("down", "Down"),
+    ("left", "Left"),
+    ("right", "Right"),
+    ("page-up", "Page Up"),
+    ("page-down", "Page Down"),
+    ("first", "First"),
+    ("last", "Last"),
+];
+
+/// The ways `view.pan` moves the picture or video.
+pub const PAN_DIRECTIONS: &[(&str, &str)] = &[("up", "Up"), ("down", "Down"), ("left", "Left"), ("right", "Right")];
+
+/// Where an action that steps through items goes.
+pub const STEPS: &[(&str, &str)] = &[("next", "Next"), ("previous", "Previous"), ("first", "First"), ("last", "Last")];
+
+/// The two ways a step can go, for actions with no first or last.
+pub const NEXT_PREVIOUS: &[(&str, &str)] = &[("next", "Next"), ("previous", "Previous")];
+
+/// The fit modes of `image.fit`.
+pub const FIT_MODES: &[(&str, &str)] =
+    &[("window", "Fit Window"), ("width", "Fit Width"), ("height", "Fit Height"), ("fill", "Fill Window"), ("original", "Original Size")];
+
+/// Where `zoom.in` and `zoom.out` keep in place.
+pub const ZOOM_ANCHORS: &[(&str, &str)] = &[("center", "Center"), ("pointer", "Pointer")];
+
+const fn targets(label: &'static str, default: &'static str, choices: &'static [(&'static str, &'static str)]) -> TargetInfo {
+    TargetInfo { label, default, choices }
+}
+
 /// The target the action `name` takes from its bindings, if it takes one.
 pub fn target_info(name: &str) -> Option<TargetInfo> {
-    match name {
-        "video.volume" | "video.volume-up" | "video.volume-down" => {
-            Some(TargetInfo { label: "Volume", default: VolumeTarget::Video.name(), choices: VOLUME_TARGETS })
-        }
-        "video.set-aspect" => Some(TargetInfo { label: "Aspect ratio", default: "auto", choices: ASPECT_TARGETS }),
-        _ => None,
-    }
+    find(name).and_then(|action| action.target)
 }
 
 /// The value the action `name` takes from its bindings, if it takes one.
 pub fn value_info(name: &str) -> Option<ValueInfo> {
-    match name {
-        "video.seek" => Some(ValueInfo { label: "Seconds", unit: Unit::Seconds, min: -3600.0, max: 3600.0, step: 1.0, digits: 1, default: 10.0 }),
-        "video.frame-seek" => Some(ValueInfo { label: "Frames", unit: Unit::Frames, min: -1000.0, max: 1000.0, step: 1.0, digits: 0, default: 1.0 }),
-        "video.volume" => Some(ValueInfo { label: "Change", unit: Unit::Percent, min: -100.0, max: 100.0, step: 1.0, digits: 0, default: 5.0 }),
-        "video.set-speed" => Some(ValueInfo { label: "Speed", unit: Unit::Times, min: MIN_SPEED, max: MAX_SPEED, step: 0.25, digits: 2, default: 1.0 }),
-        "view.set-rotation" => Some(ValueInfo { label: "Degrees", unit: Unit::Degrees, min: 0.0, max: 270.0, step: 90.0, digits: 0, default: 0.0 }),
-        "video.adjust-speed" => Some(ValueInfo {
-            label: "Change",
-            unit: Unit::Percent,
-            min: -MAX_SPEED * 100.0,
-            max: MAX_SPEED * 100.0,
-            step: 5.0,
-            digits: 0,
-            default: 25.0,
-        }),
-        _ => None,
+    find(name).and_then(|action| action.value)
+}
+
+/// Every built-in bindable action, in the order the editor lists them.
+pub const ACTIONS: &[ActionInfo] = &[
+    // The application and the window.
+    action("app.quit", "Quit", "application-exit-symbolic", "Close the application.").keys(keys!["ctrl+q"]),
+    action("win.settings", "Settings", "preferences-system-symbolic", "Open the settings window, on the page the binding chooses.")
+        .choosing(targets("Page", "general", &[("general", "General"), ("keybindings", "Keybindings")]))
+        .keys(keys!["ctrl+comma", "ctrl+shift+comma" => "keybindings"]),
+    action("win.toggle-fullscreen", "Fullscreen", "view-fullscreen-symbolic", "Switch the window between fullscreen and windowed.")
+        .keys(keys!["f11"]),
+    action("win.toggle-sidebar", "Toggle Sidebar", "sidebar-show-symbolic", "Show or hide the sidebar.").keys(keys!["f9"]),
+    action("win.toggle-bookmarks", "Toggle Bookmarks", "user-bookmarks-symbolic", "Expand or collapse the bookmarks list in the sidebar."),
+    action("win.toggle-filesystem", "Toggle Filesystem", "drive-harddisk-symbolic", "Expand or collapse the folder tree in the sidebar."),
+    action(
+        "win.toggle-playlist",
+        "Toggle Playlist Panel",
+        "view-list-symbolic",
+        "Show the playlist beside the browse view, on the side opposite the sidebar, or hide it. While it is in its own window, that window comes forward.",
+    )
+    .keys(keys!["ctrl+shift+p"]),
+    action("win.playlist-detach", "Detach Playlist", "window-new-symbolic", "Take the playlist out into a window of its own, or put it back beside the browse view."),
+    action(
+        "win.toggle-viewer",
+        "Toggle Viewer",
+        "view-reveal-symbolic",
+        "Show the selected picture or video in the viewer, or return to the browse view, without changing the item shown or selected.",
+    )
+    .keys(keys!["b"]),
+    action(
+        "win.focus",
+        "Move Focus",
+        "media-playlist-repeat-symbolic",
+        "Move the keyboard focus: to the next or previous of the folder tree, the browse view or viewer, and the playlist, skipping any that is hidden, or to the one the binding names, showing it if it is hidden.",
+    )
+    .choosing(targets(
+        "Where",
+        "next",
+        &[("next", "Next Pane"), ("previous", "Previous Pane"), ("tree", "Folder Tree"), ("content", "Browser / Viewer"), ("playlist", "Playlist")],
+    ))
+    .keys(keys!["f6", "shift+f6" => "previous"]),
+    action(
+        "win.toggle-keybinds",
+        "Toggle Keybinds Overlay",
+        "input-keyboard-symbolic",
+        "Show or hide a list of the keybindings in force where you are: the ones for browsing, or for the viewer, a picture or a video, and the global ones.",
+    )
+    .keys(keys!["f1"]),
+    action(NOTIFY_ACTION, "Show Notification", "dialog-information-symbolic", "Show a message over the window. Each binding sets the message, its level and how many seconds it stays."),
+    action(
+        SCRIPT_ACTION,
+        "Run Script",
+        "utilities-terminal-symbolic",
+        "Run one of the scripts from the Scripts page on the item under the cursor while browsing, or on the item the viewer shows. Each binding picks its script.",
+    ),
+    // Moving between folders.
+    action("nav.back", "Back", "go-previous-symbolic", "Go back to the folder shown before this one.").keys(keys!["alt+left"]),
+    action("nav.forward", "Forward", "go-next-symbolic", "Go forward to the folder after this one in the history.").keys(keys!["alt+right"]),
+    action("nav.up", "Go Up", "go-up-symbolic", "Go to the parent folder.").keys(keys!["alt+up", "q" @ Browse, "backspace" @ Browse]),
+    action(
+        "nav.folder",
+        "Step Folder",
+        "go-down-symbolic",
+        "Go to the next or previous folder in depth-first order of the folder tree; in the viewer, to the next or previous folder with a picture or video, showing its first. The with-media steps always skip folders without pictures or videos.",
+    )
+    .choosing(targets(
+        "Folder",
+        "next",
+        &[("next", "Next"), ("previous", "Previous"), ("next-media", "Next with Media"), ("previous-media", "Previous with Media")],
+    )),
+    action("nav.open-folder", "Open Folder", "folder-open-symbolic", "Choose a folder to browse in this window.").keys(keys!["ctrl+o"]),
+    action("nav.edit-location", "Edit Location", "document-edit-symbolic", "Type a path to open, in the path bar.").keys(keys!["ctrl+l"]),
+    action("nav.bookmark", "Bookmark Folder", "bookmark-new-symbolic", "Bookmark the folder shown, under a name you choose.").keys(keys!["ctrl+d"]),
+    // The browse view, the playlist and the folder tree: whichever the binding is in.
+    action(
+        "cursor.move",
+        "Move Cursor",
+        "go-down-symbolic",
+        "Move the cursor in the browse view, or the selection in the playlist or the folder tree, marking only where it lands.",
+    )
+    .within(LISTS, Scope::Browse)
+    .choosing(targets("Direction", "down", CURSOR_DIRECTIONS))
+    .keys(keys![
+        "up" => "up", "w" => "up", "down", "s", "left" => "left", "a" => "left", "right" => "right", "d" => "right",
+        "page_up" => "page-up", "page_down" => "page-down", "home" => "first", "end" => "last",
+        "up" @ Playlist => "up", "down" @ Playlist, "page_up" @ Playlist => "page-up", "page_down" @ Playlist => "page-down",
+        "home" @ Playlist => "first", "end" @ Playlist => "last",
+        "up" @ Tree => "up", "down" @ Tree, "page_up" @ Tree => "page-up", "page_down" @ Tree => "page-down",
+        "home" @ Tree => "first", "end" @ Tree => "last",
+    ]),
+    action("cursor.move-keeping", "Move Cursor Keeping Selection", "go-down-symbolic", "Move the browse cursor, keeping the marked items as they are.")
+        .within(BROWSING, Scope::Browse)
+        .choosing(targets("Direction", "down", CURSOR_DIRECTIONS))
+        .keys(keys![
+            "ctrl+up" => "up", "ctrl+down", "ctrl+left" => "left", "ctrl+right" => "right",
+            "ctrl+page_up" => "page-up", "ctrl+page_down" => "page-down", "ctrl+home" => "first", "ctrl+end" => "last",
+        ]),
+    action(
+        "cursor.extend",
+        "Extend Selection",
+        "go-down-symbolic",
+        "Move the browse cursor, marking every item from the anchor to it, or add the rows up to where it goes to the playlist's selection.",
+    )
+    .within(MULTI_SELECT, Scope::Browse)
+    .choosing(targets("Direction", "down", CURSOR_DIRECTIONS))
+    .keys(keys![
+        "shift+up" => "up", "shift+down", "shift+left" => "left", "shift+right" => "right",
+        "shift+page_up" => "page-up", "shift+page_down" => "page-down", "shift+home" => "first", "shift+end" => "last",
+        "shift+up" @ Playlist => "up", "shift+down" @ Playlist, "shift+page_up" @ Playlist => "page-up",
+        "shift+page_down" @ Playlist => "page-down", "shift+home" @ Playlist => "first", "shift+end" @ Playlist => "last",
+    ]),
+    action("cursor.toggle-mark", "Toggle Selection", "emblem-default-symbolic", "Mark the item under the cursor, or unmark it if it is marked, leaving the other marks as they are.")
+        .within(BROWSING, Scope::Browse)
+        .keys(keys!["ctrl+space"]),
+    action("cursor.select-all", "Select All", "edit-select-all-symbolic", "Mark every item in the folder, or select every row of the playlist that the search shows.")
+        .within(MULTI_SELECT, Scope::Browse)
+        .keys(keys!["ctrl+a", "ctrl+a" @ Playlist]),
+    action(
+        "cursor.activate",
+        "Open",
+        "document-open-symbolic",
+        "Open the item under the cursor: a folder is browsed, a picture or video is shown in the viewer. In the playlist, play the selected item; in the folder tree, expand the selected folder or collapse it.",
+    )
+    .within(LISTS, Scope::Browse)
+    .keys(keys!["e", "return", "return" @ Playlist, "return" @ Tree]),
+    // Browsing.
+    action(
+        "browse.properties",
+        "Properties",
+        "document-properties-symbolic",
+        "Show the properties of the marked items, or of the item under the cursor, or of the folder if there is none: what they are, how big, when they changed, and their permissions.",
+    )
+    .within(BROWSING, Scope::Browse)
+    .keys(keys!["alt+return"]),
+    action("browse.show-tooltip", "Show Tooltip", "dialog-information-symbolic", "Show the description of the item under the cursor, which otherwise opens only when the pointer rests over an item.")
+        .within(BROWSING, Scope::Browse),
+    // These change what the viewer lists as well, so they can be bound anywhere.
+    action("browse.toggle-hidden", "Toggle Hidden Files", "view-reveal-symbolic", "Show or hide hidden files and folders.")
+        .within(ANYWHERE, Scope::Browse)
+        .keys(keys!["ctrl+h"]),
+    action("browse.toggle-media-only", "Toggle Media Only", "video-x-generic-symbolic", "Show only pictures and videos, or every file.")
+        .within(ANYWHERE, Scope::Browse)
+        .keys(keys!["ctrl+m"]),
+    action("browse.toggle-filename", "Toggle Filename", "insert-text-symbolic", "Show or hide each item's filename.").within(BROWSING, Scope::Browse),
+    action("browse.toggle-item-info", "Toggle Item Info", "dialog-information-symbolic", "Show or hide each item's information under its name.")
+        .within(BROWSING, Scope::Browse),
+    // Searching the browse view or the playlist.
+    action(
+        "search.toggle",
+        "Toggle Search",
+        "system-search-symbolic",
+        "Show the search bar of the browse view, to filter the items by name or an attribute and include subfolders, or the playlist's search field; or hide it and show every item again.",
+    )
+    .within(MULTI_SELECT, Scope::Browse)
+    .keys(keys!["ctrl+shift+f", "ctrl+f" @ Playlist]),
+    action("search.focus", "Focus Search", "edit-find-symbolic", "Show the search of the browse view or the playlist if it is hidden, and move the focus to it.")
+        .within(MULTI_SELECT, Scope::Browse)
+        .keys(keys!["ctrl+f"]),
+    // Zooming the browse view's items, the picture or the video.
+    action(
+        "zoom.in",
+        "Zoom In",
+        "zoom-in-symbolic",
+        "Enlarge the picture or the video, or the items of the browse view. A picture can keep the point under the pointer in place instead of its middle.",
+    )
+    .within(ZOOMABLE, Scope::View)
+    .choosing(targets("Keep in place", "center", ZOOM_ANCHORS))
+    .keys(keys![
+        "ctrl+shift+equal" @ Browse, "ctrl+equal" @ Browse, "shift+equal" @ Image, "equal" @ Image, "shift+equal" @ Video, "equal" @ Video,
+    ]),
+    action(
+        "zoom.out",
+        "Zoom Out",
+        "zoom-out-symbolic",
+        "Shrink the picture or the video, or the items of the browse view. A picture can keep the point under the pointer in place instead of its middle.",
+    )
+    .within(ZOOMABLE, Scope::View)
+    .choosing(targets("Keep in place", "center", ZOOM_ANCHORS))
+    .keys(keys!["ctrl+minus" @ Browse, "minus" @ Image, "minus" @ Video]),
+    action(
+        "zoom.reset",
+        "Reset Zoom",
+        "zoom-fit-best-symbolic",
+        "Show all of the video again, fit the picture as it was before it was zoomed, or put the browse view's items back to their default size.",
+    )
+    .within(ZOOMABLE, Scope::View)
+    .keys(keys!["ctrl+0" @ Browse, "0" @ Image, "0" @ Video]),
+    // The viewer, for a picture or a video.
+    action("view.step", "Step Item", "go-next-symbolic", "Show the picture or video after or before this one, or the first or last, in the folder, or in the playlist while the viewer shows that.")
+        .within(VIEWER, Scope::View)
+        .choosing(targets("Item", "next", STEPS))
+        .keys(keys!["period", "comma" => "previous", "shift+comma" => "first", "shift+period" => "last"]),
+    action("view.close", "Close Viewer", "window-close-symbolic", "Close the viewer and return to the browse view.")
+        .within(VIEWER, Scope::View)
+        .keys(keys!["q", "escape"]),
+    action("view.pin", "Pin Viewer Header", "view-pin-symbolic", "Keep the viewer's header above the picture in fullscreen, and a video's controls shown.")
+        .within(VIEWER, Scope::View)
+        .keys(keys!["p"]),
+    action("view.toggle-thumbnail-bar", "Toggle Thumbnail Bar", "view-grid-symbolic", "Show or hide the viewer's thumbnail bar.")
+        .within(VIEWER, Scope::View)
+        .keys(keys!["t"]),
+    action("view.toggle-thumbnail-bar-pin", "Pin Thumbnail Bar", "view-pin-symbolic", "Keep the floating thumbnail bar shown, or let it hide until the pointer comes near.")
+        .within(VIEWER, Scope::View),
+    action("view.toggle-thumbnail-bar-overlay", "Toggle Thumbnail Bar Overlay", "window-restore-symbolic", "Float the thumbnail bar over the picture, or put it beside the picture.")
+        .within(VIEWER, Scope::View),
+    action("view.toggle-status-bar", "Toggle Status Bar", "view-continuous-symbolic", "Show or hide the status bar under the viewer's item.").within(VIEWER, Scope::View),
+    action(
+        "view.toggle-slideshow",
+        "Toggle Slideshow",
+        "media-skip-forward-symbolic",
+        "Run a slideshow, or stop it: show the next item in the folder or the playlist when a video ends or a picture has been up for the slideshow delay.",
+    )
+    .within(VIEWER, Scope::View)
+    .keys(keys!["n"]),
+    action(
+        "view.toggle-slideshow-shuffle",
+        "Toggle Slideshow Shuffle",
+        "media-playlist-shuffle-symbolic",
+        "Have the slideshow show the items in a random order, each once before any comes round again, or in order again.",
+    )
+    .within(VIEWER, Scope::View)
+    .keys(keys!["shift+n"]),
+    action("view.rotate", "Rotate", "object-rotate-right-symbolic", "Turn the picture or video by the angle bound: clockwise, or counter-clockwise with a negative angle.")
+        .within(VIEWER, Scope::View)
+        .taking(ValueInfo { label: "Degrees", unit: Unit::Degrees, min: -270.0, max: 270.0, step: 90.0, digits: 0, default: 90.0 }),
+    action("view.set-rotation", "Set Rotation", "object-rotate-right-symbolic", "Turn the picture or video to the angle bound, clockwise from how the file has it: 0, 90, 180 or 270 degrees.")
+        .within(VIEWER, Scope::View)
+        .taking(ValueInfo { label: "Degrees", unit: Unit::Degrees, min: 0.0, max: 270.0, step: 90.0, digits: 0, default: 0.0 }),
+    action("view.flip", "Flip", "object-flip-horizontal-symbolic", "Mirror the picture or video from left to right, or from top to bottom.")
+        .within(VIEWER, Scope::View)
+        .choosing(targets("Mirror", "horizontal", &[("horizontal", "Left-Right"), ("vertical", "Top-Bottom")])),
+    action("view.pan", "Pan", "go-next-symbolic", "Move the picture, or the zoomed part of the video, within the window.")
+        .within(VIEWER, Scope::View)
+        .choosing(targets("Direction", "up", PAN_DIRECTIONS))
+        .keys(keys![
+            "up" @ Image, "down" @ Image => "down", "left" @ Image => "left", "right" @ Image => "right",
+            "ctrl+shift+up" @ Video, "ctrl+shift+down" @ Video => "down", "ctrl+shift+left" @ Video => "left", "ctrl+shift+right" @ Video => "right",
+        ]),
+    // Pictures.
+    action("image.fit", "Fit", "zoom-fit-best-symbolic", "Scale the picture to the window, its width or its height, to cover it, cropping what overhangs, or show it at its own size.")
+        .within(PICTURE, Scope::Image)
+        .choosing(targets("Fit", "window", FIT_MODES))
+        .keys(keys!["1", "2" => "width", "3" => "height", "4" => "original", "5" => "fill"]),
+    action("image.fit-cycle", "Cycle Fit Mode", "zoom-fit-best-symbolic", "Switch to the next fit mode: window, width, height, fill, then original size.")
+        .within(PICTURE, Scope::Image)
+        .keys(keys!["f"]),
+    action("image.toggle-upscaled", "Toggle Upscaled", "image-x-generic-symbolic", "Switch between the picture and its upscaled copy.")
+        .within(PICTURE, Scope::Image)
+        .keys(keys!["u"]),
+    action("image.compare-upscaled", "Compare Upscaled", "view-dual-symbolic", "Show the upscaled picture beside its original, with a divider to drag between them.")
+        .within(PICTURE, Scope::Image)
+        .keys(keys!["shift+u"]),
+    // Videos.
+    action("video.play-pause", "Play / Pause", "media-playback-start-symbolic", "Play the video, or pause it while it plays.")
+        .within(VIDEO, Scope::Video)
+        .keys(keys!["space"]),
+    action("video.seek", "Seek", "media-seek-forward-symbolic", "Move the playback position by the number of seconds bound; a negative number goes back.")
+        .within(VIDEO, Scope::Video)
+        .taking(ValueInfo { label: "Seconds", unit: Unit::Seconds, min: -3600.0, max: 3600.0, step: 1.0, digits: 1, default: 10.0 })
+        .keys(keys!["right" * 5.0, "left" * -5.0]),
+    action("video.frame-seek", "Seek by Frames", "media-skip-forward-symbolic", "Step by the number of frames bound, forwards or back with a negative number.")
+        .within(VIDEO, Scope::Video)
+        .taking(ValueInfo { label: "Frames", unit: Unit::Frames, min: -1000.0, max: 1000.0, step: 1.0, digits: 0, default: 1.0 }),
+    action("video.set-speed", "Set Speed", "power-profile-performance-symbolic", "Play at the speed bound, such as 2 for double speed or 0.5 for half; 1 is normal.")
+        .within(VIDEO, Scope::Video)
+        .taking(ValueInfo { label: "Speed", unit: Unit::Times, min: MIN_SPEED, max: MAX_SPEED, step: 0.25, digits: 2, default: 1.0 }),
+    action("video.adjust-speed", "Adjust Speed", "power-profile-balanced-symbolic", "Change the playback speed by the percentage bound; a negative amount slows it.")
+        .within(VIDEO, Scope::Video)
+        .taking(ValueInfo { label: "Change", unit: Unit::Percent, min: -MAX_SPEED * 100.0, max: MAX_SPEED * 100.0, step: 5.0, digits: 0, default: 25.0 }),
+    action(
+        "video.volume",
+        "Adjust Volume",
+        "audio-volume-high-symbolic",
+        "Change the volume of the video shown, or of the application, by the percentage bound; a negative number turns it down.",
+    )
+    .within(VIDEO, Scope::Video)
+    .choosing(targets("Volume", VolumeTarget::Video.name(), VOLUME_TARGETS))
+    .taking(ValueInfo { label: "Change", unit: Unit::Percent, min: -100.0, max: 100.0, step: 1.0, digits: 0, default: 5.0 })
+    .keys(keys!["up" * 5.0, "down" * -5.0]),
+    action("video.mute", "Mute", "audio-volume-muted-symbolic", "Mute the sound, or unmute it.").within(VIDEO, Scope::Video).keys(keys!["m"]),
+    action("video.repeat", "Toggle Repeat", "media-playlist-repeat-symbolic", "Play the video again from the start when it ends, or stop repeating it.")
+        .within(VIDEO, Scope::Video)
+        .keys(keys!["r"]),
+    action("video.toggle-svp", "Toggle SVP", "video-display-symbolic", "Turn SVP frame interpolation on or off.").within(VIDEO, Scope::Video).keys(keys!["v"]),
+    action("video.toggle-backdrop", "Toggle Backdrop", "view-reveal-symbolic", "Fill the space round the video with a blurred, zoomed copy of it, or stop doing so.")
+        .within(VIDEO, Scope::Video),
+    action("video.toggle-crop", "Toggle Crop Detection", "edit-crop-symbolic", "Crop the video to its picture, or stop detecting where to crop it.").within(VIDEO, Scope::Video),
+    action("video.cycle-crop-ratio", "Cycle Crop Shape", "object-select-symbolic", "Cycle the shape the video is cropped to through auto and the standard aspect ratios.")
+        .within(VIDEO, Scope::Video),
+    action("video.edit-crop", "Edit Crop", "edit-crop-symbolic", "Drag the crop over the video, then apply it or cancel.").within(VIDEO, Scope::Video),
+    action("video.lock-crop", "Lock Crop", "changes-prevent-symbolic", "Hold the crop the video has now so it stops being detected, or let it be found again.")
+        .within(VIDEO, Scope::Video),
+    action(
+        "video.set-aspect",
+        "Set Aspect Ratio",
+        "video-display-symbolic",
+        "Set the output aspect ratio of the video to the ratio the binding chooses, or back to the video's own with Original.",
+    )
+    .within(VIDEO, Scope::Video)
+    .choosing(targets("Aspect ratio", "auto", ASPECT_TARGETS)),
+    action("video.cycle-aspect", "Cycle Aspect Ratio", "object-select-symbolic", "Cycle the output aspect ratio of the video through Original and the common aspect ratios.")
+        .within(VIDEO, Scope::Video),
+    action(
+        "video.timeline-set",
+        "Apply Settings From Here",
+        "document-edit-symbolic",
+        "From the position on, apply the video's turn, mirror, zoom, crop and speed as they are now, in place of any set for about here.",
+    )
+    .within(VIDEO, Scope::Video)
+    .keys(keys!["k"]),
+    action("video.timeline-remove", "Remove Settings Here", "edit-delete-symbolic", "Take away the settings that apply at the position, so the ones before them hold again.")
+        .within(VIDEO, Scope::Video)
+        .keys(keys!["shift+k"]),
+    action("video.timeline-clear", "Clear Timed Settings", "edit-clear-all-symbolic", "Take away every setting set to apply from a time on in the video.")
+        .within(VIDEO, Scope::Video)
+        .keys(keys!["ctrl+shift+k"]),
+    action("video.timeline-step", "Step Timed Settings", "media-skip-forward-symbolic", "Skip to the next or previous time settings apply from.")
+        .within(VIDEO, Scope::Video)
+        .choosing(targets("Direction", "next", NEXT_PREVIOUS))
+        .keys(keys!["l", "j" => "previous"]),
+    action("video.set-thumbnail-frame", "Set Thumbnail Frame", "view-grid-symbolic", "Make the frame the video shows now the one its thumbnail is made from.")
+        .within(VIDEO, Scope::Video),
+    // The playlist, from anywhere.
+    action(
+        "playlist.toggle",
+        "Add to or Remove from Playlist",
+        "list-add-symbolic",
+        "Add the item the viewer shows to the playlist, or the item under the cursor or the marked items while browsing, or remove them if they are already in it. A folder stands for the pictures and videos in and under it.",
+    )
+    .keys(keys!["i"]),
+    action("playlist.play", "Play Playlist", "media-playback-start-symbolic", "Show the playlist in the viewer, from the item it was left on. The folder being browsed stays as it is.")
+        .keys(keys!["ctrl+p"]),
+    action(
+        "playlist.step",
+        "Step Playlist",
+        "media-skip-forward-symbolic",
+        "Show the next or previous item in the playlist, going round at the ends, or the first or last. If the viewer is not showing the playlist, next and previous show it from the item it was left on.",
+    )
+    .choosing(targets("Item", "next", STEPS))
+    .keys(keys!["bracketright", "bracketleft" => "previous"]),
+    action("playlist.load", "Load Playlist", "document-open-symbolic", "Choose an M3U, PLS or XSPF file to load into the playlist."),
+    action("playlist.save", "Save Playlist", "document-save-as-symbolic", "Save the playlist as an M3U, PLS or XSPF file."),
+    action("playlist.clear", "Clear Playlist", "edit-clear-all-symbolic", "Remove everything from the playlist, after asking."),
+    action(
+        "playlist.shuffle",
+        "Shuffle Playlist",
+        "media-playlist-shuffle-symbolic",
+        "Shuffle the order the playlist plays in, or go back to the order its items were made in. The other order is kept either way.",
+    ),
+    // The playlist, while it has the focus.
+    action("playlist.move", "Move Items", "go-up-symbolic", "Move the selected playlist items up or down one place, or to the start or end of the playlist, together and keeping their order.")
+        .within(PLAYLIST, Scope::Playlist)
+        .choosing(targets("Where", "up", &[("up", "Up"), ("down", "Down"), ("top", "To Start"), ("bottom", "To End")]))
+        .keys(keys!["ctrl+up", "ctrl+down" => "down", "ctrl+home" => "top", "ctrl+end" => "bottom"]),
+    action("playlist.remove-selected", "Remove Selected Items", "list-remove-symbolic", "Remove the selected items from the playlist.")
+        .within(PLAYLIST, Scope::Playlist)
+        .keys(keys!["delete"]),
+    // The folder tree, while it has the focus.
+    action("tree.expand", "Expand Folder", "pan-end-symbolic", "Expand the selected folder in the folder tree.").within(TREE, Scope::Tree).keys(keys!["right"]),
+    action("tree.collapse", "Collapse Folder", "pan-down-symbolic", "Collapse the selected folder in the folder tree.").within(TREE, Scope::Tree).keys(keys!["left"]),
+];
+
+/// An action from an earlier catalogue, and what it is now: an action, with the target and value that stand for it
+/// when it is now one choice of an action that takes one. Bindings files and remote calls that still use the old name
+/// are read through this.
+pub struct Renamed {
+    pub old: &'static str,
+    pub new: &'static str,
+    pub target: Option<&'static str>,
+    pub value: Option<f64>,
+}
+
+const fn renamed(old: &'static str, new: &'static str) -> Renamed {
+    Renamed { old, new, target: None, value: None }
+}
+
+impl Renamed {
+    const fn to(self, target: &'static str) -> Self {
+        Self { target: Some(target), ..self }
+    }
+
+    const fn by(self, value: f64) -> Self {
+        Self { value: Some(value), ..self }
+    }
+
+    /// The context the old action's bindings were in unless they said another: the one its group gave it.
+    pub fn old_context(&self) -> Scope {
+        match self.old.split_once('.').map(|(group, _)| group) {
+            Some("browse") => Scope::Browse,
+            Some("view") => Scope::View,
+            Some("image") => Scope::Image,
+            Some("video") => Scope::Video,
+            Some("playlist") => Scope::Playlist,
+            Some("tree") => Scope::Tree,
+            _ => Scope::Global,
+        }
     }
 }
 
-/// Every built-in bindable action, in the order the editor lists them. The names, labels, icons and default keys
-/// follow pyimgv-gtk's catalogue. Actions that need a feature rsimgv does not have yet are left out.
-pub const ACTIONS: &[ActionInfo] = &[
-    ActionInfo {
-        name: "app.quit", description: "Close the application.", icon: "application-exit-symbolic", label: "Quit", defaults: &["ctrl+q"],
-    },
-    ActionInfo {
-        name: "win.settings", description: "Open the settings window.", icon: "preferences-system-symbolic", label: "Settings", defaults: &["ctrl+comma"],
-    },
-    ActionInfo {
-        name: "win.settings-keybindings", description: "Open the settings on the Keybindings page.", icon: "preferences-desktop-keyboard-symbolic", label: "Edit Keybindings", defaults: &["ctrl+shift+comma"],
-    },
-    ActionInfo {
-        name: "win.open-folder", description: "Choose a folder to browse in this window.", icon: "folder-open-symbolic", label: "Open Folder", defaults: &["ctrl+o"],
-    },
-    ActionInfo {
-        name: "win.edit-location", description: "Type a path to open, in the path bar.", icon: "document-edit-symbolic", label: "Edit Location", defaults: &["ctrl+l"],
-    },
-    ActionInfo {
-        name: "win.navigate-back", description: "Go back to the folder shown before this one.", icon: "go-previous-symbolic", label: "Back", defaults: &["alt+left"],
-    },
-    ActionInfo {
-        name: "win.navigate-forward", description: "Go forward to the folder after this one in the history.", icon: "go-next-symbolic", label: "Forward", defaults: &["alt+right"],
-    },
-    ActionInfo {
-        name: "win.navigate-up", description: "Go to the parent folder.", icon: "go-up-symbolic", label: "Go Up", defaults: &["alt+up"],
-    },
-    ActionInfo {
-        name: "win.next-folder", description: "Go to the next folder in depth-first order of the folder tree. In the viewer, go to the next folder with a picture or video and show its first one.", icon: "go-down-symbolic", label: "Next Folder", defaults: &[],
-    },
-    ActionInfo {
-        name: "win.previous-folder", description: "Go to the previous folder in depth-first order of the folder tree. In the viewer, go to the previous folder with a picture or video and show its first one.", icon: "go-up-symbolic", label: "Previous Folder", defaults: &[],
-    },
-    ActionInfo {
-        name: "win.next-media-folder", description: "Go to the next folder with a picture or video, and select its first one.", icon: "go-down-symbolic", label: "Next Media Folder", defaults: &[],
-    },
-    ActionInfo {
-        name: "win.previous-media-folder", description: "Go to the previous folder with a picture or video, and select its last one.", icon: "go-up-symbolic", label: "Previous Media Folder", defaults: &[],
-    },
-    ActionInfo {
-        name: "win.bookmark-folder", description: "Bookmark the folder shown, under a name you choose.", icon: "bookmark-new-symbolic", label: "Bookmark Folder", defaults: &["ctrl+d"],
-    },
-    ActionInfo {
-        name: "win.toggle-bookmarks", description: "Expand or collapse the bookmarks list in the sidebar.", icon: "user-bookmarks-symbolic", label: "Toggle Bookmarks", defaults: &[],
-    },
-    ActionInfo {
-        name: "win.playlist-toggle", description: "Add the item the viewer shows to the playlist, or the item under the cursor or the marked items while browsing, or remove them if they are already in it. A folder stands for the pictures and videos in and under it.", icon: "list-add-symbolic", label: "Add to or Remove from Playlist", defaults: &["i"],
-    },
-    ActionInfo {
-        name: "win.playlist-play", description: "Show the playlist in the viewer, from the item it was left on. The folder being browsed stays as it is.", icon: "media-playback-start-symbolic", label: "Play Playlist", defaults: &["ctrl+p"],
-    },
-    ActionInfo {
-        name: "win.playlist-next", description: "Show the next item in the playlist, going round to the first after the last. If the viewer is not showing the playlist, show the playlist from the item it was left on.", icon: "media-skip-forward-symbolic", label: "Next Playlist Item", defaults: &["bracketright"],
-    },
-    ActionInfo {
-        name: "win.playlist-previous", description: "Show the item before this one in the playlist, going round to the last before the first. If the viewer is not showing the playlist, show the playlist from the item it was left on.", icon: "media-skip-backward-symbolic", label: "Previous Playlist Item", defaults: &["bracketleft"],
-    },
-    ActionInfo {
-        name: "win.playlist-first", description: "Show the first item in the playlist.", icon: "go-first-symbolic", label: "First Playlist Item", defaults: &[],
-    },
-    ActionInfo {
-        name: "win.playlist-last", description: "Show the last item in the playlist.", icon: "go-last-symbolic", label: "Last Playlist Item", defaults: &[],
-    },
-    ActionInfo {
-        name: "win.playlist-load", description: "Choose an M3U, PLS or XSPF file to load into the playlist.", icon: "document-open-symbolic", label: "Load Playlist", defaults: &[],
-    },
-    ActionInfo {
-        name: "win.playlist-save", description: "Save the playlist as an M3U, PLS or XSPF file.", icon: "document-save-as-symbolic", label: "Save Playlist", defaults: &[],
-    },
-    ActionInfo {
-        name: "win.playlist-clear", description: "Remove everything from the playlist, after asking.", icon: "edit-clear-all-symbolic", label: "Clear Playlist", defaults: &[],
-    },
-    ActionInfo {
-        name: "win.playlist-shuffle", description: "Shuffle the order the playlist plays in, or go back to the order its items were made in. The other order is kept either way.", icon: "media-playlist-shuffle-symbolic", label: "Shuffle Playlist", defaults: &[],
-    },
-    ActionInfo {
-        name: "win.playlist-detach", description: "Take the playlist out into a window of its own, or put it back beside the browse view.", icon: "window-new-symbolic", label: "Detach Playlist", defaults: &[],
-    },
-    ActionInfo {
-        name: "win.toggle-playlist", description: "Show the playlist beside the browse view, on the side opposite the sidebar, or hide it. While it is in its own window, that window comes forward.", icon: "view-list-symbolic", label: "Toggle Playlist Panel", defaults: &["ctrl+shift+p"],
-    },
-    ActionInfo {
-        name: "win.toggle-filesystem", description: "Expand or collapse the folder tree in the sidebar.", icon: "drive-harddisk-symbolic", label: "Toggle Filesystem", defaults: &[],
-    },
-    ActionInfo {
-        name: "win.toggle-sidebar", description: "Show or hide the sidebar.", icon: "sidebar-show-symbolic", label: "Toggle Sidebar", defaults: &["f9"],
-    },
-    ActionInfo {
-        name: "win.focus-tree", description: "Move the keyboard focus to the folder tree, showing the sidebar if it is hidden.", icon: "folder-open-symbolic", label: "Focus Folder Tree", defaults: &[],
-    },
-    ActionInfo {
-        name: "win.focus-playlist", description: "Move the keyboard focus to the playlist, showing it if it is hidden.", icon: "view-list-symbolic", label: "Focus Playlist", defaults: &[],
-    },
-    ActionInfo {
-        name: "win.focus-viewer", description: "Move the keyboard focus to the viewer while it is open, or else to the browse view.", icon: "view-reveal-symbolic", label: "Focus Browser / Viewer", defaults: &[],
-    },
-    ActionInfo {
-        name: "win.toggle-viewer", description: "Show the selected picture or video in the viewer, or return to the browse view, without changing the item shown or selected.", icon: "view-reveal-symbolic", label: "Toggle Viewer", defaults: &["b"],
-    },
-    ActionInfo {
-        name: "win.focus-cycle", description: "Move the keyboard focus to the next of the folder tree, the browse view or viewer, and the playlist, skipping any that is hidden.", icon: "media-playlist-repeat-symbolic", label: "Cycle Focus", defaults: &["f6"],
-    },
-    ActionInfo {
-        name: "win.focus-cycle-reverse", description: "Move the keyboard focus to the previous of the playlist, the browse view or viewer, and the folder tree, skipping any that is hidden.", icon: "media-playlist-repeat-symbolic", label: "Cycle Focus Backwards", defaults: &["shift+f6"],
-    },
-    ActionInfo {
-        name: "win.toggle-keybinds", description: "Show or hide a list of the keybindings in force where you are: the ones for browsing, or for the viewer, a picture or a video, and the global ones.", icon: "input-keyboard-symbolic", label: "Toggle Keybinds Overlay", defaults: &["f1"],
-    },
-    ActionInfo {
-        name: "win.toggle-fullscreen", description: "Switch the window between fullscreen and windowed.", icon: "view-fullscreen-symbolic", label: "Fullscreen", defaults: &["f11"],
-    },
-    ActionInfo {
-        name: NOTIFY_ACTION, description: "Show a message over the window. Each binding sets the message, its level and how many seconds it stays.", icon: "dialog-information-symbolic", label: "Show Notification", defaults: &[],
-    },
-    ActionInfo {
-        name: SCRIPT_ACTION, description: "Run one of the scripts from the Scripts page on the item under the cursor while browsing, or on the item the viewer shows. Each binding picks its script.", icon: "utilities-terminal-symbolic", label: "Run Script", defaults: &[],
-    },
-    ActionInfo {
-        name: "browse.cursor-up", description: "Move the cursor up one row.", icon: "go-up-symbolic", label: "Move Up", defaults: &["up", "w"],
-    },
-    ActionInfo {
-        name: "browse.cursor-down", description: "Move the cursor down one row.", icon: "go-down-symbolic", label: "Move Down", defaults: &["down", "s"],
-    },
-    ActionInfo {
-        name: "browse.cursor-previous", description: "Move the cursor to the item before it.", icon: "go-previous-symbolic", label: "Move Left", defaults: &["left", "a"],
-    },
-    ActionInfo {
-        name: "browse.cursor-next", description: "Move the cursor to the item after it.", icon: "go-next-symbolic", label: "Move Right", defaults: &["right", "d"],
-    },
-    ActionInfo {
-        name: "browse.cursor-page-up", description: "Move the cursor up one page.", icon: "pan-up-symbolic", label: "Page Up", defaults: &["page_up"],
-    },
-    ActionInfo {
-        name: "browse.cursor-page-down", description: "Move the cursor down one page.", icon: "pan-down-symbolic", label: "Page Down", defaults: &["page_down"],
-    },
-    ActionInfo {
-        name: "browse.keep-up", description: "Move the cursor up one row, keeping the marked items.", icon: "go-up-symbolic", label: "Move Up Keeping Selection", defaults: &["ctrl+up"],
-    },
-    ActionInfo {
-        name: "browse.keep-down", description: "Move the cursor down one row, keeping the marked items.", icon: "go-down-symbolic", label: "Move Down Keeping Selection", defaults: &["ctrl+down"],
-    },
-    ActionInfo {
-        name: "browse.keep-previous", description: "Move the cursor to the item before it, keeping the marked items.", icon: "go-previous-symbolic", label: "Move Left Keeping Selection", defaults: &["ctrl+left"],
-    },
-    ActionInfo {
-        name: "browse.keep-next", description: "Move the cursor to the item after it, keeping the marked items.", icon: "go-next-symbolic", label: "Move Right Keeping Selection", defaults: &["ctrl+right"],
-    },
-    ActionInfo {
-        name: "browse.keep-page-up", description: "Move the cursor up one page, keeping the marked items.", icon: "pan-up-symbolic", label: "Page Up Keeping Selection", defaults: &["ctrl+page_up"],
-    },
-    ActionInfo {
-        name: "browse.keep-page-down", description: "Move the cursor down one page, keeping the marked items.", icon: "pan-down-symbolic", label: "Page Down Keeping Selection", defaults: &["ctrl+page_down"],
-    },
-    ActionInfo {
-        name: "browse.extend-up", description: "Move the cursor up one row, marking every item from the anchor to it.", icon: "go-up-symbolic", label: "Extend Selection Up", defaults: &["shift+up"],
-    },
-    ActionInfo {
-        name: "browse.extend-down", description: "Move the cursor down one row, marking every item from the anchor to it.", icon: "go-down-symbolic", label: "Extend Selection Down", defaults: &["shift+down"],
-    },
-    ActionInfo {
-        name: "browse.extend-previous", description: "Move the cursor to the item before it, marking every item from the anchor to it.", icon: "go-previous-symbolic", label: "Extend Selection Left", defaults: &["shift+left"],
-    },
-    ActionInfo {
-        name: "browse.extend-next", description: "Move the cursor to the item after it, marking every item from the anchor to it.", icon: "go-next-symbolic", label: "Extend Selection Right", defaults: &["shift+right"],
-    },
-    ActionInfo {
-        name: "browse.extend-page-up", description: "Move the cursor up one page, marking every item from the anchor to it.", icon: "pan-up-symbolic", label: "Extend Selection Page Up", defaults: &["shift+page_up"],
-    },
-    ActionInfo {
-        name: "browse.extend-page-down", description: "Move the cursor down one page, marking every item from the anchor to it.", icon: "pan-down-symbolic", label: "Extend Selection Page Down", defaults: &["shift+page_down"],
-    },
-    ActionInfo {
-        name: "browse.toggle-mark", description: "Mark the item under the cursor, or unmark it if it is marked, leaving the other marks as they are.", icon: "emblem-default-symbolic", label: "Toggle Selection", defaults: &["ctrl+space"],
-    },
-    ActionInfo {
-        name: "browse.first", description: "Move the cursor to the first item.", icon: "go-first-symbolic", label: "First Item", defaults: &["home"],
-    },
-    ActionInfo {
-        name: "browse.last", description: "Move the cursor to the last item.", icon: "go-last-symbolic", label: "Last Item", defaults: &["end"],
-    },
-    ActionInfo {
-        name: "browse.select-all", description: "Mark every item in the folder, to act on them together.", icon: "edit-select-all-symbolic", label: "Select All", defaults: &["ctrl+a"],
-    },
-    ActionInfo {
-        name: "browse.open", description: "Open the item under the cursor: a folder is browsed, a picture or video is shown in the viewer.", icon: "document-open-symbolic", label: "Open", defaults: &["e", "return"],
-    },
-    ActionInfo {
-        name: "browse.properties", description: "Show the properties of the marked items, or of the item under the cursor, or of the folder if there is none: what they are, how big, when they changed, and their permissions.", icon: "document-properties-symbolic", label: "Properties", defaults: &["alt+return"],
-    },
-    ActionInfo {
-        name: "browse.show-tooltip", description: "Show the description of the item under the cursor, which otherwise opens only when the pointer rests over an item.", icon: "dialog-information-symbolic", label: "Show Tooltip", defaults: &[],
-    },
-    ActionInfo {
-        name: "browse.up-directory", description: "Go to the parent folder.", icon: "go-up-symbolic", label: "Up Directory", defaults: &["q", "backspace"],
-    },
-    ActionInfo {
-        name: "browse.thumbnail-larger", description: "Make the items in the browse view larger.", icon: "zoom-in-symbolic", label: "Larger Thumbnails", defaults: &["ctrl+shift+equal", "ctrl+equal"],
-    },
-    ActionInfo {
-        name: "browse.thumbnail-smaller", description: "Make the items in the browse view smaller.", icon: "zoom-out-symbolic", label: "Smaller Thumbnails", defaults: &["ctrl+minus"],
-    },
-    ActionInfo {
-        name: "browse.toggle-hidden", description: "Show or hide hidden files and folders.", icon: "view-reveal-symbolic", label: "Toggle Hidden Files", defaults: &["ctrl+h"],
-    },
-    ActionInfo {
-        name: "browse.toggle-media-only", description: "Show only pictures and videos, or every file.", icon: "video-x-generic-symbolic", label: "Toggle Media Only", defaults: &["ctrl+m"],
-    },
-    ActionInfo {
-        name: "browse.toggle-search", description: "Show the search bar under the header, to filter the items by name or an attribute and include subfolders, or hide it and show every item again.", icon: "system-search-symbolic", label: "Toggle Search", defaults: &["ctrl+shift+f"],
-    },
-    ActionInfo {
-        name: "browse.toggle-filename", description: "Show or hide each item's filename.", icon: "insert-text-symbolic", label: "Toggle Filename", defaults: &[],
-    },
-    ActionInfo {
-        name: "browse.toggle-item-info", description: "Show or hide each item's information under its name.", icon: "dialog-information-symbolic", label: "Toggle Item Info", defaults: &[],
-    },
-    ActionInfo {
-        name: "playlist.cursor-up", description: "Select only the row above the selected ones in the playlist, or the last row if none is selected.", icon: "go-up-symbolic", label: "Select Previous Row", defaults: &["up"],
-    },
-    ActionInfo {
-        name: "playlist.cursor-down", description: "Select only the row below the selected ones in the playlist, or the first row if none is selected.", icon: "go-down-symbolic", label: "Select Next Row", defaults: &["down"],
-    },
-    ActionInfo {
-        name: "playlist.extend-up", description: "Add the row above the selected ones to the selection.", icon: "go-up-symbolic", label: "Extend Selection Up", defaults: &["shift+up"],
-    },
-    ActionInfo {
-        name: "playlist.extend-down", description: "Add the row below the selected ones to the selection.", icon: "go-down-symbolic", label: "Extend Selection Down", defaults: &["shift+down"],
-    },
-    ActionInfo {
-        name: "playlist.select-all", description: "Select every row of the playlist that the search shows.", icon: "edit-select-all-symbolic", label: "Select All", defaults: &["ctrl+a"],
-    },
-    ActionInfo {
-        name: "playlist.move-up", description: "Move the selected playlist items up one place, together.", icon: "go-up-symbolic", label: "Move Items Up", defaults: &["ctrl+up"],
-    },
-    ActionInfo {
-        name: "playlist.move-down", description: "Move the selected playlist items down one place, together.", icon: "go-down-symbolic", label: "Move Items Down", defaults: &["ctrl+down"],
-    },
-    ActionInfo {
-        name: "playlist.move-top", description: "Move the selected playlist items to the start of the playlist, keeping their order.", icon: "go-top-symbolic", label: "Move Items to Start", defaults: &["ctrl+home"],
-    },
-    ActionInfo {
-        name: "playlist.move-bottom", description: "Move the selected playlist items to the end of the playlist, keeping their order.", icon: "go-bottom-symbolic", label: "Move Items to End", defaults: &["ctrl+end"],
-    },
-    ActionInfo {
-        name: "playlist.toggle-search", description: "Show the playlist's search field, or hide it and show every item again.", icon: "system-search-symbolic", label: "Toggle Search", defaults: &["ctrl+f"],
-    },
-    ActionInfo {
-        name: "playlist.focus-search", description: "Show the playlist's search field if it is hidden, and move the focus to it.", icon: "edit-find-symbolic", label: "Focus Search", defaults: &[],
-    },
-    ActionInfo {
-        name: "tree.cursor-up", description: "Select the folder above the selected one in the folder tree, or the last one if none is selected.", icon: "go-up-symbolic", label: "Select Previous Folder", defaults: &["up"],
-    },
-    ActionInfo {
-        name: "tree.cursor-down", description: "Select the folder below the selected one in the folder tree, or the first one if none is selected.", icon: "go-down-symbolic", label: "Select Next Folder", defaults: &["down"],
-    },
-    ActionInfo {
-        name: "tree.first", description: "Select the first row of the folder tree.", icon: "go-first-symbolic", label: "First Folder", defaults: &["home"],
-    },
-    ActionInfo {
-        name: "tree.last", description: "Select the last visible row of the folder tree.", icon: "go-last-symbolic", label: "Last Folder", defaults: &["end"],
-    },
-    ActionInfo {
-        name: "tree.activate", description: "Expand the selected folder in the folder tree, or collapse it if it is expanded.", icon: "go-next-symbolic", label: "Toggle Folder", defaults: &["return"],
-    },
-    ActionInfo {
-        name: "tree.expand", description: "Expand the selected folder in the folder tree.", icon: "pan-end-symbolic", label: "Expand Folder", defaults: &["right"],
-    },
-    ActionInfo {
-        name: "tree.collapse", description: "Collapse the selected folder in the folder tree.", icon: "pan-down-symbolic", label: "Collapse Folder", defaults: &["left"],
-    },
-    ActionInfo {
-        name: "view.previous", description: "Show the picture or video before this one in the folder, or in the playlist while the viewer shows that.", icon: "go-previous-symbolic", label: "Previous Item", defaults: &["comma"],
-    },
-    ActionInfo {
-        name: "view.next", description: "Show the picture or video after this one in the folder, or in the playlist while the viewer shows that.", icon: "go-next-symbolic", label: "Next Item", defaults: &["period"],
-    },
-    ActionInfo {
-        name: "view.first", description: "Show the first picture or video in the folder, or in the playlist while the viewer shows that.", icon: "go-first-symbolic", label: "First Item", defaults: &["shift+comma"],
-    },
-    ActionInfo {
-        name: "view.last", description: "Show the last picture or video in the folder, or in the playlist while the viewer shows that.", icon: "go-last-symbolic", label: "Last Item", defaults: &["shift+period"],
-    },
-    ActionInfo {
-        name: "view.close", description: "Close the viewer and return to the browse view.", icon: "window-close-symbolic", label: "Close Viewer", defaults: &["q", "escape"],
-    },
-    ActionInfo {
-        name: "view.pin", description: "Keep the viewer's header above the picture in fullscreen, and a video's controls shown.", icon: "view-pin-symbolic", label: "Pin Viewer Header", defaults: &["p"],
-    },
-    ActionInfo {
-        name: "view.toggle-thumbnail-bar", description: "Show or hide the viewer's thumbnail bar.", icon: "view-grid-symbolic", label: "Toggle Thumbnail Bar", defaults: &["t"],
-    },
-    ActionInfo {
-        name: "view.toggle-thumbnail-bar-pin", description: "Keep the floating thumbnail bar shown, or let it hide until the pointer comes near.", icon: "view-pin-symbolic", label: "Pin Thumbnail Bar", defaults: &[],
-    },
-    ActionInfo {
-        name: "view.toggle-thumbnail-bar-overlay", description: "Float the thumbnail bar over the picture, or put it beside the picture.", icon: "window-restore-symbolic", label: "Toggle Thumbnail Bar Overlay", defaults: &[],
-    },
-    ActionInfo {
-        name: "view.toggle-slideshow", description: "Run a slideshow, or stop it: show the next item in the folder or the playlist when a video ends or a picture has been up for the slideshow delay.", icon: "media-skip-forward-symbolic", label: "Toggle Slideshow", defaults: &["n"],
-    },
-    ActionInfo {
-        name: "view.toggle-slideshow-shuffle", description: "Have the slideshow show the items in a random order, each once before any comes round again, or in order again.", icon: "media-playlist-shuffle-symbolic", label: "Toggle Slideshow Shuffle", defaults: &["shift+n"],
-    },
-    ActionInfo {
-        name: "view.toggle-status-bar", description: "Show or hide the status bar under the viewer's item.", icon: "view-continuous-symbolic", label: "Toggle Status Bar", defaults: &[],
-    },
-    ActionInfo {
-        name: "view.rotate-clockwise", description: "Turn the picture or video a quarter turn clockwise.", icon: "object-rotate-right-symbolic", label: "Rotate Clockwise", defaults: &[],
-    },
-    ActionInfo {
-        name: "view.rotate-counter-clockwise", description: "Turn the picture or video a quarter turn counter-clockwise.", icon: "object-rotate-left-symbolic", label: "Rotate Counter-Clockwise", defaults: &[],
-    },
-    ActionInfo {
-        name: "view.set-rotation", description: "Turn the picture or video to the angle bound, clockwise from how the file has it: 0, 90, 180 or 270 degrees.", icon: "object-rotate-right-symbolic", label: "Set Rotation", defaults: &[],
-    },
-    ActionInfo {
-        name: "view.flip-vertical", description: "Mirror the picture or video from top to bottom.", icon: "object-flip-vertical-symbolic", label: "Flip Top-Bottom", defaults: &[],
-    },
-    ActionInfo {
-        name: "view.flip-horizontal", description: "Mirror the picture or video from left to right.", icon: "object-flip-horizontal-symbolic", label: "Flip Left-Right", defaults: &[],
-    },
-    ActionInfo {
-        name: "image.zoom-in", description: "Enlarge the picture.", icon: "zoom-in-symbolic", label: "Zoom In", defaults: &["shift+equal", "equal"],
-    },
-    ActionInfo {
-        name: "image.zoom-out", description: "Shrink the picture.", icon: "zoom-out-symbolic", label: "Zoom Out", defaults: &["minus"],
-    },
-    ActionInfo {
-        name: "image.zoom-in-at-pointer", description: "Enlarge the picture, keeping the point under the pointer in place.", icon: "zoom-in-symbolic", label: "Zoom In at Pointer", defaults: &[],
-    },
-    ActionInfo {
-        name: "image.zoom-out-at-pointer", description: "Shrink the picture, keeping the point under the pointer in place.", icon: "zoom-out-symbolic", label: "Zoom Out at Pointer", defaults: &[],
-    },
-    ActionInfo {
-        name: "image.fit-cycle", description: "Switch to the next fit mode: window, width, height, fill, then original size.", icon: "zoom-fit-best-symbolic", label: "Cycle Fit Mode", defaults: &["f"],
-    },
-    ActionInfo {
-        name: "image.fit-window", description: "Scale the picture to fit the window.", icon: "zoom-fit-best-symbolic", label: "Fit Window", defaults: &["1"],
-    },
-    ActionInfo {
-        name: "image.fit-width", description: "Scale the picture to the width of the window.", icon: "zoom-fit-best-symbolic", label: "Fit Width", defaults: &["2"],
-    },
-    ActionInfo {
-        name: "image.fit-height", description: "Scale the picture to the height of the window.", icon: "zoom-fit-best-symbolic", label: "Fit Height", defaults: &["3"],
-    },
-    ActionInfo {
-        name: "image.fit-fill", description: "Scale the picture to cover the window, cropping what overhangs.", icon: "zoom-fit-best-symbolic", label: "Fill Window", defaults: &["5"],
-    },
-    ActionInfo {
-        name: "image.fit-original", description: "Show the picture at its own size.", icon: "zoom-original-symbolic", label: "Original Size", defaults: &["4"],
-    },
-    ActionInfo {
-        name: "image.toggle-upscaled", description: "Switch between the picture and its upscaled copy.", icon: "image-x-generic-symbolic", label: "Toggle Upscaled", defaults: &["u"],
-    },
-    ActionInfo {
-        name: "image.compare-upscaled", description: "Show the upscaled picture beside its original, with a divider to drag between them.", icon: "view-dual-symbolic", label: "Compare Upscaled", defaults: &["shift+u"],
-    },
-    ActionInfo {
-        name: "image.pan-up", description: "Move the picture up within the window.", icon: "go-up-symbolic", label: "Pan Up", defaults: &["up"],
-    },
-    ActionInfo {
-        name: "image.pan-down", description: "Move the picture down within the window.", icon: "go-down-symbolic", label: "Pan Down", defaults: &["down"],
-    },
-    ActionInfo {
-        name: "image.pan-left", description: "Move the picture left within the window.", icon: "go-previous-symbolic", label: "Pan Left", defaults: &["left"],
-    },
-    ActionInfo {
-        name: "image.pan-right", description: "Move the picture right within the window.", icon: "go-next-symbolic", label: "Pan Right", defaults: &["right"],
-    },
-    ActionInfo {
-        name: "video.play-pause", description: "Play the video, or pause it while it plays.", icon: "media-playback-start-symbolic", label: "Play / Pause", defaults: &["space"],
-    },
-    ActionInfo {
-        name: "video.seek-forward", description: "Skip forward 5 seconds.", icon: "media-seek-forward-symbolic", label: "Seek Forward", defaults: &["right"],
-    },
-    ActionInfo {
-        name: "video.seek-backward", description: "Skip back 5 seconds.", icon: "media-seek-backward-symbolic", label: "Seek Backward", defaults: &["left"],
-    },
-    ActionInfo {
-        name: "video.seek", description: "Move the playback position by the number of seconds bound; a negative number goes back.", icon: "media-seek-forward-symbolic", label: "Seek", defaults: &[],
-    },
-    ActionInfo {
-        name: "video.frame-seek", description: "Step by the number of frames bound, forwards or back with a negative number.", icon: "media-skip-forward-symbolic", label: "Seek by Frames", defaults: &[],
-    },
-    ActionInfo {
-        name: "video.set-speed", description: "Play at the speed bound, such as 2 for double speed or 0.5 for half; 1 is normal.", icon: "power-profile-performance-symbolic", label: "Set Speed", defaults: &[],
-    },
-    ActionInfo {
-        name: "video.adjust-speed", description: "Change the playback speed by the amount bound, such as 0.25 faster; a negative amount slows it.", icon: "power-profile-balanced-symbolic", label: "Adjust Speed", defaults: &[],
-    },
-    ActionInfo {
-        name: "video.volume-up", description: "Raise the volume of the video shown, or of the application.", icon: "audio-volume-high-symbolic", label: "Volume Up", defaults: &["up"],
-    },
-    ActionInfo {
-        name: "video.volume-down", description: "Lower the volume of the video shown, or of the application.", icon: "audio-volume-low-symbolic", label: "Volume Down", defaults: &["down"],
-    },
-    ActionInfo {
-        name: "video.volume", description: "Change the volume of the video shown, or of the application, by the percentage bound; a negative number turns it down.", icon: "audio-volume-high-symbolic", label: "Adjust Volume", defaults: &[],
-    },
-    ActionInfo {
-        name: "video.mute", description: "Mute the sound, or unmute it.", icon: "audio-volume-muted-symbolic", label: "Mute", defaults: &["m"],
-    },
-    ActionInfo {
-        name: "video.toggle-svp", description: "Turn SVP frame interpolation on or off.", icon: "video-display-symbolic", label: "Toggle SVP", defaults: &["v"],
-    },
-    ActionInfo {
-        name: "video.toggle-backdrop", description: "Fill the space round the video with a blurred, zoomed copy of it, or stop doing so.", icon: "view-reveal-symbolic", label: "Toggle Backdrop", defaults: &[],
-    },
-    ActionInfo {
-        name: "video.toggle-crop", description: "Crop the video to its picture, or stop detecting where to crop it.", icon: "edit-crop-symbolic", label: "Toggle Crop Detection", defaults: &[],
-    },
-    ActionInfo {
-        name: "video.cycle-crop-ratio", description: "Cycle the shape the video is cropped to through auto and the standard aspect ratios.", icon: "object-select-symbolic", label: "Cycle Crop Shape", defaults: &[],
-    },
-    ActionInfo {
-        name: "video.set-aspect", description: "Set the output aspect ratio of the video to the ratio the binding chooses, or back to the video's own with Original.", icon: "video-display-symbolic", label: "Set Aspect Ratio", defaults: &[],
-    },
-    ActionInfo {
-        name: "video.cycle-aspect", description: "Cycle the output aspect ratio of the video through Original and the common aspect ratios.", icon: "object-select-symbolic", label: "Cycle Aspect Ratio", defaults: &[],
-    },
-    ActionInfo {
-        name: "video.edit-crop", description: "Drag the crop over the video, then apply it or cancel.", icon: "edit-crop-symbolic", label: "Edit Crop", defaults: &[],
-    },
-    ActionInfo {
-        name: "video.lock-crop", description: "Hold the crop the video has now so it stops being detected, or let it be found again.", icon: "changes-prevent-symbolic", label: "Lock Crop", defaults: &[],
-    },
-    ActionInfo {
-        name: "video.zoom-in", description: "Zoom in on the video.", icon: "zoom-in-symbolic", label: "Zoom In Video", defaults: &["shift+equal", "equal"],
-    },
-    ActionInfo {
-        name: "video.zoom-out", description: "Zoom out from the video.", icon: "zoom-out-symbolic", label: "Zoom Out Video", defaults: &["minus"],
-    },
-    ActionInfo {
-        name: "video.zoom-reset", description: "Show all of the video again.", icon: "zoom-fit-best-symbolic", label: "Reset Video Zoom", defaults: &["0"],
-    },
-    ActionInfo {
-        name: "video.pan-left", description: "Move the zoomed part of the video to the left.", icon: "go-previous-symbolic", label: "Pan Video Left", defaults: &["ctrl+shift+left"],
-    },
-    ActionInfo {
-        name: "video.pan-right", description: "Move the zoomed part of the video to the right.", icon: "go-next-symbolic", label: "Pan Video Right", defaults: &["ctrl+shift+right"],
-    },
-    ActionInfo {
-        name: "video.pan-up", description: "Move the zoomed part of the video up.", icon: "go-up-symbolic", label: "Pan Video Up", defaults: &["ctrl+shift+up"],
-    },
-    ActionInfo {
-        name: "video.pan-down", description: "Move the zoomed part of the video down.", icon: "go-down-symbolic", label: "Pan Video Down", defaults: &["ctrl+shift+down"],
-    },
-    ActionInfo {
-        name: "video.timeline-set", description: "From the position on, apply the video's turn, mirror, zoom, crop and speed as they are now, in place of any set for about here.", icon: "document-edit-symbolic", label: "Apply Settings From Here", defaults: &["k"],
-    },
-    ActionInfo {
-        name: "video.timeline-remove", description: "Take away the settings that apply at the position, so the ones before them hold again.", icon: "edit-delete-symbolic", label: "Remove Settings Here", defaults: &["shift+k"],
-    },
-    ActionInfo {
-        name: "video.timeline-clear", description: "Take away every setting set to apply from a time on in the video.", icon: "edit-clear-all-symbolic", label: "Clear Timed Settings", defaults: &["ctrl+shift+k"],
-    },
-    ActionInfo {
-        name: "video.timeline-previous", description: "Skip to the previous time settings apply from.", icon: "media-skip-backward-symbolic", label: "Previous Timed Settings", defaults: &["j"],
-    },
-    ActionInfo {
-        name: "video.timeline-next", description: "Skip to the next time settings apply from.", icon: "media-skip-forward-symbolic", label: "Next Timed Settings", defaults: &["l"],
-    },
-    ActionInfo {
-        name: "video.set-thumbnail-frame", description: "Make the frame the video shows now the one its thumbnail is made from.", icon: "view-grid-symbolic", label: "Set Thumbnail Frame", defaults: &[],
-    },
-    ActionInfo {
-        name: "video.repeat", description: "Play the video again from the start when it ends, or stop repeating it.", icon: "media-playlist-repeat-symbolic", label: "Toggle Repeat", defaults: &["r"],
-    },
+/// Every action of the first bindings file schema that is now called something else, or is one choice of another.
+/// Where several old actions became one, each is the part of it bound in its old context with its target and value.
+pub const RENAMED: &[Renamed] = &[
+    renamed("win.settings-keybindings", "win.settings").to("keybindings"),
+    renamed("win.navigate-back", "nav.back"),
+    renamed("win.navigate-forward", "nav.forward"),
+    renamed("win.navigate-up", "nav.up"),
+    renamed("browse.up-directory", "nav.up"),
+    renamed("win.next-folder", "nav.folder").to("next"),
+    renamed("win.previous-folder", "nav.folder").to("previous"),
+    renamed("win.next-media-folder", "nav.folder").to("next-media"),
+    renamed("win.previous-media-folder", "nav.folder").to("previous-media"),
+    renamed("win.open-folder", "nav.open-folder"),
+    renamed("win.edit-location", "nav.edit-location"),
+    renamed("win.bookmark-folder", "nav.bookmark"),
+    renamed("win.focus-cycle", "win.focus").to("next"),
+    renamed("win.focus-cycle-reverse", "win.focus").to("previous"),
+    renamed("win.focus-tree", "win.focus").to("tree"),
+    renamed("win.focus-playlist", "win.focus").to("playlist"),
+    renamed("win.focus-viewer", "win.focus").to("content"),
+    renamed("win.playlist-toggle", "playlist.toggle"),
+    renamed("win.playlist-play", "playlist.play"),
+    renamed("win.playlist-next", "playlist.step").to("next"),
+    renamed("win.playlist-previous", "playlist.step").to("previous"),
+    renamed("win.playlist-first", "playlist.step").to("first"),
+    renamed("win.playlist-last", "playlist.step").to("last"),
+    renamed("win.playlist-load", "playlist.load"),
+    renamed("win.playlist-save", "playlist.save"),
+    renamed("win.playlist-clear", "playlist.clear"),
+    renamed("win.playlist-shuffle", "playlist.shuffle"),
+    renamed("browse.cursor-up", "cursor.move").to("up"),
+    renamed("browse.cursor-down", "cursor.move").to("down"),
+    renamed("browse.cursor-previous", "cursor.move").to("left"),
+    renamed("browse.cursor-next", "cursor.move").to("right"),
+    renamed("browse.cursor-page-up", "cursor.move").to("page-up"),
+    renamed("browse.cursor-page-down", "cursor.move").to("page-down"),
+    renamed("browse.first", "cursor.move").to("first"),
+    renamed("browse.last", "cursor.move").to("last"),
+    renamed("browse.keep-up", "cursor.move-keeping").to("up"),
+    renamed("browse.keep-down", "cursor.move-keeping").to("down"),
+    renamed("browse.keep-previous", "cursor.move-keeping").to("left"),
+    renamed("browse.keep-next", "cursor.move-keeping").to("right"),
+    renamed("browse.keep-page-up", "cursor.move-keeping").to("page-up"),
+    renamed("browse.keep-page-down", "cursor.move-keeping").to("page-down"),
+    renamed("browse.extend-up", "cursor.extend").to("up"),
+    renamed("browse.extend-down", "cursor.extend").to("down"),
+    renamed("browse.extend-previous", "cursor.extend").to("left"),
+    renamed("browse.extend-next", "cursor.extend").to("right"),
+    renamed("browse.extend-page-up", "cursor.extend").to("page-up"),
+    renamed("browse.extend-page-down", "cursor.extend").to("page-down"),
+    renamed("browse.toggle-mark", "cursor.toggle-mark"),
+    renamed("browse.select-all", "cursor.select-all"),
+    renamed("browse.open", "cursor.activate"),
+    renamed("browse.toggle-search", "search.toggle"),
+    renamed("browse.thumbnail-larger", "zoom.in").to("center"),
+    renamed("browse.thumbnail-smaller", "zoom.out").to("center"),
+    renamed("playlist.cursor-up", "cursor.move").to("up"),
+    renamed("playlist.cursor-down", "cursor.move").to("down"),
+    renamed("playlist.extend-up", "cursor.extend").to("up"),
+    renamed("playlist.extend-down", "cursor.extend").to("down"),
+    renamed("playlist.select-all", "cursor.select-all"),
+    renamed("playlist.move-up", "playlist.move").to("up"),
+    renamed("playlist.move-down", "playlist.move").to("down"),
+    renamed("playlist.move-top", "playlist.move").to("top"),
+    renamed("playlist.move-bottom", "playlist.move").to("bottom"),
+    renamed("playlist.toggle-search", "search.toggle"),
+    renamed("playlist.focus-search", "search.focus"),
+    renamed("tree.cursor-up", "cursor.move").to("up"),
+    renamed("tree.cursor-down", "cursor.move").to("down"),
+    renamed("tree.first", "cursor.move").to("first"),
+    renamed("tree.last", "cursor.move").to("last"),
+    renamed("tree.activate", "cursor.activate"),
+    renamed("view.next", "view.step").to("next"),
+    renamed("view.previous", "view.step").to("previous"),
+    renamed("view.first", "view.step").to("first"),
+    renamed("view.last", "view.step").to("last"),
+    renamed("view.rotate-clockwise", "view.rotate").by(90.0),
+    renamed("view.rotate-counter-clockwise", "view.rotate").by(-90.0),
+    renamed("view.flip-horizontal", "view.flip").to("horizontal"),
+    renamed("view.flip-vertical", "view.flip").to("vertical"),
+    renamed("image.zoom-in", "zoom.in").to("center"),
+    renamed("image.zoom-out", "zoom.out").to("center"),
+    renamed("image.zoom-in-at-pointer", "zoom.in").to("pointer"),
+    renamed("image.zoom-out-at-pointer", "zoom.out").to("pointer"),
+    renamed("image.fit-window", "image.fit").to("window"),
+    renamed("image.fit-width", "image.fit").to("width"),
+    renamed("image.fit-height", "image.fit").to("height"),
+    renamed("image.fit-fill", "image.fit").to("fill"),
+    renamed("image.fit-original", "image.fit").to("original"),
+    renamed("image.pan-up", "view.pan").to("up"),
+    renamed("image.pan-down", "view.pan").to("down"),
+    renamed("image.pan-left", "view.pan").to("left"),
+    renamed("image.pan-right", "view.pan").to("right"),
+    renamed("video.seek-forward", "video.seek").by(5.0),
+    renamed("video.seek-backward", "video.seek").by(-5.0),
+    renamed("video.volume-up", "video.volume").by(5.0),
+    renamed("video.volume-down", "video.volume").by(-5.0),
+    renamed("video.zoom-in", "zoom.in").to("center"),
+    renamed("video.zoom-out", "zoom.out").to("center"),
+    renamed("video.zoom-reset", "zoom.reset"),
+    renamed("video.pan-up", "view.pan").to("up"),
+    renamed("video.pan-down", "view.pan").to("down"),
+    renamed("video.pan-left", "view.pan").to("left"),
+    renamed("video.pan-right", "view.pan").to("right"),
+    renamed("video.timeline-next", "video.timeline-step").to("next"),
+    renamed("video.timeline-previous", "video.timeline-step").to("previous"),
 ];
+
+/// What the action of an earlier catalogue called `old` is now, if it has been renamed.
+pub fn renamed_from(old: &str) -> Option<&'static Renamed> {
+    RENAMED.iter().find(|renamed| renamed.old == old)
+}
 
 /// The built-in actions plus the actions plugins contributed this session. The registry starts with the
 /// built-ins; plugins register before the binding table is first used, so their defaults are part of it.
@@ -800,7 +918,8 @@ pub fn find(name: &str) -> Option<&'static ActionInfo> {
 }
 
 /// Adds an action contributed by a plugin. The strings are leaked for the process lifetime: actions are few,
-/// and every part of the keybinding and menu code treats catalogue entries as `'static`.
+/// and every part of the keybinding and menu code treats catalogue entries as `'static`. A plugin action is bound in its
+/// own scope or globally, or anywhere if its scope is Global.
 pub fn register_plugin_action(
     name: &str,
     label: &str,
@@ -813,30 +932,39 @@ pub fn register_plugin_action(
         Box::leak(text.to_owned().into_boxed_str())
     }
 
-    let default_keys: &'static [&'static str] = Box::leak(
+    let default_keys: &'static [DefaultKey] = Box::leak(
         defaults
             .iter()
-            .map(|chord| &*leak(chord))
+            .map(|chord| DefaultKey { chord: leak(chord), context: None, target: None, value: None })
             .collect::<Vec<_>>()
             .into_boxed_slice(),
     );
+    let contexts = match scope {
+        Scope::Global => ANYWHERE,
+        Scope::Browse => BROWSING,
+        Scope::View => VIEWER,
+        Scope::Image => PICTURE,
+        Scope::Video => VIDEO,
+        Scope::Playlist => PLAYLIST,
+        Scope::Tree => TREE,
+    };
     let action: &'static ActionInfo = Box::leak(Box::new(ActionInfo {
         name: leak(name),
         description: leak(description),
         label: leak(label),
         icon: leak(icon),
+        contexts,
+        home: scope,
         defaults: default_keys,
+        target: None,
+        value: None,
     }));
-    PLUGIN_SCOPES.with(|scopes| {
-        scopes.borrow_mut().insert(name.to_owned(), scope);
-    });
     REGISTRY.with(|registry| registry.borrow_mut().push(action));
     action
 }
 
 thread_local! {
     static REGISTRY: RefCell<Vec<&'static ActionInfo>> = RefCell::new(ACTIONS.iter().collect());
-    static PLUGIN_SCOPES: RefCell<HashMap<String, Scope>> = RefCell::new(HashMap::new());
 }
 
 #[cfg(test)]
@@ -849,7 +977,7 @@ mod tests {
 
     #[test]
     fn viewer_actions_can_be_bound_for_pictures_and_videos_alone() {
-        for name in ["view.next", "view.previous", "view.close", "view.first", "view.last", "view.pin"] {
+        for name in ["view.step", "view.close", "view.pin", "view.pan", "view.rotate"] {
             assert_eq!(contexts(name), [Scope::Global, Scope::View, Scope::Image, Scope::Video], "{name}");
             assert_eq!(find(name).unwrap().default_context(), Scope::View, "{name} starts in the viewer");
         }
@@ -857,7 +985,7 @@ mod tests {
 
     #[test]
     fn window_actions_can_be_bound_anywhere() {
-        for name in ["win.toggle-fullscreen", "win.next-folder", "win.playlist-next", "win.playlist-toggle", "app.quit", "script", "browse.toggle-hidden"] {
+        for name in ["win.toggle-fullscreen", "nav.folder", "playlist.step", "playlist.toggle", "app.quit", "script", "browse.toggle-hidden", "win.focus"] {
             assert_eq!(contexts(name), Scope::ALL, "{name}");
         }
         assert_eq!(find("script").unwrap().default_context(), Scope::Global);
@@ -866,38 +994,28 @@ mod tests {
 
     #[test]
     fn actions_that_need_what_they_act_on_stay_where_it_is() {
-        assert_eq!(contexts("browse.cursor-up"), [Scope::Global, Scope::Browse]);
-        assert_eq!(contexts("image.zoom-in"), [Scope::Global, Scope::Image]);
+        assert_eq!(contexts("browse.properties"), [Scope::Global, Scope::Browse]);
+        assert_eq!(contexts("image.fit"), [Scope::Global, Scope::Image]);
         assert_eq!(contexts("video.mute"), [Scope::Global, Scope::Video]);
-        assert_eq!(contexts("video.toggle-svp"), [Scope::Global, Scope::Video]);
+        assert_eq!(contexts("playlist.move"), [Scope::Global, Scope::Playlist]);
+        assert_eq!(contexts("tree.expand"), [Scope::Global, Scope::Tree]);
     }
 
     #[test]
-    fn playlist_actions_are_bound_in_the_playlist_or_globally() {
-        for name in ["playlist.cursor-up", "playlist.move-top", "playlist.toggle-search", "playlist.focus-search"] {
-            assert_eq!(contexts(name), [Scope::Global, Scope::Playlist], "{name}");
-            assert_eq!(find(name).unwrap().default_context(), Scope::Playlist, "{name}");
-        }
+    fn one_action_acts_in_each_list_it_can_be_bound_in() {
+        assert_eq!(contexts("cursor.move"), [Scope::Global, Scope::Browse, Scope::Playlist, Scope::Tree]);
+        assert_eq!(contexts("cursor.extend"), [Scope::Global, Scope::Browse, Scope::Playlist]);
+        assert_eq!(contexts("search.toggle"), [Scope::Global, Scope::Browse, Scope::Playlist]);
+        assert_eq!(contexts("zoom.in"), [Scope::Global, Scope::Browse, Scope::View, Scope::Image, Scope::Video]);
     }
 
     #[test]
-    fn tree_actions_are_bound_in_the_tree_or_globally() {
-        for name in ["tree.cursor-up", "tree.activate", "tree.collapse"] {
-            assert_eq!(contexts(name), [Scope::Global, Scope::Tree], "{name}");
-            assert_eq!(find(name).unwrap().default_context(), Scope::Tree, "{name}");
-        }
-        assert_eq!(contexts("win.focus-cycle"), Scope::ALL);
-    }
-
-    #[test]
-    fn the_volume_actions_choose_the_video_or_the_application() {
-        for name in ["video.volume", "video.volume-up", "video.volume-down"] {
-            let info = target_info(name).unwrap_or_else(|| panic!("{name} takes a target"));
-            assert_eq!(info.default, "video");
-            assert!(info.has("application") && info.has("video") && !info.has("elsewhere"));
-            assert_eq!(info.title(Some("application")), "Application");
-            assert_eq!(info.title(None), "Current Video");
-        }
+    fn the_volume_action_chooses_the_video_or_the_application() {
+        let info = target_info("video.volume").expect("the volume action takes a target");
+        assert_eq!(info.default, "video");
+        assert!(info.has("application") && info.has("video") && !info.has("elsewhere"));
+        assert_eq!(info.title(Some("application")), "Application");
+        assert_eq!(info.title(None), "Current Video");
         assert!(target_info("video.mute").is_none());
 
         let aspect = target_info("video.set-aspect").expect("the aspect action takes a ratio");
@@ -911,6 +1029,41 @@ mod tests {
         for action in ACTIONS {
             assert!(action.contexts().contains(&action.default_context()), "{}", action.name);
             assert_eq!(action.contexts().first(), Some(&Scope::Global), "{} can always be global", action.name);
+        }
+    }
+
+    #[test]
+    fn every_default_key_fits_its_action() {
+        for action in ACTIONS {
+            for key in action.defaults {
+                let context = key.context.unwrap_or(action.home);
+                assert!(action.contexts().contains(&context), "{} {} in {context:?}", action.name, key.chord);
+                if let Some(target) = key.target {
+                    assert!(action.target.is_some_and(|info| info.has(target)), "{} {} => {target}", action.name, key.chord);
+                }
+                assert!(key.value.is_none() || action.value.is_some(), "{} {} takes no value", action.name, key.chord);
+                assert!(super::super::chord::canonical(key.chord).is_some(), "{} {}", action.name, key.chord);
+            }
+        }
+    }
+
+    #[test]
+    fn every_renamed_action_names_a_choice_of_an_action() {
+        for renamed in RENAMED {
+            let action = find(renamed.new).unwrap_or_else(|| panic!("{} became {}, which is missing", renamed.old, renamed.new));
+            assert!(find(renamed.old).is_none(), "{} is still an action", renamed.old);
+            if let Some(target) = renamed.target {
+                assert!(action.target.is_some_and(|info| info.has(target)), "{} => {target}", renamed.new);
+            }
+            assert!(renamed.value.is_none() || action.value.is_some(), "{} takes no value", renamed.new);
+            assert!(action.contexts().contains(&renamed.old_context()), "{} cannot be bound where {} was", renamed.new, renamed.old);
+        }
+    }
+
+    #[test]
+    fn action_names_are_unique() {
+        for (index, action) in ACTIONS.iter().enumerate() {
+            assert!(ACTIONS[index + 1..].iter().all(|other| other.name != action.name), "{} twice", action.name);
         }
     }
 }

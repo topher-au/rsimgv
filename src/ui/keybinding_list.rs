@@ -33,7 +33,7 @@ mod imp {
         pub(super) undo: OnceCell<gtk::Button>,
         /// The bindings from before each change, the last one last, each with the binding that was selected then:
         /// what undo puts back, and selects again.
-        pub(super) history: RefCell<Vec<(BindingTable, Option<(&'static str, String)>)>>,
+        pub(super) history: RefCell<Vec<(BindingTable, Option<(&'static str, String, Scope)>)>>,
         pub(super) keybind_button: OnceCell<gtk::Button>,
         pub(super) context_filter: OnceCell<adw::SplitButton>,
         /// The context the list is filtered to, or `None` for every context.
@@ -64,9 +64,12 @@ mod imp {
 
             // Every action, to pick the one the add button binds.
             // The popup lists each action's name over its description; the button shows the name.
-            // Each item's string holds the action's name, label and description, so the search matches any of them.
-            let texts: Vec<String> =
-                all().iter().map(|action| format!("{}\n{}\n{}", action.name, action.label, action.description)).collect();
+            // Each item's string holds the action's name, label, description and group, so the search matches any of
+            // them. The catalogue lists the actions group by group.
+            let texts: Vec<String> = all()
+                .iter()
+                .map(|action| format!("{}\n{}\n{}\n{}", action.name, action.label, action.description, action.group()))
+                .collect();
             let texts: Vec<&str> = texts.iter().map(String::as_str).collect();
             let actions = gtk::DropDown::new(
                 Some(gtk::StringList::new(&texts)),
@@ -432,7 +435,7 @@ mod imp {
             let scope = grid.child_at(2, 0);
             if let Some(scope_label) = scope.as_ref().and_then(|scope| scope.first_child()).and_downcast::<gtk::Label>() {
                 let titles: Vec<&str> = action.contexts().iter().map(|context| context.title()).collect();
-                scope_label.set_label(&titles.join(", "));
+                scope_label.set_label(&format!("{} \u{b7} {}", action.group(), titles.join(", ")));
             }
             if let Some(scope_icon) = scope.as_ref().and_then(|scope| scope.last_child()).and_downcast::<gtk::Image>() {
                 scope_icon.set_icon_name(Some(action.default_context().icon()));
@@ -663,31 +666,31 @@ impl KeybindingList {
     fn change_row(&self, index: i32) {
         let Some((action, binding)) = self.imp().bindings.borrow().get(index as usize).cloned() else { return };
         let weak = self.downgrade();
-        let previous = binding.chord.clone();
+        let (previous, context) = (binding.chord.clone(), binding.context);
         let previous_for_delete = binding.chord.clone();
         binding_dialog::show(self, action, Some(binding), move |new_binding| {
             if let Some(list) = weak.upgrade() {
-                let new_chord = new_binding.chord.clone();
+                let (new_chord, new_context) = (new_binding.chord.clone(), new_binding.context);
                 list.edit(|table| {
-                    table.remove(action.name, &previous);
+                    table.remove(action.name, &previous, context);
                     table.insert(action.name, new_binding);
                 });
                 // The rows are rebuilt by the change, so the edited binding is selected again.
-                list.select_binding(action.name, &new_chord);
+                list.select_binding(action.name, &new_chord, new_context);
             }
         }, Some(Box::new({
             let weak = self.downgrade();
             let chord = previous_for_delete;
             move || {
                 if let Some(list) = weak.upgrade() {
-                    list.remove_binding(action, &chord);
+                    list.remove_binding(action, &chord, context);
                 }
             }
         })));
     }
 
-    fn remove_binding(&self, action: &'static ActionInfo, chord: &str) {
-        self.edit(|table| table.remove(action.name, chord));
+    fn remove_binding(&self, action: &'static ActionInfo, chord: &str, context: Scope) {
+        self.edit(|table| table.remove(action.name, chord, context));
     }
 
     /// Deletes the selected binding, then selects the binding after it, or the one before it at the end of the list.
@@ -696,7 +699,7 @@ impl KeybindingList {
         let Some(row) = list.selected_row() else { return };
         let index = row.index();
         let Some((action, binding)) = self.imp().bindings.borrow().get(index as usize).cloned() else { return };
-        self.edit(|table| table.remove(action.name, &binding.chord));
+        self.edit(|table| table.remove(action.name, &binding.chord, binding.context));
         self.select_near(index);
     }
 
@@ -750,8 +753,8 @@ impl KeybindingList {
         let Some((previous, selected)) = self.imp().history.borrow_mut().pop() else { return };
         keybindings::with_table(|table| *table = previous);
         self.commit();
-        if let Some((name, chord)) = selected {
-            self.select_binding(name, &chord);
+        if let Some((name, chord, context)) = selected {
+            self.select_binding(name, &chord, context);
         }
     }
 
@@ -767,18 +770,23 @@ impl KeybindingList {
         self.commit();
     }
 
-    /// The action's name and the chord of the selected row's binding, if a row is selected.
-    fn selected_binding(&self) -> Option<(&'static str, String)> {
+    /// The action's name and the chord and context of the selected row's binding, if a row is selected.
+    fn selected_binding(&self) -> Option<(&'static str, String, Scope)> {
         let row = self.imp().list.get()?.selected_row()?;
         let bindings = self.imp().bindings.borrow();
         let (action, binding) = bindings.get(row.index() as usize)?;
-        Some((action.name, binding.chord.clone()))
+        Some((action.name, binding.chord.clone(), binding.context))
     }
 
-    /// Selects the row of the binding of the action `name` with `chord`, if there is one.
-    fn select_binding(&self, name: &str, chord: &str) {
+    /// Selects the row of the binding of the action `name` with `chord` in `context`, if there is one.
+    fn select_binding(&self, name: &str, chord: &str, context: Scope) {
         let Some(list) = self.imp().list.get() else { return };
-        let index = self.imp().bindings.borrow().iter().position(|(action, binding)| action.name == name && binding.chord == chord);
+        let index = self
+            .imp()
+            .bindings
+            .borrow()
+            .iter()
+            .position(|(action, binding)| action.name == name && binding.chord == chord && binding.context == context);
         if let Some(row) = index.and_then(|index| list.row_at_index(index as i32)) {
             list.select_row(Some(&row));
         }
