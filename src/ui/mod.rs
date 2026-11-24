@@ -49,7 +49,7 @@ pub use path_bar::PathBar;
 pub use preferences::PreferencesDialog;
 pub use overlay_split_view::OverlaySplitView;
 pub use overflow_box::OverflowBox;
-pub use window::{Destination, Window};
+pub use window::{Call, Destination, Window};
 
 // GTK records the thread that calls `gtk::init()`, and libtest runs each `#[test]` on its own thread. The widget tests
 // therefore share one GTK thread: each test sends its scenario to that thread and waits for it to finish.

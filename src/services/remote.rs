@@ -117,10 +117,12 @@ use crate::storage::bookmarks;
 use crate::storage::file_settings::FileSettings;
 use crate::services::image_encode::{self, Options};
 use crate::services::ipc::Error;
-use crate::keybindings::actions::{all, find, renamed_from, target_info, value_info, DEFAULT_NOTIFICATION_SECONDS, NOTIFICATION_LEVELS};
+use crate::keybindings::actions::{
+    all, find, renamed_from, target_info, value_info, Scope, DEFAULT_NOTIFICATION_SECONDS, NOTIFICATION_LEVELS,
+};
 use crate::keybindings::actions::Unit;
 use crate::search::query::{self, Facts};
-use crate::ui::{Level, Message, Window};
+use crate::ui::{Call, Level, Message, Window};
 use crate::ui::message_overlay::Position;
 
 pub fn handle(window: &Window, method: &str, params: &Value) -> Result<Value, Error> {
@@ -201,7 +203,15 @@ pub fn handle(window: &Window, method: &str, params: &Value) -> Result<Value, Er
                     return Err(Error::new("invalid_params", format!("{name} does not take the target {target}")));
                 }
             }
-            if window.run_action_with(name, value, target) {
+            // The context an action that acts by context acts in, if the caller names one; else where the focus is.
+            let context = match optional_text(params, "context")? {
+                None => None,
+                Some(id) => match Scope::from_id(id) {
+                    Some(context) if find(current).is_some_and(|action| action.contexts().contains(&context)) => Some(context),
+                    _ => return Err(Error::new("invalid_params", format!("{name} cannot act in the context {id}"))),
+                },
+            };
+            if window.run_action_in(name, Call { value, target, context }) {
                 Ok(json!({}))
             } else {
                 Err(Error::new("not_run", format!("the window did not run {name}")))

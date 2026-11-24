@@ -15,8 +15,7 @@ use gtk::prelude::*;
 use gtk::{gdk, glib};
 
 use crate::keybindings::{self, chord::Chord};
-use super::window::Call;
-use super::Window;
+use super::{Call, Window};
 
 /// Routes key presses on a window to the actions their chords are bound to. Both controllers stay attached until
 /// `uninstall`.
