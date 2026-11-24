@@ -11,7 +11,7 @@ use gtk::{gdk, gio, glib};
 use crate::settings::Settings;
 use crate::settings::GuardHandle;
 use crate::keybindings::actions::{
-    find as find_action, renamed_from, Scope, VolumeTarget, ACTIONS, DEFAULT_NOTIFICATION_SECONDS, MAX_NOTIFICATION_SECONDS, NOTIFY_ACTION,
+    find as find_action, renamed_from, ActionInfo, Scope, VolumeTarget, ACTIONS, DEFAULT_NOTIFICATION_SECONDS, MAX_NOTIFICATION_SECONDS, NOTIFY_ACTION,
     SCRIPT_ACTION,
 };
 use super::browse_view::{InfoField, ListedFile};
@@ -1308,13 +1308,18 @@ impl Window {
         }
     }
 
-    /// The context an action that acts by context acts in: the one its binding is in, or, for a Global binding or a
-    /// caller that is not a binding, the deepest context active now, which is where the focus is. The viewer is the
-    /// picture or the video it shows.
-    fn acting_context(&self, bound: Option<Scope>) -> Scope {
+    /// The context `action` acts in when it acts by context: the one its binding is in, or, for a Global binding or a
+    /// caller that is not a binding, the deepest context active now that the action can act in, which is where the
+    /// focus is if the action acts there. The viewer is the picture or the video it shows.
+    fn acting_context(&self, action: &ActionInfo, bound: Option<Scope>) -> Scope {
         let context = match bound {
             Some(context) if context != Scope::Global => context,
-            _ => self.active_scopes().into_iter().max_by_key(|scope| scope.depth()).unwrap_or(Scope::Browse),
+            _ => self
+                .active_scopes()
+                .into_iter()
+                .filter(|scope| action.contexts().contains(scope))
+                .max_by_key(|scope| scope.depth())
+                .unwrap_or(Scope::Global),
         };
         match context {
             Scope::View if self.imp().viewer.shows_video() => Scope::Video,
@@ -1333,7 +1338,7 @@ impl Window {
         }
         let value = call.value.or(action.value.map(|info| info.default)).unwrap_or_default();
         let target = action.target.map_or("", |info| info.name(call.target));
-        let context = self.acting_context(call.context);
+        let context = self.acting_context(action, call.context);
         let imp = self.imp();
         let viewer = &imp.viewer;
         match name {
@@ -2718,13 +2723,24 @@ impl Window {
     }
 
     /// Runs the action `name` on this window, as a key binding would, passing `value` if the action takes one and
-    /// choosing `target` if it takes one. Returns whether it ran.
-    /// It acts where the focus is. A name from the earlier catalogue runs the action it became, with the target and
-    /// value that stand for it.
+    /// choosing `target` if it takes one. Returns whether it ran. It acts where the focus is.
     pub fn run_action_with(&self, name: &str, value: Option<f64>, target: Option<&str>) -> bool {
+        self.run_action_in(name, Call { value, target, context: None })
+    }
+
+    /// Runs the action `name` as `call` asks. A name from the earlier catalogue runs the action it became, with the
+    /// target and value that stand for it, in the context it had unless `call` names another. Returns whether it ran.
+    pub fn run_action_in(&self, name: &str, call: Call) -> bool {
         match renamed_from(name) {
-            Some(renamed) => self.perform(renamed.new, Call { value: renamed.value.or(value), target: renamed.target.or(target), context: None }),
-            None => self.perform(name, Call { value, target, context: None }),
+            Some(renamed) => self.perform(
+                renamed.new,
+                Call {
+                    value: renamed.value.or(call.value),
+                    target: renamed.target.or(call.target),
+                    context: call.context.or(Some(renamed.old_context())),
+                },
+            ),
+            None => self.perform(name, call),
         }
     }
 
