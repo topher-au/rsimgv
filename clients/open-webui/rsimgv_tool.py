@@ -38,14 +38,8 @@ MEDIA_EXTENSIONS = {
 # Actions the tool will not run through run_action, because they close or reconfigure the app outright.
 BLOCKED_ACTIONS = {"app.quit"}
 
-FIT_ACTIONS = {
-    "cycle": "image.fit-cycle",
-    "window": "image.fit-window",
-    "width": "image.fit-width",
-    "height": "image.fit-height",
-    "fill": "image.fit-fill",
-    "original": "image.fit-original",
-}
+# Each fit mode is the image.fit action's target; cycle steps through them.
+FIT_MODES = ("cycle", "window", "width", "height", "fill", "original")
 
 
 class RsimgvError(Exception):
@@ -172,12 +166,16 @@ class Tools:
             raise RsimgvError(answer["error"].get("code", "error"), answer["error"].get("message", ""))
         return answer.get("result", {})
 
-    async def _run_action(self, name: str, value: float | None = None, target: str | None = None) -> None:
+    async def _run_action(
+        self, name: str, value: float | None = None, target: str | None = None, context: str | None = None
+    ) -> None:
         params = {"name": name}
         if value is not None:
             params["value"] = float(value)
         if target is not None:
             params["target"] = target
+        if context is not None:
+            params["context"] = context
         timeout = self.valves.plugin_timeout_seconds if name.startswith("plugin.") else None
         await self._call("actions.run", timeout=timeout, **params)
 
@@ -522,7 +520,7 @@ class Tools:
         """
         file_path = Path(path)
         await self._reveal(file_path)
-        await self._run_action("browse.open")
+        await self._run_action("cursor.activate", context="browse")
         return f"Opened {file_path.name} in the viewer."
 
     async def current_media(self) -> str:
@@ -548,28 +546,28 @@ class Tools:
         """
         Show the next picture or video in the folder, or in the playlist while the viewer shows the playlist.
         """
-        await self._run_action("view.next")
+        await self._run_action("view.step", target="next")
         return "Showing the next item."
 
     async def previous_media_item(self) -> str:
         """
         Show the previous picture or video in the folder, or in the playlist while the viewer shows the playlist.
         """
-        await self._run_action("view.previous")
+        await self._run_action("view.step", target="previous")
         return "Showing the previous item."
 
     async def first_media_item(self) -> str:
         """
         Show the first picture or video in the folder, or in the playlist while the viewer shows the playlist.
         """
-        await self._run_action("view.first")
+        await self._run_action("view.step", target="first")
         return "Showing the first item."
 
     async def last_media_item(self) -> str:
         """
         Show the last picture or video in the folder, or in the playlist while the viewer shows the playlist.
         """
-        await self._run_action("view.last")
+        await self._run_action("view.step", target="last")
         return "Showing the last item."
 
     async def capture_frame(self, max_dimension: int = 1024) -> str:
@@ -790,14 +788,14 @@ class Tools:
         """
         Skip forward 5 seconds in the video.
         """
-        await self._run_action("video.seek-forward")
+        await self._run_action("video.seek", 5)
         return "Skipped forward."
 
     async def seek_backward(self) -> str:
         """
         Skip back 5 seconds in the video.
         """
-        await self._run_action("video.seek-backward")
+        await self._run_action("video.seek", -5)
         return "Skipped back."
 
     async def set_speed(self, speed: float) -> str:
@@ -863,8 +861,7 @@ class Tools:
 
         :param clockwise: True to turn clockwise, False to turn counter-clockwise.
         """
-        name = "view.rotate-clockwise" if clockwise else "view.rotate-counter-clockwise"
-        await self._run_action(name)
+        await self._run_action("view.rotate", 90 if clockwise else -90)
         return "Rotated a quarter turn."
 
     async def set_rotation(self, degrees: int) -> str:
@@ -884,9 +881,12 @@ class Tools:
 
         :param mode: One of cycle (step through the modes), window, width, height, fill or original.
         """
-        if mode not in FIT_ACTIONS:
-            raise RsimgvError("invalid_params", f"mode must be one of {', '.join(FIT_ACTIONS)}")
-        await self._run_action(FIT_ACTIONS[mode])
+        if mode not in FIT_MODES:
+            raise RsimgvError("invalid_params", f"mode must be one of {', '.join(FIT_MODES)}")
+        if mode == "cycle":
+            await self._run_action("image.fit-cycle")
+        else:
+            await self._run_action("image.fit", target=mode)
         return f"Fitted the picture to {mode}."
 
     async def zoom(self, direction: str) -> str:
@@ -897,7 +897,7 @@ class Tools:
         """
         if direction not in ("in", "out"):
             raise RsimgvError("invalid_params", 'direction must be "in" or "out"')
-        await self._run_action(f"image.zoom-{direction}")
+        await self._run_action(f"zoom.{direction}", target="center", context="image")
         return f"Zoomed {direction}."
 
     # Playlist
@@ -906,7 +906,7 @@ class Tools:
         """
         Show the playlist in the viewer, from the item it was last left on.
         """
-        await self._run_action("win.playlist-play")
+        await self._run_action("playlist.play")
         return "Playing the playlist."
 
     async def toggle_playlist_item(self, path: str) -> str:
@@ -919,42 +919,42 @@ class Tools:
         """
         file_path = Path(path)
         await self._reveal(file_path)
-        await self._run_action("win.playlist-toggle")
+        await self._run_action("playlist.toggle")
         return f"Toggled {file_path.name} in the playlist."
 
     async def playlist_next(self) -> str:
         """
         Show the next item in the playlist, going round to the first after the last.
         """
-        await self._run_action("win.playlist-next")
+        await self._run_action("playlist.step", target="next")
         return "Showing the next playlist item."
 
     async def playlist_previous(self) -> str:
         """
         Show the previous item in the playlist, going round to the last before the first.
         """
-        await self._run_action("win.playlist-previous")
+        await self._run_action("playlist.step", target="previous")
         return "Showing the previous playlist item."
 
     async def playlist_first(self) -> str:
         """
         Show the first item in the playlist.
         """
-        await self._run_action("win.playlist-first")
+        await self._run_action("playlist.step", target="first")
         return "Showing the first playlist item."
 
     async def playlist_last(self) -> str:
         """
         Show the last item in the playlist.
         """
-        await self._run_action("win.playlist-last")
+        await self._run_action("playlist.step", target="last")
         return "Showing the last playlist item."
 
     async def shuffle_playlist(self) -> str:
         """
         Shuffle the order the playlist plays in, or go back to the order its items were added in.
         """
-        await self._run_action("win.playlist-shuffle")
+        await self._run_action("playlist.shuffle")
         return "Toggled playlist shuffle."
 
     async def move_playlist_selection(self, direction: str) -> str:
@@ -964,16 +964,10 @@ class Tools:
 
         :param direction: One of up, down, top or bottom.
         """
-        actions = {
-            "up": "playlist.move-up",
-            "down": "playlist.move-down",
-            "top": "playlist.move-top",
-            "bottom": "playlist.move-bottom",
-        }
-        if direction not in actions:
+        if direction not in ("up", "down", "top", "bottom"):
             raise RsimgvError("invalid_params", "direction must be up, down, top or bottom")
-        await self._run_action("win.focus-playlist")
-        await self._run_action(actions[direction])
+        await self._run_action("win.focus", target="playlist")
+        await self._run_action("playlist.move", target=direction)
         return f"Moved the selected playlist items {direction}."
 
     # Settings
@@ -1216,11 +1210,11 @@ class Tools:
         """
         Run any rsimgv action by its name, as listed by list_actions. Pass a value to actions that take one, such as
         video.seek (seconds), video.frame-seek (frames) or video.set-speed (a multiple of normal). Pass a target to
-        actions that take one: video.volume, video.volume-up and video.volume-down take video or application, and
-        video.set-aspect takes an aspect ratio such as 16:9, 21:9, 4:3, 1:1 or auto. Plugin actions are run too, and
-        get longer to finish. Use show_message for messages rather than win.notify.
+        actions that take one: video.volume takes video or application, view.step takes next, previous, first or
+        last, and video.set-aspect takes an aspect ratio such as 16:9, 21:9, 4:3, 1:1 or auto. Plugin actions are run
+        too, and get longer to finish. Use show_message for messages rather than win.notify.
 
-        :param name: The action's name, such as view.next, win.toggle-sidebar or plugin.example.do-something.
+        :param name: The action's name, such as view.step, win.toggle-sidebar or plugin.example.do-something.
         :param value: The number an action takes, if it takes one.
         :param target: The choice an action takes, if it takes one.
         """
