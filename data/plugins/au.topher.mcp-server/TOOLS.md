@@ -91,7 +91,7 @@ R = read-only, W = changes state, D = destructive.
 | `navigate` | `direction: back\|forward\|up`, `n?` | `{moved, current_path}` | History and parent navigation. | W |
 | `step_folder` | `direction: next\|previous`, `media_only?` | `{path}` (null at the end) | Walk the folder tree. | W |
 | `select_file` | `file?` (name or path) or `index?` (negative from end) | `{selected, index}` | Move the selection; opens nothing. | W |
-| `open_item` | none | `{filename}` | Show the selected picture or video in the viewer. Wrap `browse.open` / `win.toggle-viewer`. | W |
+| `open_item` | none | `{filename}` | Show the selected picture or video in the viewer. Wrap `win.toggle-viewer`. | W |
 | `close_viewer` | none | `{}` | Return to the browse view. Wrap `view.close`. | W |
 
 ### Tabs and bookmarks
@@ -113,7 +113,7 @@ and validates `value` against the action's range before calling `actions.run`.
 
 | Tool | Args | Returns | Purpose | |
 | --- | --- | --- | --- | --- |
-| `viewer_navigate` | `to: previous\|next\|first\|last` | `{filename}` | Step through the folder (or playlist) in the viewer. `view.*` actions. | W |
+| `viewer_navigate` | `to: previous\|next\|first\|last` | `{filename}` | Step through the folder (or playlist) in the viewer. `view.step` with the target. | W |
 | `image_view` | `command: zoom_in\|zoom_out\|fit_window\|fit_width\|fit_height\|fill\|original\|pan_up\|pan_down\|pan_left\|pan_right`, `steps?: int` | `{}` | Zoom, fit and pan a picture. | W |
 | `transform_view` | `command: rotate_cw\|rotate_ccw\|set_rotation\|flip_h\|flip_v`, `degrees?: 0\|90\|180\|270` | `{}` | Rotation and mirroring for pictures and videos. | W |
 | `video_playback` | `command: play_pause\|seek\|frame_step\|set_speed\|repeat\|mute\|volume`, `value?: number`, `target?: video\|application` | `{}` | Seconds for `seek`, frames for `frame_step`, a multiple for `set_speed`, a percent change for `volume`. Add a `paused`/`position` readback once the host reports it. | W |
@@ -124,8 +124,8 @@ and validates `value` against the action's range before calling `actions.run`.
 
 | Tool | Args | Returns | Purpose | |
 | --- | --- | --- | --- | --- |
-| `playlist_control` | `command: play\|next\|previous\|first\|last\|shuffle`, | `{}` | `win.playlist-*` navigation. | W |
-| `playlist_toggle_item` | none | `{}` | Add or remove the viewed item (or the marked ones). Wrap `win.playlist-toggle`. | W |
+| `playlist_control` | `command: play\|next\|previous\|first\|last\|shuffle`, | `{}` | `playlist.play`, `playlist.step` and `playlist.shuffle`. | W |
+| `playlist_toggle_item` | none | `{}` | Add or remove the viewed item (or the marked ones). Wrap `playlist.toggle`. | W |
 | `get_playlist` | none | `{items:[{path}], current, shuffled}` | **Needs a host method.** | R |
 
 ### Settings and messages
@@ -169,13 +169,16 @@ and validates `value` against the action's range before calling `actions.run`.
 | Group | Actions | Why |
 | --- | --- | --- |
 | Lifecycle | `app.quit` | A remote client should not close the app. |
-| Dialogs that wait for a person | `win.settings`, `win.settings-keybindings`, `win.open-folder`, `win.edit-location`, `win.bookmark-folder`, `win.playlist-load`, `win.playlist-save`, `win.playlist-clear`, `browse.properties`, `win.toggle-keybinds` | They block on a human at the desktop. Use `open_folder`, `add_bookmark` and so on. |
-| Pointer-only | `image.zoom-in-at-pointer`, `image.zoom-out-at-pointer`, `browse.show-tooltip`, `video.edit-crop` | No pointer exists over MCP. |
-| Keyboard cursor and focus | `browse.cursor-*`, `browse.keep-*`, `browse.extend-*`, `browse.first/last`, `browse.select-all`, `browse.toggle-mark`, `tree.*`, `playlist.cursor-*`, `playlist.extend-*`, `playlist.select-all`, `playlist.move-*`, `playlist.*search`, `win.focus-*` | Fragile UI-state moves that depend on focus. `select_file` and `open_folder` are the reliable route. Revisit marking and playlist reordering if a use appears. |
+| Dialogs that wait for a person | `win.settings`, `nav.open-folder`, `nav.edit-location`, `nav.bookmark`, `playlist.load`, `playlist.save`, `playlist.clear`, `browse.properties`, `win.toggle-keybinds` | They block on a human at the desktop. Use `open_folder`, `add_bookmark` and so on. |
+| Pointer-only | `zoom.in` and `zoom.out` with the `pointer` target, `browse.show-tooltip`, `video.edit-crop` | No pointer exists over MCP. |
+| Keyboard cursor and focus | `cursor.*`, `search.*`, `tree.*`, `playlist.move`, `playlist.remove-selected`, `win.focus` | Fragile UI-state moves that depend on focus. `select_file` and `open_folder` are the reliable route. Revisit marking and playlist reordering if a use appears. |
 | Layout chrome | `win.toggle-sidebar`, `win.toggle-filesystem`, `win.toggle-bookmarks`, `win.toggle-playlist`, `win.playlist-detach`, `view.toggle-thumbnail-bar*`, `view.pin`, `view.toggle-status-bar` | Low value for a model; allow later if wanted. `win.toggle-fullscreen` is allowed. |
 | Duplicate | `win.notify` | `show_message` replaces it. |
 
-Everything else (about 90 actions: viewer navigation, zoom/fit/pan, rotate/flip, playback, volume, speed,
+The names rsimgv used for these before its actions were regrouped (such as `win.settings-keybindings` or
+`browse.cursor-up`) are excluded too, since rsimgv still runs them.
+
+Everything else (about 50 actions: viewer navigation, zoom/fit/pan, rotate/flip, playback, volume, speed,
 aspect, crop toggles, SVP, backdrop, timeline settings, browse display toggles, playlist navigation, plugin
 actions) stays reachable through `run_action`.
 
@@ -187,7 +190,7 @@ These were missing from `src/services/remote.rs`; each is now there:
    `slideshow`, `rotation`, `mirrored`, `zoom` (videos), and `fit` and `scale` (pictures); fields that do
    not apply are null.
 2. **Playlist state**: `playlist.get`. Changing the playlist still goes through actions
-   (`win.playlist-toggle` and so on); there are no add or remove methods, because the playlist panel
+   (`playlist.toggle` and so on); there are no add or remove methods, because the playlist panel
    follows the window's own handlers.
 3. **Marked items**: `files.marked`. Marking itself stays unexposed.
 4. **Search**: `files.search`, over the search bar's query language. Width, height, fps and duration match
