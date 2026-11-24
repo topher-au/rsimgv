@@ -132,12 +132,6 @@ fn binding_of(action: &ActionInfo, entry: &Value, home: Scope) -> Result<Option<
     Ok(Some(Binding { chord, context, value: passed, target, script: script.filter(|_| action.takes_script()), notification }))
 }
 
-/// Whether bindings of one action in `one` and `other` only refine each other: one is the viewer, the other the picture
-/// or the video within it, where the deeper binding wins.
-fn refines(one: Scope, other: Scope) -> bool {
-    matches!((one, other), (Scope::View, Scope::Image | Scope::Video) | (Scope::Image | Scope::Video, Scope::View))
-}
-
 #[derive(Clone, PartialEq)]
 pub struct BindingTable {
     /// The bindings of each action, in the catalogue's order.
@@ -262,19 +256,18 @@ impl BindingTable {
         found
     }
 
-    /// The bindings of `chord` whose context overlaps `context`, each with its action and context, other than the
-    /// binding of `name` in `context` itself: what binding it to `name` in `context` would clash with. A binding of the
-    /// same action in an overlapping context clashes too, unless one is the picture or video part of the other's viewer,
-    /// which a deeper binding of the same action only refines.
+    /// The other actions with a binding to `chord` whose context overlaps `context`, each with the context of that
+    /// binding: what binding it to `name` in `context` would clash with. The same action bound to the chord in another
+    /// context is no clash: it acts in each context on what that context holds.
     pub fn conflicts(&self, name: &str, chord: &str, context: Scope) -> Vec<(&'static ActionInfo, Scope)> {
         all()
             .into_iter()
             .zip(&self.chords)
+            .filter(|(action, _)| action.name != name)
             .flat_map(|(action, bindings)| {
                 bindings
                     .iter()
                     .filter(move |bound| bound.chord == chord && bound.context.overlaps(context))
-                    .filter(move |bound| action.name != name || (bound.context != context && !refines(bound.context, context)))
                     .map(move |bound| (action, bound.context))
             })
             .collect()
@@ -447,8 +440,30 @@ mod tests {
         assert_eq!(table.conflicts("view.step", "space", Scope::View).iter().map(|(a, _)| a.name).collect::<Vec<_>>(), vec!["video.play-pause"]);
         // Browsing and the viewer never overlap, so the viewer's comma is not a conflict with browsing's.
         assert!(table.conflicts("view.step", "left", Scope::View).iter().all(|(_, context)| *context != Scope::Browse));
-        // The same action's binding in the picture refines the viewer's rather than clashing with it.
-        assert!(table.conflicts("zoom.in", "equal", Scope::View).iter().all(|(action, _)| action.name != "zoom.in"));
+        // The same action bound to the key in another context is no clash: it acts on what each context holds.
+        assert!(table.conflicts("zoom.in", "equal", Scope::View).is_empty());
+        assert!(table.conflicts("cursor.move", "up", Scope::Browse).is_empty(), "the playlist's and tree's up are the same action");
+    }
+
+    #[test]
+    fn the_default_keys_clash_only_where_a_deeper_context_takes_them_on_purpose() {
+        let table = BindingTable::defaults();
+        for action in all() {
+            for binding in table.bindings(action.name) {
+                for (other, context) in table.conflicts(action.name, &binding.chord, binding.context) {
+                    // The playlist and the folder tree have the focus on top of browsing or the viewer, so their keys
+                    // take over the browse view's while they do.
+                    let focused = |scope: Scope| matches!(scope, Scope::Playlist | Scope::Tree);
+                    assert!(
+                        focused(context) || focused(binding.context) || context.depth() != binding.context.depth(),
+                        "{} and {} both bind {} at the same depth",
+                        action.name,
+                        other.name,
+                        binding.chord
+                    );
+                }
+            }
+        }
     }
 
     #[test]
