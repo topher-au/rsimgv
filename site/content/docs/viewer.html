@@ -7,7 +7,7 @@ desc: Opening, fitting, zooming, rotating and panning pictures in rsimgv, plus t
 
 <h2>Opening and closing</h2>
 <p>Double-click a picture, or select it and press <kbd>Enter</kbd> or <kbd>E</kbd>. Press <kbd>Q</kbd> or <kbd>Esc</kbd> to close the viewer and return to the grid. Passing a picture on the <a href="command-line.html">command line</a> opens it straight in the viewer.</p>
-<p><kbd>B</kbd> toggles the viewer and the browse view without changing the item shown or selected, so you can compare the grid with a full-size look. <code>win.focus-viewer</code> moves the keyboard focus to the viewer while it is open, or else to the browse view; <kbd>F6</kbd> and <kbd>Shift</kbd>+<kbd>F6</kbd> cycle the focus between the tree, the viewer and the playlist.</p>
+<p><kbd>B</kbd> toggles the viewer and the browse view without changing the item shown or selected, so you can compare the grid with a full-size look. <code>win.focus</code> with the <em>Browser / Viewer</em> target moves the keyboard focus to the viewer while it is open, or else to the browse view; <kbd>F6</kbd> and <kbd>Shift</kbd>+<kbd>F6</kbd> cycle the focus between the tree, the viewer and the playlist.</p>
 <p>To open in fullscreen, turn on <em>Open in fullscreen</em> (<code>viewer.open-fullscreen</code>); the window leaves fullscreen when the viewer closes. <kbd>F11</kbd> toggles fullscreen at any time.</p>
 
 <h2>Stepping through a folder</h2>
@@ -54,7 +54,7 @@ desc: Opening, fitting, zooming, rotating and panning pictures in rsimgv, plus t
 <h2>Zoom and pan</h2>
 <ul>
   <li><kbd>=</kbd> and <kbd>-</kbd> zoom in and out. Each step enlarges or shrinks the picture by the <em>Zoom step</em> (<code>image.zoom-step</code>), 25% by default.</li>
-  <li>The wheel zooms with <kbd>Ctrl</kbd> held by default. <em>Controls → Mouse</em> can make it zoom without Ctrl, step between items, or do nothing. Two more actions, <code>image.zoom-in-at-pointer</code> and <code>image.zoom-out-at-pointer</code>, keep the point under the pointer in place and can be bound to keys.</li>
+  <li>The wheel zooms with <kbd>Ctrl</kbd> held by default. <em>Controls → Mouse</em> can make it zoom without Ctrl, step between items, or do nothing. Bound with the <em>Pointer</em> target, <code>zoom.in</code> and <code>zoom.out</code> keep the point under the pointer in place instead.</li>
   <li>The arrow keys pan the picture within the window.</li>
   <li>The zoom level appears in the header (as in <em>156%</em>) according to <em>Zoom indicator</em>: always, never, or <code>auto</code> to show it only when the picture is zoomed.</li>
   <li>Zooming and panning are animated. Turn off <em>Animate zoom and pan</em> (<code>image.smooth-scrolling</code>) to jump to the new view.</li>
@@ -63,7 +63,7 @@ desc: Opening, fitting, zooming, rotating and panning pictures in rsimgv, plus t
 <p>Zooming out stops at 100% by default, so small pictures are not shrunk past their own size. <em>Unlock minimum zoom</em> (<code>image.unlock-minimum-zoom</code>) lets it go lower. When you show a picture at its own size, <em>One-to-one focus</em> (<code>image.original-focus</code>) decides where it sits: its <code>top</code> at the top of the window, its <code>center</code> in the middle, or the point under the <code>cursor</code> kept in place.</p>
 
 <h2>Rotation and mirroring</h2>
-<p>Pictures and videos can be turned and mirrored while you look at them: <code>view.rotate-clockwise</code>, <code>view.rotate-counter-clockwise</code>, <code>view.flip-vertical</code> and <code>view.flip-horizontal</code>. <code>view.set-rotation</code> turns the item to the angle bound to the key, clockwise from how the file has it: 0, 90, 180 or 270 degrees. None has a default key; bind them in the editor.</p>
+<p>Pictures and videos can be turned and mirrored while you look at them: <code>view.rotate</code> turns by the angle bound to the key (90 clockwise, -90 counter-clockwise), and <code>view.flip</code> mirrors left to right or top to bottom. <code>view.set-rotation</code> turns the item to the angle bound to the key, clockwise from how the file has it: 0, 90, 180 or 270 degrees. None has a default key; bind them in the editor.</p>
 <p>Whether a turn and mirror are kept for the file is <em>Remembered → View → Rotation and mirroring</em> (<code>remember.rotation</code>). Turning a picture never changes the file on disk.</p>
 
 <h2>Scaling quality</h2>

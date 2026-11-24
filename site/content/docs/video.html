@@ -68,7 +68,7 @@ desc: Video playback in rsimgv with libmpv or GStreamer: controls, seeking, spee
 <h2>Settings that change as a video plays</h2>
 <p>A video's turn, mirror, zoom, crop and speed can be set to change at points in its timeline. Position the video, set it up as you want it from there on, and press <kbd>K</kbd> (<code>video.timeline-set</code>). Those settings then apply from that position, in place of any set for about the same place, and the ones before it hold until it.</p>
 <ul>
-  <li><kbd>J</kbd> and <kbd>L</kbd> skip to the previous and next time the settings change (<code>video.timeline-previous</code>, <code>video.timeline-next</code>).</li>
+  <li><kbd>J</kbd> and <kbd>L</kbd> skip to the previous and next time the settings change (<code>video.timeline-step</code>).</li>
   <li><kbd>Shift</kbd>+<kbd>K</kbd> removes the settings that apply at the position, so the earlier ones hold again (<code>video.timeline-remove</code>).</li>
   <li><kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>K</kbd> removes every timed setting from the video (<code>video.timeline-clear</code>).</li>
 </ul>

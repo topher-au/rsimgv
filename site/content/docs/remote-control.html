@@ -56,10 +56,10 @@ print(call("view.info"))</code></pre>
 
 <h2 id="actions">Actions</h2>
 <dl>
-  <dt><code>actions.list</code></dt><dd>Lists every action: <code>name</code>, <code>label</code>, <code>description</code>, its default <code>scope</code>, the <code>contexts</code> it can be bound in, its <code>icon</code> and its default key <code>defaults</code>. Plugin actions are included while their plugin is loaded.</dd>
-  <dt><code>actions.run</code> <code>{"name", "value"?, "target"?}</code></dt><dd>Runs the action <code>name</code>, with <code>value</code> for the actions that take one, such as <code>video.seek</code> or <code>video.frame-seek</code>, and <code>target</code> for those that choose one, such as <code>application</code> for the volume actions or <code>16:9</code> for <code>video.set-aspect</code>. <code>win.notify</code> takes <code>{"message", "level"?, "seconds"?}</code> instead and shows the message over the window. A plugin action waits for the plugin's result.</dd>
+  <dt><code>actions.list</code></dt><dd>Lists every action: <code>name</code>, <code>label</code>, <code>description</code>, its default <code>scope</code>, the <code>contexts</code> it can be bound in, the <code>group</code> the editor lists it under, its <code>icon</code>, its default keys <code>defaults</code>, and <code>default_bindings</code>, each default key with the <code>context</code>, <code>target</code> and <code>value</code> it has. Plugin actions are included while their plugin is loaded.</dd>
+  <dt><code>actions.run</code> <code>{"name", "value"?, "target"?, "context"?}</code></dt><dd>Runs the action <code>name</code>, with <code>value</code> for the actions that take one, such as <code>video.seek</code> or <code>video.frame-seek</code>, and <code>target</code> for those that choose one, such as <code>next</code> for <code>view.step</code>, <code>application</code> for <code>video.volume</code> or <code>16:9</code> for <code>video.set-aspect</code>. An action that acts in several contexts, such as <code>cursor.move</code> or <code>zoom.in</code>, acts where the focus is, or in the <code>context</code> given, such as <code>playlist</code>. The names actions had before they were regrouped still run, as the action each became. <code>win.notify</code> takes <code>{"message", "level"?, "seconds"?}</code> instead and shows the message over the window. A plugin action waits for the plugin's result.</dd>
 </dl>
-<p>All the names are in the <a href="keybindings.html#every-action-and-its-default-keys">action table</a>. For instance, <code>{"method": "actions.run", "params": {"name": "video.play-pause"}}</code> toggles playback. The playlist is driven the same way, with the <code>win.playlist-*</code> actions.</p>
+<p>All the names are in the <a href="keybindings.html#every-action-and-its-default-keys">action table</a>. For instance, <code>{"method": "actions.run", "params": {"name": "video.play-pause"}}</code> toggles playback. The playlist is driven the same way, with the <code>playlist.*</code> actions.</p>
 
 <h2>Window</h2>
 <dl>
@@ -153,8 +153,8 @@ open("frame.png", "wb").write(base64.b64decode(shot["data"]))</code></pre>
 
 <h2>Ideas</h2>
 <ul>
-  <li>A <strong>hotkey daemon</strong> or stream-deck button that sends <code>actions.run</code> for <code>video.play-pause</code> or <code>view.next</code>.</li>
-  <li>A <strong>sorting workflow</strong> in which a script calls <code>files.selected</code>, files the picture away, then calls <code>actions.run</code> with <code>view.next</code>.</li>
+  <li>A <strong>hotkey daemon</strong> or stream-deck button that sends <code>actions.run</code> for <code>video.play-pause</code> or <code>view.step</code>.</li>
+  <li>A <strong>sorting workflow</strong> in which a script calls <code>files.selected</code>, files the picture away, then calls <code>actions.run</code> with <code>view.step</code>.</li>
   <li>A <strong>kiosk or slideshow</strong> controller that calls <code>navigate.to</code> and steps the viewer on a timer.</li>
   <li>A <strong>library dashboard</strong> that reads <code>metadata.get</code> and <code>thumbnails.get</code> for a folder.</li>
   <li>A <strong>progress display</strong> for a long job, using <code>messages.show</code> and <code>messages.update</code>.</li>
