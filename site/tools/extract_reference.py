@@ -22,23 +22,7 @@ def rust_str(text):
     return text.replace('\\"', '"').replace("\\'", "'")
 
 
-def actions():
-    src = (root / "src/keybindings/actions.rs").read_text()
-    table = src[src.index("pub const ACTIONS"):]
-    pattern = re.compile(
-        r'ActionInfo \{\s*name: ([^,]+), description: "((?:[^"\\]|\\.)*)", icon: "[^"]*", label: "([^"]*)", defaults: &\[([^\]]*)\],'
-    )
-    consts = {"NOTIFY_ACTION": "win.notify", "SCRIPT_ACTION": "script"}
-    result = []
-    for name, desc, label, defaults in pattern.findall(table):
-        name = name.strip()
-        name = consts.get(name, name.strip('"'))
-        keys = re.findall(r'"([^"]+)"', defaults)
-        result.append((name, rust_str(desc), label, keys))
-    return result
-
-
-# A context and how the editor names it, in the order Scope::ALL lists them.
+# A context and how the editor names it, in the order Scope::ALL lists them, and its name in the source.
 SCOPES = [
     ("global", "Global"),
     ("browse", "Browsing"),
@@ -49,32 +33,81 @@ SCOPES = [
     ("tree", "Folder Tree"),
 ]
 SCOPE_TITLES = dict(SCOPES)
+SCOPE_IDS = {"Global": "global", "Browse": "browse", "View": "view", "Image": "image", "Video": "video",
+             "Playlist": "playlist", "Tree": "tree"}
+
+# The groups the editor lists actions under, following ActionInfo::group in the source, with what each covers.
+GROUPS = [
+    ("Window", "The application and the window: settings, panels, focus, notifications and scripts."),
+    ("Navigation", "Moving between folders."),
+    ("Lists", "The browse view, the playlist and the folder tree. Each acts on the list its binding is in."),
+    ("Browsing", "The browse view's items and what it lists."),
+    ("Search", "Searching the browse view or the playlist, whichever the binding is in."),
+    ("Zoom", "Zooming the picture, the video, or the browse view's items, whichever the binding is in."),
+    ("Viewer", "The viewer, for pictures and videos alike."),
+    ("Picture", "Pictures in the viewer."),
+    ("Video", "Videos in the viewer."),
+    ("Playlist", "The playlist, from anywhere or while it has the focus."),
+    ("Folder Tree", "The folder tree, while it has the focus."),
+]
+GROUP_OF_PREFIX = {"nav": "Navigation", "cursor": "Lists", "search": "Search", "browse": "Browsing", "zoom": "Zoom",
+                   "view": "Viewer", "image": "Picture", "video": "Video", "playlist": "Playlist",
+                   "tree": "Folder Tree"}
 
 
-def home_scope(name):
-    """The scope an action belongs to, from the prefix of its name."""
-    prefix = name.split(".")[0]
-    return {"browse": "browse", "view": "view", "image": "image", "video": "video", "playlist": "playlist", "tree": "tree"}.get(prefix, "global")
+def group_of(name):
+    return GROUP_OF_PREFIX.get(name.split(".")[0], "Window")
 
 
-def contexts(name):
-    """The contexts an action can be bound in, following ActionInfo::contexts in the source."""
-    home = home_scope(name)
-    if name in ("browse.toggle-hidden", "browse.toggle-media-only") or home == "global":
-        return [scope for scope, _ in SCOPES]
-    if home == "browse":
-        return ["global", "browse"]
-    if home == "view":
-        return ["global", "view", "image", "video"]
-    if home == "image":
-        return ["global", "image"]
-    if home == "video":
-        return ["global", "video"]
-    if home == "playlist":
-        return ["global", "playlist"]
-    if home == "tree":
-        return ["global", "tree"]
-    return ["global"]
+def pairs(text):
+    """The (name, label) pairs of a Rust slice of choices, such as `&[("up", "Up"), ...]`."""
+    found = []
+    for first, label in re.findall(r'\(\s*("[^"]*"|VolumeTarget::\w+\.name\(\))\s*,\s*"([^"]*)"\s*\)', text):
+        name = first.strip('"') if first.startswith('"') else first.split("::")[1].split(".")[0].lower()
+        found.append((name, label))
+    return found
+
+
+def actions():
+    """Every action in the catalogue: its name, label, description, the contexts it can be bound in, its home
+    context, the choices it takes (label, default and (name, label) pairs) or None, the label of the value it takes or None,
+    and its default keys, each a (chord, context, target, value)."""
+    src = (root / "src/keybindings/actions.rs").read_text()
+    context_sets = {"ANYWHERE": [scope for scope, _ in SCOPES]}
+    for const, body in re.findall(r"const (\w+): &\[Scope\] = &\[([^\]]*)\];", src):
+        context_sets[const] = [SCOPE_IDS[ident] for ident in re.findall(r"Scope::(\w+)", body)]
+    choice_sets = {}
+    for const, body in re.findall(r"pub const (\w+): &\[\(&str, &str\)\] =\s*&\[(.*?)\];", src, re.S):
+        choice_sets[const] = pairs(body)
+    table = src[src.index("pub const ACTIONS"):src.index("pub struct Renamed")]
+    starts = [match.start() for match in re.finditer(r"^\s*action\(", table, re.M)]
+    consts = {"NOTIFY_ACTION": "win.notify", "SCRIPT_ACTION": "script"}
+    result = []
+    for start, end in zip(starts, starts[1:] + [len(table)]):
+        entry = table[start:end]
+        head = re.match(
+            r'\s*action\(\s*([^,]+?),\s*"((?:[^"\\]|\\.)*)",\s*"[^"]*",\s*"((?:[^"\\]|\\.)*)",?\s*\)', entry, re.S
+        )
+        name = consts.get(head.group(1), head.group(1).strip('"'))
+        label, desc = rust_str(head.group(2)), rust_str(head.group(3))
+        within = re.search(r"\.within\((\w+),\s*Scope::(\w+)\)", entry)
+        contexts, home = (context_sets[within.group(1)], SCOPE_IDS[within.group(2)]) if within else (context_sets["ANYWHERE"], "global")
+        choosing = re.search(r'targets\(\s*"([^"]*)",\s*("[^"]*"|VolumeTarget::\w+\.name\(\)),\s*(\w+|&\[.*?\])\s*,?\s*\)\)', entry, re.S)
+        choices = None
+        if choosing:
+            default = pairs(f"({choosing.group(2)}, \"\")")[0][0]
+            listed = choosing.group(3)
+            choices = (choosing.group(1), default, choice_sets[listed] if listed in choice_sets else pairs(listed))
+        taking = re.search(r'ValueInfo \{ label: "([^"]*)"', entry)
+        keys = []
+        listed_keys = re.search(r"keys!\[(.*?)\]\)", entry, re.S)
+        if listed_keys:
+            for chord, context, target, value in re.findall(
+                r'"([^"]+)"(?:\s*@\s*(\w+))?(?:\s*=>\s*"([^"]+)")?(?:\s*\*\s*(-?[\d.]+))?', listed_keys.group(1)
+            ):
+                keys.append((chord, SCOPE_IDS[context] if context else home, target or None, value or None))
+        result.append((name, label, desc, contexts, home, choices, taking.group(1) if taking else None, keys))
+    return result
 
 
 def pretty(chord):
@@ -99,31 +132,44 @@ def pretty(chord):
     return "<kbd>" + "</kbd>+<kbd>".join(esc(p) for p in shown) + "</kbd>"
 
 
+def key_cell(key, home, choices):
+    """A default key, with what it chooses and where it is bound when that is not the action's own context."""
+    chord, context, target, value = key
+    notes = []
+    if choices:
+        label, default, listed = choices
+        notes.append(dict(listed).get(target or default, target or default))
+    if value is not None:
+        number = float(value)
+        notes.append(f"{number:+g}")
+    if context != home:
+        notes.append(f"in {SCOPE_TITLES[context]}")
+    note = f' <span class="muted">({esc(", ".join(notes))})</span>' if notes else ""
+    return pretty(chord) + note
+
+
 def write_keybindings():
-    order = [scope for scope, _ in SCOPES]
-    blurbs = {
-        "global": "Work in every context unless a more specific one binds the same key.",
-        "browse": "Active while you browse a folder.",
-        "view": "Active in the viewer, for pictures and videos alike.",
-        "image": "Active while the viewer shows a picture.",
-        "video": "Active while the viewer shows a video.",
-        "playlist": "Active while the playlist has the focus, on top of browsing or the viewer.",
-        "tree": "Active while the folder tree has the focus, on top of browsing or the viewer.",
-    }
-    grouped = {k: [] for k in order}
-    for name, desc, label, keys in actions():
-        grouped[home_scope(name)].append((name, desc, label, keys))
+    grouped = {group: [] for group, _ in GROUPS}
+    for action in actions():
+        grouped[group_of(action[0])].append(action)
     parts = []
-    for group in order:
-        title = SCOPE_TITLES[group]
-        parts.append(f'<h3 id="keys-{group}">{title}</h3>\n<p>{blurbs[group]}</p>')
+    for group, blurb in GROUPS:
+        slug = group.lower().replace(" ", "-")
+        parts.append(f'<h3 id="keys-{slug}">{group}</h3>\n<p>{blurb}</p>')
         parts.append('<div class="table-wrap"><table>\n<thead><tr><th>Action</th><th>Default keys</th><th>What it does</th><th>Can be bound in</th></tr></thead>\n<tbody>')
-        for name, desc, label, keys in grouped[group]:
-            keycell = " ".join(pretty(k) for k in keys) or '<span class="muted">unbound</span>'
-            where = ", ".join(SCOPE_TITLES[scope] for scope in contexts(name))
+        for name, label, desc, contexts, home, choices, value, keys in grouped[group]:
+            keycell = "<br>".join(key_cell(key, home, choices) for key in keys) or '<span class="muted">unbound</span>'
+            details = esc(desc)
+            if choices:
+                details += f'<br><span class="muted">{esc(choices[0])}: {esc(", ".join(title for _, title in choices[2]))}</span>'
+            if value:
+                details += f'<br><span class="muted">Takes a value: {esc(value)}</span>'
+            where = ", ".join(
+                f"<strong>{SCOPE_TITLES[scope]}</strong>" if scope == home else SCOPE_TITLES[scope] for scope in contexts
+            )
             parts.append(
                 f'<tr><td><strong>{esc(label)}</strong><br><code>{esc(name)}</code></td><td class="keys">{keycell}</td>'
-                f"<td>{esc(desc)}</td><td>{where}</td></tr>"
+                f"<td>{details}</td><td>{where}</td></tr>"
             )
         parts.append("</tbody></table></div>")
     (out / "_keybindings.html").write_text("\n".join(parts) + "\n")
