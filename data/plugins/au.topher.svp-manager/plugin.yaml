@@ -1,0 +1,16 @@
+api: 1
+id: au.topher.svp-manager
+name: SVP Manager Socket
+version: 0.1.0
+description: Emulate the SVP manager's Unix socket so SVP's flow library and control plugin can complete their handshake.
+runtime: python
+entry: plugin.py
+startup: always
+
+contributes:
+  settings:
+    - key: socket_path
+      label: Socket path
+      description: The Unix socket SVP clients connect to. Changes apply after the plugin reloads.
+      kind: string
+      default: /tmp/com.svpteam.svp
