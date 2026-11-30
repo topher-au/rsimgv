@@ -1,0 +1,74 @@
+api: 1
+id: au.topher.stash
+name: Stash Browser
+version: 0.1.0
+description: Browse the library of a Stash server in a sidebar, and open its videos and pictures in the viewer.
+runtime: python
+entry: plugin.py
+startup: on-demand
+
+contributes:
+  actions:
+    - id: toggle-browser
+      label: Show or hide Stash browser
+      description: Show or hide the Stash library sidebar. From the viewer, go back to browsing and show it.
+      scope: global
+      default_keys: [ctrl+alt+s]
+    - id: clear-cache
+      label: Clear Stash cache
+      description: Delete the files downloaded or generated to show Stash items.
+      scope: global
+  menus:
+    - menu: main
+      label: Show or hide Stash browser
+      action: toggle-browser
+    - menu: main
+      label: Clear Stash cache
+      action: clear-cache
+  panels:
+    - id: browser
+      slot: browse.sidebar
+  settings:
+    - key: server_url
+      label: Server URL
+      description: The address of the Stash server, without /graphql.
+      kind: string
+      default: http://localhost:9999
+    - key: api_key_env
+      label: API key environment variable
+      description: The variable the API key is read from. Leave it unset for a server without authentication.
+      kind: string
+      default: STASH_API_KEY
+    - key: api_key_file
+      label: API key file
+      description: A file holding only the API key, used when the environment variable is not set.
+      kind: string
+      default: ""
+    - key: use_local_files
+      label: Open local files when possible
+      description: Open the original file, instead of fetching it, when this computer has it at the same path (or the mapped one) with the same size.
+      kind: bool
+      default: true
+    - key: path_map
+      label: Path mapping
+      description: "One server=local folder pair per line, such as /data=/mnt/media, for a server that sees the files under other paths."
+      kind: text
+      default: ""
+    - key: video_mode
+      label: Videos that are not local
+      description: stream plays them from the server. download fetches the whole file first.
+      kind: choice
+      choices: [stream, download]
+      default: stream
+    - key: page_size
+      label: Items per page
+      kind: int
+      default: 40
+      min: 10
+      max: 200
+    - key: timeout_seconds
+      label: Timeout (seconds)
+      kind: int
+      default: 30
+      min: 5
+      max: 600
