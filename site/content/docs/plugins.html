@@ -1,7 +1,7 @@
 title: Plugins
 desc: Python plugins in rsimgv: discovery, the manifest, the Python API, actions, menus, events, panels, settings and the bundled LLM Screenshot plugin.
 ---
-<p class="lead">Plugins extend rsimgv with Python: they can add actions, keybindings, menus, events and sidebar panels, and declare their own settings. Four plugins are bundled: <strong>LLM Screenshot</strong> sends the viewer's picture or video frame to an OpenAI-compatible vision model, <strong>AI Upscale</strong> enlarges pictures, <strong>LLM Chat</strong> is a chat about what you are looking at, and <strong>MCP Server</strong> lets MCP clients drive rsimgv. Every plugin is off until you switch it on.</p>
+<p class="lead">Plugins extend rsimgv with Python: they can add actions, keybindings, menus, events and sidebar panels, and declare their own settings. Several plugins are bundled: <strong>LLM Screenshot</strong> sends the viewer's picture or video frame to an OpenAI-compatible vision model, <strong>AI Upscale</strong> enlarges pictures, <strong>LLM Chat</strong> is a chat about what you are looking at, <strong>MCP Server</strong> lets MCP clients drive rsimgv, and <strong>Stash Browser</strong> browses a Stash server's library. Every plugin is off until you switch it on.</p>
 
 {{shot prefs-plugins "The Plugins page under Integration"}}
 
@@ -190,6 +190,15 @@ rsimgv.action_done(result)</code></pre>
 <p>Connect Claude Code with:</p>
 <pre><code>claude mcp add --transport http rsimgv http://127.0.0.1:8765/mcp</code></pre>
 <p>The plugin's settings, opened from the button on its row, set the port, the listen address, a bearer token and a read-only mode that hides every tool that changes anything. It listens on the loopback interface only by default. A non-loopback address, such as <code>0.0.0.0</code> for Open WebUI in a container, requires a token, and the server refuses to start without one. The tools can run actions and change settings, and the server speaks plain HTTP, so keep it off untrusted networks. In Open WebUI, add it under <em>Admin Settings → External Tools</em> as an MCP (Streamable HTTP) server with the token as a bearer credential. The plugin's README and <code>TOOLS.md</code> list every tool and its arguments.</p>
+
+<h2>The bundled Stash Browser plugin</h2>
+<p><code>au.topher.stash</code> browses the library of a <a href="https://stashapp.cc">Stash</a> server in a sidebar beside the browse view; <kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>S</kbd> shows or hides it. It lists scenes, images, galleries, performers, studios, tags and groups, with search and sorting, and only reads from the server.</p>
+<ul>
+  <li>A scene or image opens in the viewer from the original file when this computer has it, at the server's path or a mapped one. Otherwise videos stream from the server or are downloaded, as the settings say, and images are downloaded.</li>
+  <li><strong>Open all as folder</strong> gathers the listed items into one folder, so the viewer can step through them.</li>
+  <li>Set the server URL, the API key (from an environment variable or a file) and the path mapping in the plugin's settings. Downloads and stream files, which contain the key, are kept in the cache folder until you choose <strong>Clear Stash cache</strong>.</li>
+</ul>
+<p>The plugin's README lists its settings and limits.</p>
 
 <h2>Limits</h2>
 <ul>

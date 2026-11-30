@@ -254,6 +254,13 @@ plugin's README for settings.
 as Claude Code can drive the viewer, browse folders and change settings. The listen address (use `0.0.0.0` for remote clients such as Open WebUI, with a token), bearer token, port and read-only mode
 are set in the plugin's settings, from the button on its row in the Plugins tab. See the plugin's README.
 
+## Bundled Stash Browser plugin
+
+`au.topher.stash` browses a [Stash](https://stashapp.cc) server's scenes, images, galleries, performers,
+studios, tags and groups in a sidebar beside the browse view (`Ctrl+Alt+S` shows or hides it). Items open in the
+viewer from the local file when there is one, and otherwise by streaming or downloading. Set the server URL and
+API key in the plugin's settings. See the plugin's README.
+
 ## Limits
 
 - Hot reload re-imports Python modules; C extensions and GObject types from earlier generations stay
