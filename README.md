@@ -168,6 +168,7 @@ API and the IPC behaviour.
 | **AI Upscale** | Keeps upscaled copies of pictures, shown in the viewer, with a side-by-side comparison. |
 | **LLM Chat** | A chat about the current picture in the sidebar and viewer, with memories, viewer control and voice. |
 | **MCP Server** | Serves the Model Context Protocol so clients such as Claude Code or Open WebUI can drive rsimgv. |
+| **Stash Browser** | Browses a [Stash](https://stashapp.cc) server's library in a sidebar and opens its videos and pictures. |
 
 The remote control interface is off by default. Enable a Unix socket, TCP or HTTP transport under
 **General → Remote control**; the [remote control reference](https://topher-au.github.io/rsimgv/docs/remote-control.html)
