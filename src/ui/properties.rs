@@ -22,7 +22,7 @@ use crate::fs::properties::{
 };
 use crate::fs::thumbnail::{Media as ThumbnailMedia, Size as ThumbnailSize, Thumbnails};
 use crate::storage::watch_history::format_duration;
-use crate::vfs::{self, Location};
+use crate::vfs::{self, Location, PropertyGroup};
 
 /// The width of the dialog, as Nautilus's.
 const WIDTH: i32 = 480;
@@ -84,6 +84,8 @@ pub struct Properties {
     execute_row: adw::SwitchRow,
     permissions_content: gtk::Box,
     permission_rows: RefCell<Option<PermissionRows>>,
+    /// The main page, which the groups of what the filesystem knows of a file are added to.
+    page: adw::PreferencesPage,
     /// Set while the dialog changes its own rows, so that a row changed by it is not taken for the user's choice.
     updating: Cell<bool>,
 
@@ -223,6 +225,7 @@ impl Properties {
             execute_row,
             permissions_content,
             permission_rows: RefCell::default(),
+            page: adw::PreferencesPage::new(),
             updating: Cell::new(false),
             count_cancel: RefCell::default(),
             counted: RefCell::default(),
@@ -249,6 +252,32 @@ impl Properties {
             this.fit_height();
             this.watch_files();
             this.start_count(true);
+            this.load_details();
+        });
+    }
+
+    /// Asks the filesystem of a lone file what else it knows of it, and shows that below the rest when it answers. The
+    /// dialog does not wait for it, since a server may take a while.
+    fn load_details(self: &Rc<Self>) {
+        let [location] = self.paths.as_slice() else { return };
+        let location = location.clone();
+        let weak = Rc::downgrade(self);
+        glib::spawn_future_local(async move {
+            let details = vfs::run(&location, |provider, location| provider.properties(location)).await;
+            let Some(this) = weak.upgrade() else { return };
+            let groups = details.unwrap_or_else(|err| {
+                vec![PropertyGroup {
+                    title: "Details".to_owned(),
+                    rows: vec![("Could not be read".to_owned(), err.to_string())],
+                }]
+            });
+            if groups.is_empty() {
+                return;
+            }
+            for group in &groups {
+                this.page.add(&details_group(group));
+            }
+            this.fit_height();
         });
     }
 
@@ -306,15 +335,14 @@ impl Properties {
             }
         });
 
-        let page = adw::PreferencesPage::new();
         for group in [&header, &self.locations, &self.times, &self.media, &self.permissions_group] {
-            page.add(group);
+            self.page.add(group);
         }
         let toolbar = adw::ToolbarView::new();
         let bar = adw::HeaderBar::new();
         bar.set_show_title(false);
         toolbar.add_top_bar(&bar);
-        toolbar.set_content(Some(&page));
+        toolbar.set_content(Some(&self.page));
         self.nav.add(&adw::NavigationPage::builder().title("Properties").tag("main").child(&toolbar).build());
 
         let toolbar = adw::ToolbarView::new();
@@ -810,6 +838,24 @@ impl Properties {
         self.thumbnail_for.replace(None);
         self.monitors.take();
     }
+}
+
+/// The rows of one group of what a filesystem knows of a file. The text is the filesystem's, so none of it is markup.
+fn details_group(details: &PropertyGroup) -> adw::PreferencesGroup {
+    let group = adw::PreferencesGroup::builder().title(glib::markup_escape_text(&details.title)).build();
+    for (name, value) in &details.rows {
+        let row = adw::ActionRow::builder()
+            .use_markup(false)
+            .title(name)
+            .subtitle(value)
+            .selectable(false)
+            .subtitle_selectable(true)
+            .subtitle_lines(0)
+            .build();
+        row.add_css_class("property");
+        group.add(&row);
+    }
+    group
 }
 
 #[cfg(test)]
