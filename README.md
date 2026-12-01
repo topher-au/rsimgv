@@ -167,6 +167,7 @@ API and the IPC behaviour.
 | Bundled plugin | What it does |
 | --- | --- |
 | **Zip Archives** | Opens `.zip` and `.cbz` files as folders. |
+| **Stash** | Browses and plays the scenes and images of a Stash server. |
 | **LLM Screenshot** | Sends the viewer's picture or video frame to an OpenAI-compatible vision model and shows the description. |
 | **AI Upscale** | Keeps upscaled copies of pictures, shown in the viewer, with a side-by-side comparison. |
 | **LLM Chat** | A chat about the current picture in the sidebar and viewer, with memories, viewer control and voice. |

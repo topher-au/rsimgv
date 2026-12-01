@@ -1,0 +1,39 @@
+api: 1
+id: au.topher.stash
+name: Stash
+version: 0.1.0
+description: Browse and play the scenes and images of a Stash server.
+runtime: python
+entry: plugin.py
+startup: on-demand
+
+contributes:
+  filesystems:
+    - scheme: stash
+      label: Stash
+      mounts:
+        - label: Stash
+          root: "stash:///"
+          icon: folder-remote-symbolic
+  settings:
+    - key: url
+      label: Server address
+      description: The address of the Stash web interface.
+      kind: string
+      default: "http://localhost:9999"
+    - key: api_key
+      label: API key
+      description: From Settings, Security in Stash. It is saved as plain text. Leave empty to use the environment variable.
+      kind: string
+      default: ""
+    - key: api_key_env
+      label: API key environment variable
+      description: Read for the key when none is entered above.
+      kind: string
+      default: STASH_API_KEY
+    - key: timeout_seconds
+      label: Timeout (seconds)
+      kind: int
+      default: 30
+      min: 5
+      max: 600

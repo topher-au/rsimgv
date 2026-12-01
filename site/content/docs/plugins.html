@@ -1,7 +1,7 @@
 title: Plugins
 desc: Python plugins in rsimgv: discovery, the manifest, the Python API, actions, menus, events, panels, settings, filesystems and the bundled plugins.
 ---
-<p class="lead">Plugins extend rsimgv with Python: they can add actions, keybindings, menus, events, sidebar panels and <a href="#filesystems">filesystems</a>, and declare their own settings. Five plugins are bundled: <strong>Zip Archives</strong> opens <code>.zip</code> and <code>.cbz</code> files as folders, <strong>LLM Screenshot</strong> sends the viewer's picture or video frame to an OpenAI-compatible vision model, <strong>AI Upscale</strong> enlarges pictures, <strong>LLM Chat</strong> is a chat about what you are looking at, and <strong>MCP Server</strong> lets MCP clients drive rsimgv. Every plugin is off until you switch it on.</p>
+<p class="lead">Plugins extend rsimgv with Python: they can add actions, keybindings, menus, events, sidebar panels and <a href="#filesystems">filesystems</a>, and declare their own settings. Six plugins are bundled: <strong>Stash</strong> browses a Stash server, <strong>Zip Archives</strong> opens <code>.zip</code> and <code>.cbz</code> files as folders, <strong>LLM Screenshot</strong> sends the viewer's picture or video frame to an OpenAI-compatible vision model, <strong>AI Upscale</strong> enlarges pictures, <strong>LLM Chat</strong> is a chat about what you are looking at, and <strong>MCP Server</strong> lets MCP clients drive rsimgv. Every plugin is off until you switch it on.</p>
 
 {{shot prefs-plugins "The Plugins page under Integration"}}
 
@@ -197,6 +197,9 @@ rsimgv.vfs.notify(uri, kind, to=None) # added, changed, removed, moved, unmounte
 
 <h2>The bundled Zip Archives plugin</h2>
 <p><code>au.topher.zip-archives</code> opens <code>.zip</code> and <code>.cbz</code> files as folders. Switch it on, then open an archive as you would a folder. Archives are read only, and may be anywhere rsimgv can read, including on a mounted server or inside another archive. See <a href="browsing.html#other-locations">Servers, devices and archives</a>.</p>
+
+<h2>The bundled Stash plugin</h2>
+<p><code>au.topher.stash</code> browses a <a href="https://github.com/stashapp/stash">Stash</a> server as a filesystem. Switch it on, set the server address and API key in its settings, and pick <strong>Stash</strong> under <em>Locations</em> in the sidebar. It lists scenes, images, galleries, performers, studios and tags, and changes nothing on the server. Videos play from the server directly: the player and <code>ffmpeg</code> are given an address with the API key in it, which other users of the computer can see in the process list. The plugin's README describes the layout and limits.</p>
 
 <h2>The bundled LLM Screenshot plugin</h2>
 <p>Open a picture or video and press <kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>L</kbd>, or choose <strong>Analyze with LLM</strong> from the main menu. The viewer's current picture or video frame is sent to an OpenAI-compatible vision model, and the description appears in a persistent overlay notification and in the sidebar panel.</p>
