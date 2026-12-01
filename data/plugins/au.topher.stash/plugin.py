@@ -1,0 +1,413 @@
+"""A Stash server as a filesystem.
+
+The tree under ``stash:///`` is::
+
+    Scenes/                       every scene
+    Images/                       every image
+    Galleries/<title> [id]/       the gallery's images
+    Performers/<name> [id]/       the performer's scenes and images
+    Studios/<name> [id]/          the studio's scenes and images
+    Tags/<name> [id]/             the scenes and images with the tag
+
+A file is named ``<title> [s12].mp4`` for scene 12, or ``<title> [i34].jpg`` for image 34. The id in the name is all
+that is needed to find the file again, so bookmarks and playlists keep working when a title changes.
+
+Everything is read only. Stash is asked through its GraphQL interface, and files are read over HTTP.
+"""
+
+import io
+import json
+import os
+import re
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from datetime import datetime
+
+import rsimgv
+
+SCHEME_ROOT = "stash:///"
+# Items asked for at a time while listing.
+PAGE = 500
+# How long what Stash said of a file is believed before it is asked again.
+FRESH_SECONDS = 300
+# Files remembered at most.
+MAX_REMEMBERED = 50_000
+# An image no larger than this is downloaded whole when it is opened.
+IN_MEMORY = 64 * 1024 * 1024
+# A forward seek this short is read through rather than asked for again.
+SKIP_AHEAD = 256 * 1024
+
+VIDEO_EXTENSIONS = {
+    ".3gp", ".avi", ".flv", ".m2ts", ".m4v", ".mkv", ".mov", ".mp4", ".mpeg", ".mpg", ".mts", ".ogv", ".ts",
+    ".webm", ".wmv",
+}
+
+CATEGORIES = ("Scenes", "Images", "Galleries", "Performers", "Studios", "Tags")
+
+# For each category of folders: the query that lists them, the field of its answer that holds them, what is asked of
+# each, and the filter that picks the files of one.
+GROUPS = {
+    "Galleries": ("findGalleries", "galleries", "id title folder { path } files { path }", "galleries"),
+    "Performers": ("findPerformers", "performers", "id name", "performers"),
+    "Studios": ("findStudios", "studios", "id name", "studios"),
+    "Tags": ("findTags", "tags", "id name", "tags"),
+}
+
+SCENE_FIELDS = "id title files { path size mod_time }"
+IMAGE_FIELDS = """id title visual_files {
+    ... on ImageFile { path size mod_time }
+    ... on VideoFile { path size mod_time }
+}"""
+
+FILE_NAME = re.compile(r"\[([si])(\d+)\](\.[^.\[\]]*)?$")
+FOLDER_NAME = re.compile(r"\[(\d+)\]$")
+
+
+class SameServerRedirects(urllib.request.HTTPRedirectHandler):
+    """Follows redirects without giving the API key to another server."""
+
+    def redirect_request(self, request, *args):
+        redirected = super().redirect_request(request, *args)
+        if redirected is not None:
+            here = urllib.parse.urlsplit(request.full_url)[:2]
+            if urllib.parse.urlsplit(redirected.full_url)[:2] != here:
+                redirected.remove_header("Apikey")
+        return redirected
+
+
+class Server:
+    """The Stash server the settings name."""
+
+    def __init__(self, config):
+        self.base = str(config.get("url") or "").strip().rstrip("/")
+        if self.base.endswith("/graphql"):
+            self.base = self.base[: -len("/graphql")]
+        variable = str(config.get("api_key_env") or "")
+        self.key = str(config.get("api_key") or "").strip() or os.environ.get(variable, "")
+        self.timeout = int(config.get("timeout_seconds") or 30)
+        self.opener = urllib.request.build_opener(SameServerRedirects)
+
+    def request(self, url, data=None, headers=None):
+        """The response to a request, with failures raised as the errors rsimgv understands."""
+        if urllib.parse.urlsplit(url).scheme not in ("http", "https"):
+            raise OSError("The Stash server address must start with http:// or https://")
+        headers = dict(headers or {})
+        if self.key:
+            headers["ApiKey"] = self.key
+        try:
+            return self.opener.open(urllib.request.Request(url, data=data, headers=headers), timeout=self.timeout)
+        except urllib.error.HTTPError as err:
+            err.close()
+            if err.code in (401, 403):
+                raise PermissionError("Stash refused the request; check the API key") from None
+            if err.code == 404:
+                raise FileNotFoundError("Stash has no such file") from None
+            raise OSError(f"Stash answered {err.code} {err.reason}") from None
+        except urllib.error.URLError as err:
+            raise OSError(f"Cannot reach Stash at {self.base}: {err.reason}") from None
+
+    def query(self, query, variables):
+        body = json.dumps({"query": query, "variables": variables}).encode()
+        headers = {"Content-Type": "application/json", "Accept": "application/json"}
+        with self.request(f"{self.base}/graphql", body, headers) as response:
+            try:
+                answer = json.load(response)
+            except ValueError:
+                raise OSError("The server did not answer as Stash does; check its address") from None
+        if answer.get("errors"):
+            raise OSError("Stash: " + "; ".join(error.get("message", "error") for error in answer["errors"]))
+        return answer["data"]
+
+    def media_url(self, kind, number):
+        """Where the file of a scene (``s``) or an image (``i``) is read from."""
+        path = f"scene/{number}/stream" if kind == "s" else f"image/{number}/image"
+        return f"{self.base}/{path}"
+
+    def shared_url(self, kind, number):
+        """The media address with the key in it, for a program that cannot be given a header."""
+        url = self.media_url(kind, number)
+        return f"{url}?{urllib.parse.urlencode({'apikey': self.key})}" if self.key else url
+
+
+class HttpFile:
+    """A file on the server, read in ranges as it is wanted."""
+
+    def __init__(self, server, url, size):
+        self.server = server
+        self.url = url
+        self.size = size
+        self.position = 0
+        self.response = None
+
+    def read(self, size=-1):
+        wanted = self.size - self.position if size is None or size < 0 else min(size, self.size - self.position)
+        chunks = []
+        while wanted > 0:
+            if self.response is None:
+                self.response = self.start()
+            chunk = self.response.read(wanted)
+            if not chunk:
+                self.drop()
+                raise OSError("Stash ended the file early")
+            chunks.append(chunk)
+            self.position += len(chunk)
+            wanted -= len(chunk)
+        return b"".join(chunks)
+
+    def start(self):
+        """A response that carries the file from the current position on."""
+        response = self.server.request(self.url, headers={"Range": f"bytes={self.position}-"})
+        # A server that ignores the range sends the whole file, so what comes before the position is passed over.
+        if response.status != 206:
+            remaining = self.position
+            while remaining > 0:
+                passed = response.read(min(remaining, SKIP_AHEAD))
+                if not passed:
+                    response.close()
+                    raise OSError("Stash ended the file early")
+                remaining -= len(passed)
+        return response
+
+    def seek(self, offset, whence=io.SEEK_SET):
+        base = {io.SEEK_SET: 0, io.SEEK_CUR: self.position, io.SEEK_END: self.size}[whence]
+        target = base + offset
+        if target < 0:
+            raise ValueError("negative seek position")
+        ahead = target - self.position
+        if self.response is not None and 0 < ahead <= SKIP_AHEAD and target <= self.size:
+            self.read(ahead)
+        elif ahead != 0:
+            self.drop()
+            self.position = target
+        return self.position
+
+    def tell(self):
+        return self.position
+
+    def drop(self):
+        if self.response is not None:
+            self.response.close()
+            self.response = None
+
+    def close(self):
+        self.drop()
+
+
+def clean(text):
+    """``text`` as part of a file name: no slashes or control characters, not hidden, and not too long."""
+    text = "".join(" " if ord(c) < 32 or ord(c) == 127 else c for c in str(text or ""))
+    return text.replace("/", "∕").strip().lstrip(".")[:120].strip()
+
+
+def basename(path):
+    return str(path or "").replace("\\", "/").rstrip("/").rpartition("/")[2]
+
+
+def timestamp(text):
+    try:
+        return datetime.fromisoformat(text.replace("Z", "+00:00")).timestamp()
+    except (AttributeError, ValueError):
+        return None
+
+
+def file_entry(kind, item):
+    """The dictionary for a scene or an image, or None for one with no file."""
+    files = item.get("files" if kind == "s" else "visual_files") or []
+    file = next((file for file in files if file.get("path")), None)
+    if file is None:
+        return None
+    stem, extension = os.path.splitext(basename(file["path"]))
+    title = clean(item.get("title")) or clean(stem) or ("Scene" if kind == "s" else "Image")
+    # A title is often the file's own name, whose extension would otherwise appear twice.
+    if extension and title.lower().endswith(extension.lower()):
+        title = title[: -len(extension)].rstrip() or title
+    return {
+        "name": f"{title} [{kind}{item['id']}]{extension.lower()}",
+        "size": int(file.get("size") or 0),
+        "modified": timestamp(file.get("mod_time")),
+    }
+
+
+def folder_entry(category, item):
+    if category == "Galleries":
+        folder = (item.get("folder") or {}).get("path")
+        files = item.get("files") or []
+        fallback = basename(folder or (files[0].get("path") if files else ""))
+        title = clean(item.get("title")) or clean(fallback) or "Gallery"
+    else:
+        title = clean(item.get("name")) or category[:-1]
+    return {"name": f"{title} [{item['id']}]", "is_dir": True}
+
+
+def parts_of(uri):
+    """The names that lead from the root to ``uri``."""
+    if not uri.startswith(SCHEME_ROOT):
+        raise FileNotFoundError(uri)
+    return [urllib.parse.unquote(part) for part in uri[len(SCHEME_ROOT):].split("/") if part]
+
+
+def classify(uri):
+    """What ``uri`` names: ``("dir", names)``, or ``("file", (kind, id))``."""
+    parts = parts_of(uri)
+    if not parts:
+        return "dir", parts
+    category = parts[0]
+    if category not in CATEGORIES:
+        raise FileNotFoundError(uri)
+    grouped = category in GROUPS
+    if len(parts) == 1 or (grouped and len(parts) == 2 and FOLDER_NAME.search(parts[1])):
+        return "dir", parts
+    found = FILE_NAME.search(parts[-1])
+    if found and len(parts) == (3 if grouped else 2):
+        return "file", (found[1], found[2])
+    raise FileNotFoundError(uri)
+
+
+class StashFilesystem:
+    """Serves the ``stash`` scheme. rsimgv calls one method at a time."""
+
+    def __init__(self, server):
+        self.server = server
+        # What Stash last said of each file, by kind and id, with when it said it.
+        self.files = {}
+        self.lock = threading.Lock()
+
+    def remember(self, kind, number, entry):
+        with self.lock:
+            if len(self.files) >= MAX_REMEMBERED:
+                self.files.clear()
+            self.files[kind, str(number)] = (time.monotonic(), entry)
+
+    def pages(self, operation, field, fields, filter_name=None, criteria=None):
+        """Every item a find query gives, asked for a page at a time."""
+        arguments, passed, variables = "$filter: FindFilterType", "filter: $filter", {}
+        if criteria is not None:
+            type_name = "SceneFilterType" if operation == "findScenes" else "ImageFilterType"
+            arguments += f", $criteria: {type_name}"
+            passed += f", {filter_name}: $criteria"
+            variables["criteria"] = criteria
+        query = f"query({arguments}) {{ {operation}({passed}) {{ count {field} {{ {fields} }} }} }}"
+        page, seen = 1, 0
+        while True:
+            variables["filter"] = {"page": page, "per_page": PAGE, "sort": "id", "direction": "ASC"}
+            found = self.server.query(query, variables)[operation]
+            items = found[field]
+            yield from items
+            seen += len(items)
+            if not items or seen >= found["count"]:
+                return
+            page += 1
+
+    def media(self, kind, criteria=None):
+        """The entries of the scenes (``s``) or images (``i``) that meet ``criteria``."""
+        if kind == "s":
+            items = self.pages("findScenes", "scenes", SCENE_FIELDS, "scene_filter", criteria)
+        else:
+            items = self.pages("findImages", "images", IMAGE_FIELDS, "image_filter", criteria)
+        for item in items:
+            entry = file_entry(kind, item)
+            if entry is not None:
+                self.remember(kind, item["id"], entry)
+                yield entry
+
+    def list(self, uri):
+        what, parts = classify(uri)
+        if what != "dir":
+            raise NotADirectoryError(uri)
+        if not parts:
+            for category in CATEGORIES:
+                yield {"name": category, "is_dir": True}
+        elif parts == ["Scenes"]:
+            yield from self.media("s")
+        elif parts == ["Images"]:
+            yield from self.media("i")
+        elif len(parts) == 1:
+            operation, field, fields, _ = GROUPS[parts[0]]
+            for item in self.pages(operation, field, fields):
+                yield folder_entry(parts[0], item)
+        else:
+            category = parts[0]
+            criterion = {"value": [FOLDER_NAME.search(parts[1])[1]], "modifier": "INCLUDES"}
+            # Studios and tags form trees. Only what is under the one chosen itself is listed.
+            if category in ("Studios", "Tags"):
+                criterion["depth"] = 0
+            criteria = {GROUPS[category][3]: criterion}
+            if category != "Galleries":
+                yield from self.media("s", criteria)
+            yield from self.media("i", criteria)
+
+    def entry(self, kind, number):
+        with self.lock:
+            known = self.files.get((kind, number))
+        if known and time.monotonic() - known[0] < FRESH_SECONDS:
+            return known[1]
+        operation, fields = ("findScene", SCENE_FIELDS) if kind == "s" else ("findImage", IMAGE_FIELDS)
+        item = self.server.query(f"query($id: ID) {{ {operation}(id: $id) {{ {fields} }} }}", {"id": number})[operation]
+        entry = file_entry(kind, item) if item else None
+        if entry is None:
+            raise FileNotFoundError(f"Stash has no file for {kind}{number}")
+        self.remember(kind, number, entry)
+        return entry
+
+    def stat(self, uri):
+        what, found = classify(uri)
+        if what == "dir":
+            # rsimgv knows the folder's name from its location.
+            return {"is_dir": True}
+        # The name asked for is kept, even if the title has changed since.
+        entry = dict(self.entry(*found))
+        del entry["name"]
+        return entry
+
+    def open(self, uri):
+        what, found = classify(uri)
+        if what == "dir":
+            raise IsADirectoryError(uri)
+        kind, number = found
+        size = self.entry(kind, number)["size"]
+        url = self.server.media_url(kind, number)
+        if kind == "i" and size <= IN_MEMORY:
+            with self.server.request(url) as response:
+                return io.BytesIO(response.read())
+        return HttpFile(self.server, url, size)
+
+    def local_path(self, uri):
+        """A video's address, which the player and ffmpeg read directly, so it is not copied whole first.
+
+        This asks the server nothing, since rsimgv may call it while the window waits.
+        """
+        what, found = classify(uri)
+        if what != "file":
+            return None
+        extension = os.path.splitext(parts_of(uri)[-1])[1].lower()
+        if found[0] == "i" and extension not in VIDEO_EXTENSIONS:
+            return None
+        return self.server.shared_url(*found)
+
+
+def read_config():
+    path = os.path.join(os.path.dirname(rsimgv.host.config_path()), "config.json")
+    config = {"url": "http://localhost:9999", "api_key_env": "STASH_API_KEY"}
+    try:
+        with open(path, encoding="utf-8") as file:
+            config.update(json.load(file))
+    except FileNotFoundError:
+        pass
+    return config
+
+
+class Plugin:
+    def __init__(self):
+        self.filesystem = None
+
+    def activate(self, host):
+        self.filesystem = StashFilesystem(Server(read_config()))
+
+    def deactivate(self):
+        self.filesystem = None
+
+    def create_filesystem(self, scheme):
+        return self.filesystem
