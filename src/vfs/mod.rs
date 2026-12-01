@@ -11,7 +11,7 @@ mod location;
 mod provider;
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::{Arc, LazyLock, RwLock};
@@ -21,7 +21,7 @@ use gtk::gio;
 pub use local::LocalProvider;
 pub use location::{Location, LOCAL_SCHEME};
 pub use provider::{
-    Cancel, Capabilities, Change, ChangeSink, Child, FileKind, Metadata, Provider, ReadSeek, VfsError, WatchGuard,
+    Cancel, Capabilities, Change, ChangeSink, Child, FileKind, Metadata, Provider, ReadSeek, Usage, VfsError, WatchGuard,
 };
 
 /// A file type that a scheme opens as though it were a folder.
@@ -47,6 +47,8 @@ struct Registry {
     providers: HashMap<String, Arc<dyn Provider>>,
     claims: Vec<ContainerClaim>,
     mounts: Vec<Mount>,
+    /// Schemes whose providers may not be made yet.
+    declared: HashSet<String>,
 }
 
 static REGISTRY: LazyLock<RwLock<Registry>> = LazyLock::new(|| {
@@ -94,9 +96,43 @@ pub fn mounts() -> Vec<Mount> {
     read_registry().mounts.clone()
 }
 
+/// Notes that something provides `scheme`, whose provider is made when first wanted.
+pub fn declare(scheme: &str) {
+    write_registry().declared.insert(scheme.to_owned());
+}
+
+/// Whether locations of `scheme` are something the app can open, or could with a plugin it has.
+pub fn knows(scheme: &str) -> bool {
+    let registry = read_registry();
+    registry.providers.contains_key(scheme) || registry.declared.contains(scheme)
+}
+
 /// Sets how a scheme with no provider yet gets one. Called from the main thread.
 pub fn set_loader(loader: impl Fn(&str) -> Result<(), VfsError> + 'static) {
     LOADER.with(|slot| *slot.borrow_mut() = Some(Rc::new(loader)));
+}
+
+/// The location of a file as GIO names it, such as one a dialog or a drop gives. A place the app can open under its
+/// URI keeps it, and anything else is taken at the local path GIO has for it, if it has one.
+pub fn from_gio(file: &gio::File) -> Option<Location> {
+    use gio::prelude::FileExt;
+
+    let named = Location::from_uri(&file.uri()).filter(|location| location.is_local() || knows(location.scheme()));
+    named.or_else(|| file.path().map(Location::local))
+}
+
+/// `location` as a file other applications can be given, if they have a way to reach it.
+pub fn to_gio(location: &Location) -> Option<gio::File> {
+    use gio::prelude::VfsExt;
+
+    if let Some(path) = location.as_local_path() {
+        return Some(gio::File::for_path(path));
+    }
+    if let Some(path) = registered(location).and_then(|provider| provider.local_path(location)) {
+        return Some(gio::File::for_path(path));
+    }
+    let gio_reads_it = gio::Vfs::default().supported_uri_schemes().iter().any(|scheme| scheme == location.scheme());
+    (gio_reads_it && !read_registry().declared.contains(location.scheme())).then(|| gio::File::for_uri(location.uri()))
 }
 
 /// The inside of the file at `location`, if a provider opens files of its kind as folders.

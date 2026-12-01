@@ -130,6 +130,15 @@ pub struct Child {
     pub kind: FileKind,
 }
 
+/// A name in a folder and the room it takes, for adding up what folders hold.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Usage {
+    pub name: OsString,
+    /// Whether it is a folder itself, rather than a link to one.
+    pub is_dir: bool,
+    pub size: u64,
+}
+
 /// What a provider can do beyond reading.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Capabilities {
@@ -185,6 +194,19 @@ pub trait Provider: Send + Sync {
             }));
         })?;
         Ok(children)
+    }
+
+    /// What each file in `dir` takes up, without following links, and whether all of them could be looked at.
+    fn usage(&self, dir: &Location) -> Result<(Vec<Usage>, bool), VfsError> {
+        let mut usage = Vec::new();
+        self.list(dir, &Cancel::new(), &mut |batch| {
+            usage.extend(batch.into_iter().map(|file| Usage {
+                is_dir: file.is_dir() && !file.is_symlink,
+                size: if file.is_symlink { 0 } else { file.size },
+                name: file.name,
+            }));
+        })?;
+        Ok((usage, true))
     }
 
     /// The file's contents.

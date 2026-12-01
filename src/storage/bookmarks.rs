@@ -2,16 +2,17 @@
 
 use std::cell::RefCell;
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use serde_yaml_ng::{Mapping, Value};
 
 use crate::settings::config_path;
+use crate::vfs::Location;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Bookmark {
     pub name: String,
-    pub path: PathBuf,
+    pub path: Location,
 }
 
 thread_local! {
@@ -24,7 +25,7 @@ pub fn with<R>(f: impl FnOnce(&mut Vec<Bookmark>) -> R) -> R {
 }
 
 /// Bookmarks `path` as `name`. A folder already bookmarked is renamed rather than added twice.
-pub fn add(list: &mut Vec<Bookmark>, path: PathBuf, name: String) {
+pub fn add(list: &mut Vec<Bookmark>, path: Location, name: String) {
     match list.iter_mut().find(|bookmark| bookmark.path == path) {
         Some(existing) => existing.name = name,
         None => list.push(Bookmark { name, path }),
@@ -40,8 +41,8 @@ pub fn move_to(list: &mut Vec<Bookmark>, from: usize, to: usize) {
 }
 
 /// The name a folder gets when none is given: its last component.
-pub fn default_name(path: &Path) -> String {
-    path.file_name().map_or_else(|| path.to_string_lossy().into_owned(), |name| name.to_string_lossy().into_owned())
+pub fn default_name(path: &Location) -> String {
+    path.name()
 }
 
 pub fn to_yaml(list: &[Bookmark]) -> String {
@@ -50,7 +51,7 @@ pub fn to_yaml(list: &[Bookmark]) -> String {
         .map(|bookmark| {
             let mut item = Mapping::new();
             item.insert(Value::String("name".to_owned()), Value::String(bookmark.name.clone()));
-            item.insert(Value::String("path".to_owned()), Value::String(bookmark.path.to_string_lossy().into_owned()));
+            item.insert(Value::String("path".to_owned()), Value::String(bookmark.path.to_stored()));
             Value::Mapping(item)
         })
         .collect();
@@ -67,7 +68,7 @@ pub fn from_yaml(text: &str) -> Result<Vec<Bookmark>, String> {
     Ok(items
         .iter()
         .filter_map(|item| {
-            let path = PathBuf::from(item.get("path")?.as_str()?);
+            let path = Location::from_stored(item.get("path")?.as_str()?);
             let name = item.get("name").and_then(Value::as_str).map_or_else(|| default_name(&path), str::to_owned);
             Some(Bookmark { name, path })
         })
@@ -105,16 +106,16 @@ mod tests {
     #[test]
     fn bookmarks_round_trip_through_yaml() {
         let mut list = Vec::new();
-        add(&mut list, PathBuf::from("/photos/2026"), "Trip".to_owned());
-        add(&mut list, PathBuf::from("/music"), default_name(Path::new("/music")));
+        add(&mut list, crate::vfs::Location::local("/photos/2026"), "Trip".to_owned());
+        add(&mut list, crate::vfs::Location::local("/music"), default_name(&Location::local("/music")));
         assert_eq!(from_yaml(&to_yaml(&list)).unwrap(), list);
     }
 
     #[test]
     fn bookmarking_a_folder_twice_renames_it() {
         let mut list = Vec::new();
-        add(&mut list, PathBuf::from("/photos"), "Photos".to_owned());
-        add(&mut list, PathBuf::from("/photos"), "Holiday".to_owned());
+        add(&mut list, crate::vfs::Location::local("/photos"), "Photos".to_owned());
+        add(&mut list, crate::vfs::Location::local("/photos"), "Holiday".to_owned());
         assert_eq!(list.len(), 1);
         assert_eq!(list[0].name, "Holiday");
     }
@@ -123,7 +124,7 @@ mod tests {
     fn moving_a_bookmark_keeps_the_others_in_order() {
         let mut list = Vec::new();
         for name in ["a", "b", "c"] {
-            add(&mut list, PathBuf::from(format!("/{name}")), name.to_owned());
+            add(&mut list, crate::vfs::Location::local(format!("/{name}")), name.to_owned());
         }
         let names = |list: &[Bookmark]| list.iter().map(|bookmark| bookmark.name.clone()).collect::<Vec<_>>();
         move_to(&mut list, 0, 2);
@@ -137,6 +138,6 @@ mod tests {
     #[test]
     fn entries_without_a_path_are_skipped() {
         let list = from_yaml("bookmarks:\n  - name: Nowhere\n  - path: /srv/data\n").unwrap();
-        assert_eq!(list, vec![Bookmark { name: "data".to_owned(), path: PathBuf::from("/srv/data") }]);
+        assert_eq!(list, vec![Bookmark { name: "data".to_owned(), path: crate::vfs::Location::local("/srv/data") }]);
     }
 }

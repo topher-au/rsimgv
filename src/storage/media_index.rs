@@ -8,9 +8,7 @@
 //! The viewing history is a table of its own, `watch`, keyed by content hash so it survives a file being moved or
 //! renamed. It is not a cache: rebuilding the metadata leaves it as it is.
 
-use std::ffi::OsString;
 use std::io;
-use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -22,6 +20,7 @@ use serde_json::Value;
 use super::metadata_store::{MetadataStore, Stored};
 use crate::fs::metadata::MediaMetadata;
 use crate::mpv::framing::CropRect;
+use crate::vfs::{blocking, Location};
 use crate::search::query::{matches_all, Facts, Token};
 
 /// The version of the database's layout, kept in `PRAGMA user_version`.
@@ -131,7 +130,7 @@ const WATCH_SCHEMA: &str = "
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct WatchEntry {
     pub hash: String,
-    pub path: PathBuf,
+    pub path: Location,
     pub views: u64,
     /// The total time the file has been watched, in seconds, as measured while it was playing or shown.
     pub watched_seconds: f64,
@@ -193,7 +192,7 @@ impl MediaIndex {
     /// So `title` finds `format.tags.title` and `streams.0.tags.title` alike.
     // Nothing searches yet; the search bar will.
     #[allow(dead_code)]
-    pub fn files_with_key(&self, key: &str, value: &str) -> rusqlite::Result<Vec<PathBuf>> {
+    pub fn files_with_key(&self, key: &str, value: &str) -> rusqlite::Result<Vec<Location>> {
         // A string value is stored as the id of its word, and any other value as its own number, so the text is matched
         // as a word if the value is a string, and as a number if it reads as one.
         let number = value
@@ -209,19 +208,19 @@ impl MediaIndex {
                  OR (probe_node.kind <> ?2 AND probe_node.value IN (?4)))",
         )?;
         let rows = statement.query_map(params![key, Kind::String, value, number], |row| row.get::<_, Vec<u8>>(0))?;
-        rows.map(|row| row.map(|bytes| PathBuf::from(OsString::from_vec(bytes)))).collect()
+        rows.map(|row| row.map(|bytes| Location::from_key_bytes(&bytes))).collect()
     }
 
     /// The probe recorded for the file at `path`, rebuilt from its rows, or `None` if there is none.
     // Nothing reads the probe back yet; the search reads the file's row.
     #[allow(dead_code)]
-    pub fn probe_of(&self, path: &Path) -> rusqlite::Result<Option<Value>> {
+    pub fn probe_of(&self, path: &Location) -> rusqlite::Result<Option<Value>> {
         let root: Option<i64> = self
             .connection
             .query_row(
                 "SELECT probe_node.id FROM probe_node JOIN file ON file.id = probe_node.file_id
                  WHERE file.path = ?1 AND probe_node.parent_id IS NULL",
-                params![path.as_os_str().as_bytes()],
+                params![path.key_bytes()],
                 |row| row.get(0),
             )
             .optional()?;
@@ -368,13 +367,13 @@ fn insert_node(transaction: &Transaction, file: &str, file_id: i64, slot: Slot, 
 
 /// Records that the file with content hash `hash` was watched at `path`: one more view if `viewed`, and `seconds` more time.
 impl MediaIndex {
-    pub fn record_watch(&self, hash: &str, path: &Path, viewed: bool, seconds: f64) -> rusqlite::Result<()> {
+    pub fn record_watch(&self, hash: &str, path: &Location, viewed: bool, seconds: f64) -> rusqlite::Result<()> {
         let seconds = seconds.max(0.0);
         if seconds < 0.5 && !viewed {
             return Ok(());
         }
         let viewed = i64::from(viewed);
-        let key = path.as_os_str().as_bytes();
+        let key = path.key_bytes();
         let now = now_secs();
         self.connection.execute(
             "INSERT INTO watch (hash, path, views, watched_seconds, first_viewed, last_viewed)
@@ -402,8 +401,8 @@ impl MediaIndex {
 
     /// The views and watched time of the file last seen at `path`, added up over every record that names it. This is
     /// for looking a file up in the browse view, where reading the file to find its content hash would be too slow.
-    pub fn watch_totals_at(&self, path: &Path) -> rusqlite::Result<Option<(u64, f64)>> {
-        let key = path.as_os_str().as_bytes();
+    pub fn watch_totals_at(&self, path: &Location) -> rusqlite::Result<Option<(u64, f64)>> {
+        let key = path.key_bytes();
         let (views, seconds): (i64, f64) = self.connection.query_row(
             "SELECT COALESCE(SUM(views), 0), COALESCE(SUM(watched_seconds), 0) FROM watch WHERE path = ?1",
             params![key],
@@ -430,15 +429,15 @@ impl MediaIndex {
     }
 
     /// The frame set as the video's thumbnail, if one is set.
-    pub fn thumbnail_frame(&self, path: &Path) -> rusqlite::Result<Option<i64>> {
+    pub fn thumbnail_frame(&self, path: &Location) -> rusqlite::Result<Option<i64>> {
         self.connection
-            .query_row("SELECT frame FROM thumbnail_frame WHERE path = ?1", params![path.as_os_str().as_bytes()], |row| row.get(0))
+            .query_row("SELECT frame FROM thumbnail_frame WHERE path = ?1", params![path.key_bytes()], |row| row.get(0))
             .optional()
     }
 
     /// Sets the frame to make the video's thumbnail from, or takes the choice back for `None`.
-    pub fn set_thumbnail_frame(&self, path: &Path, frame: Option<i64>) -> rusqlite::Result<()> {
-        let key = path.as_os_str().as_bytes();
+    pub fn set_thumbnail_frame(&self, path: &Location, frame: Option<i64>) -> rusqlite::Result<()> {
+        let key = path.key_bytes();
         match frame {
             Some(frame) => {
                 self.connection.execute(
@@ -455,11 +454,11 @@ impl MediaIndex {
     }
 
     /// The crop locked for the video at `path`, if one is.
-    pub fn video_crop(&self, path: &Path) -> rusqlite::Result<Option<CropRect>> {
+    pub fn video_crop(&self, path: &Location) -> rusqlite::Result<Option<CropRect>> {
         self.connection
             .query_row(
                 "SELECT width, height, left, top FROM video_crop WHERE path = ?1",
-                params![path.as_os_str().as_bytes()],
+                params![path.key_bytes()],
                 |row| {
                     let (width, height, left, top) = (row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?);
                     Ok(CropRect { width, height, left, top })
@@ -469,8 +468,8 @@ impl MediaIndex {
     }
 
     /// Keeps the crop locked for the video at `path`, or clears it for `None`.
-    pub fn set_video_crop(&self, path: &Path, crop: Option<CropRect>) -> rusqlite::Result<()> {
-        let key = path.as_os_str().as_bytes();
+    pub fn set_video_crop(&self, path: &Location, crop: Option<CropRect>) -> rusqlite::Result<()> {
+        let key = path.key_bytes();
         match crop {
             Some(crop) => {
                 self.connection.execute(
@@ -493,7 +492,7 @@ fn watch_entry_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<WatchEntry> {
     let path: Vec<u8> = row.get(1)?;
     Ok(WatchEntry {
         hash: row.get(0)?,
-        path: PathBuf::from(OsString::from_vec(path)),
+        path: Location::from_key_bytes(&path),
         views: row.get::<_, i64>(2)? as u64,
         watched_seconds: row.get(3)?,
         first_viewed: row.get(4)?,
@@ -507,13 +506,13 @@ pub fn now_secs() -> i64 {
 }
 
 impl MetadataStore for MediaIndex {
-    fn lookup(&self, path: &Path, mtime: i64, size: u64) -> Option<Stored> {
+    fn lookup(&self, path: &Location, mtime: i64, size: u64) -> Option<Stored> {
         let row = self
             .connection
             .query_row(
                 "SELECT mtime, size, hash, file_type, width, height, duration, frame_rate, codec, audio_codec, bit_rate
                  FROM file WHERE path = ?1",
-                params![path.as_os_str().as_bytes()],
+                params![path.key_bytes()],
                 |row| {
                     let stored = Stored {
                         metadata: MediaMetadata {
@@ -547,8 +546,8 @@ impl MetadataStore for MediaIndex {
         }
     }
 
-    fn record(&self, path: &Path, mtime: i64, size: u64, stored: &Stored) -> io::Result<()> {
-        let key = path.as_os_str().as_bytes();
+    fn record(&self, path: &Location, mtime: i64, size: u64, stored: &Stored) -> io::Result<()> {
+        let key = path.key_bytes();
         let metadata = &stored.metadata;
         let name = file_name(path);
         let transaction = self.connection.unchecked_transaction().map_err(io::Error::other)?;
@@ -585,10 +584,10 @@ impl MetadataStore for MediaIndex {
         transaction.commit().map_err(io::Error::other)
     }
 
-    fn forget(&self, path: &Path) -> io::Result<()> {
+    fn forget(&self, path: &Location) -> io::Result<()> {
         let removed = self
             .connection
-            .execute("DELETE FROM file WHERE path = ?1", params![path.as_os_str().as_bytes()])
+            .execute("DELETE FROM file WHERE path = ?1", params![path.key_bytes()])
             .map_err(io::Error::other)?;
         if removed > 0 {
             crate::debug_log!("index-update: {} removed", file_name(path));
@@ -604,7 +603,7 @@ impl MetadataStore for MediaIndex {
     /// changed since, is forgotten rather than found.
     // Nothing searches yet; the search bar will.
     #[allow(dead_code)]
-    fn search(&self, tokens: &[Token]) -> Option<Vec<PathBuf>> {
+    fn search(&self, tokens: &[Token]) -> Option<Vec<Location>> {
         let rows = self
             .connection
             .prepare("SELECT path, mtime, size, file_type, width, height, duration, frame_rate FROM file")
@@ -622,7 +621,7 @@ impl MetadataStore for MediaIndex {
                             duration: row.get(6)?,
                             fps: row.get(7)?,
                         };
-                        Ok((PathBuf::from(OsString::from_vec(path)), facts))
+                        Ok((Location::from_key_bytes(&path), facts))
                     })?
                     .collect::<rusqlite::Result<Vec<_>>>()
             });
@@ -651,7 +650,7 @@ impl MetadataStore for MediaIndex {
 
 impl MediaIndex {
     /// Forgets `path`, logging a failure, since a lookup has no way to report one.
-    fn forget_or_log(&self, path: &Path) {
+    fn forget_or_log(&self, path: &Location) {
         if let Err(err) = self.forget(path) {
             eprintln!("rsimgv: could not remove an out-of-date search index row: {err}");
         }
@@ -659,16 +658,15 @@ impl MediaIndex {
 }
 
 /// The name of the file at `path`, as its last component, lossily.
-fn file_name(path: &Path) -> String {
+fn file_name(path: &Location) -> String {
     path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default()
 }
 
 /// The modification time in Unix seconds and the size in bytes of the file at `path`, if they can be read.
 #[allow(dead_code)] // Used by the search, which nothing calls yet.
-fn current_stat(path: &Path) -> Option<(i64, u64)> {
-    let metadata = std::fs::metadata(path).ok()?;
-    let modified = metadata.modified().ok()?;
-    Some((modified.duration_since(UNIX_EPOCH).ok()?.as_secs() as i64, metadata.len()))
+fn current_stat(path: &Location) -> Option<(i64, u64)> {
+    let metadata = blocking::stat(path).ok()?;
+    Some((metadata.modified?, metadata.size))
 }
 
 #[cfg(test)]
@@ -691,10 +689,10 @@ mod tests {
             file_type: Some("video/mp4".into()),
             probe: None,
         };
-        index.record(&path, 100, 4096, &stored).unwrap();
-        assert_eq!(index.lookup(&path, 100, 4096), Some(stored), "the record is current");
-        assert_eq!(index.lookup(&path, 101, 4096), None, "a changed modification time is out of date");
-        assert_eq!(index.lookup(&path, 100, 4096), None, "the out-of-date record was removed, so it is gone for good");
+        index.record(&crate::vfs::Location::local(&path), 100, 4096, &stored).unwrap();
+        assert_eq!(index.lookup(&crate::vfs::Location::local(&path), 100, 4096), Some(stored), "the record is current");
+        assert_eq!(index.lookup(&crate::vfs::Location::local(&path), 101, 4096), None, "a changed modification time is out of date");
+        assert_eq!(index.lookup(&crate::vfs::Location::local(&path), 100, 4096), None, "the out-of-date record was removed, so it is gone for good");
     }
 
     #[test]
@@ -704,9 +702,9 @@ mod tests {
             metadata: MediaMetadata { width: Some(1920), height: Some(1080), ..MediaMetadata::default() },
             ..Stored::default()
         };
-        index.record(&path, 100, 4096, &stored).unwrap();
-        assert_eq!(index.lookup(&path, 100, 8192), None, "the size changed but the modification time did not");
-        assert_eq!(index.lookup(&path, 100, 8192), None, "the out-of-date record was removed");
+        index.record(&crate::vfs::Location::local(&path), 100, 4096, &stored).unwrap();
+        assert_eq!(index.lookup(&crate::vfs::Location::local(&path), 100, 8192), None, "the size changed but the modification time did not");
+        assert_eq!(index.lookup(&crate::vfs::Location::local(&path), 100, 8192), None, "the out-of-date record was removed");
     }
 
     #[test]
@@ -720,8 +718,8 @@ mod tests {
             "format": {"format_name": "mov", "duration": "12.5", "tags": {"title": "Holiday"}},
         });
         let stored = Stored { probe: Some(probe.clone()), ..Stored::default() };
-        index.record(&path, 100, 4096, &stored).unwrap();
-        assert_eq!(index.probe_of(&path).unwrap(), Some(probe));
+        index.record(&crate::vfs::Location::local(&path), 100, 4096, &stored).unwrap();
+        assert_eq!(index.probe_of(&crate::vfs::Location::local(&path)).unwrap(), Some(probe));
     }
 
     #[test]
@@ -731,7 +729,7 @@ mod tests {
         let file = dir.join("index.sqlite3");
         let path = dir.join("clip.mp4");
         let index = MediaIndex::open(&file).unwrap();
-        index.record_watch("abc", &path, true, 12.0).unwrap();
+        index.record_watch("abc", &crate::vfs::Location::local(&path), true, 12.0).unwrap();
         drop(index);
         // An older layout makes the metadata be dropped and read again; the history is not metadata.
         rusqlite::Connection::open(&file).unwrap().pragma_update(None, "user_version", 0).unwrap();
@@ -749,12 +747,12 @@ mod tests {
             "streams": [{"codec_type": "video", "tags": {"encoder": "Lavf"}, "disposition": {"default": 1}}],
         });
         let stored = Stored { probe: Some(probe), ..Stored::default() };
-        index.record(&path, 100, 4096, &stored).unwrap();
+        index.record(&crate::vfs::Location::local(&path), 100, 4096, &stored).unwrap();
         assert_eq!(index.files_with_key("title", "holiday").unwrap(), vec![path.clone()], "any case matches");
         assert_eq!(index.files_with_key("encoder", "Lavf").unwrap(), vec![path.clone()], "a stream's tag is found");
         assert_eq!(index.files_with_key("default", "1").unwrap(), vec![path.clone()], "a disposition is found");
         assert!(index.files_with_key("title", "Summer").unwrap().is_empty());
-        index.forget(&path).unwrap();
+        index.forget(&crate::vfs::Location::local(&path)).unwrap();
         assert!(index.files_with_key("title", "Holiday").unwrap().is_empty(), "forgetting removes the probe too");
     }
 }

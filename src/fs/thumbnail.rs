@@ -33,6 +33,8 @@ use gtk::{gdk, gdk_pixbuf, gio, glib};
 
 use crate::hash::string_hash;
 use crate::mpv::framing::CropRect;
+use super::FileStore;
+use crate::vfs::{blocking, Location};
 use crate::storage::thumbnail_frames::ThumbnailFrames;
 use crate::storage::video_crops::VideoCrops;
 
@@ -148,7 +150,7 @@ enum Job {
 /// One thing to make: the file, its modification time in seconds, the size class, and what to make.
 #[derive(Clone, PartialEq, Eq, Hash)]
 struct Key {
-    path: PathBuf,
+    location: Location,
     mtime: i64,
     size: Size,
     job: Job,
@@ -503,28 +505,28 @@ impl Thumbnails {
 
     /// Whether a thumbnail of the file at `path` is in memory.
     #[cfg(test)]
-    pub fn has_loaded(&self, path: &Path) -> bool {
-        self.inner.textures.borrow().keys().any(|key| key.path == path)
+    pub fn has_loaded(&self, location: &Location) -> bool {
+        self.inner.textures.borrow().keys().any(|key| key.location == *location)
     }
 
     /// The largest still thumbnail of the file at `path`, modified at `mtime`, that has already been made: in memory, or in the
     /// cache on the disk. Nothing is made for it, so there is none for a file that has not been thumbnailed.
-    pub async fn best_existing(&self, path: &Path, mtime: i64) -> Option<gdk::Texture> {
-        let frame = chosen_frame(path);
-        let crop = chosen_crop(path, self.inner.crop_video.get());
+    pub async fn best_existing(&self, location: &Location, mtime: i64) -> Option<gdk::Texture> {
+        let frame = chosen_frame(location);
+        let crop = chosen_crop(location, self.inner.crop_video.get());
         let in_memory = {
             let textures = self.inner.textures.borrow();
             textures
                 .iter()
                 .filter(|(key, _)| {
-                    key.path == path && key.mtime == mtime && key.frame == frame && key.crop == crop && matches!(key.job, Job::Still(_))
+                    key.location == *location && key.mtime == mtime && key.frame == frame && key.crop == crop && matches!(key.job, Job::Still(_))
                 })
                 .max_by_key(|(key, _)| key.size.pixels())
                 .and_then(|(key, textures)| textures.first().map(|texture| (key.size.pixels(), texture.clone())))
         };
         let above = in_memory.as_ref().map_or(0, |(size, _)| *size);
         if self.inner.disk_cache.get() {
-            let (root, file) = (self.inner.root.clone(), path.to_path_buf());
+            let (root, file) = (self.inner.root.clone(), location.clone());
             // Only a size larger than the one in memory is worth reading.
             let found = gio::spawn_blocking(move || largest_on_disk(&root, &file, mtime, above, frame, crop)).await.ok().flatten();
             if let Some(pixels) = found {
@@ -538,14 +540,14 @@ impl Thumbnails {
     /// A thumbnail already made is given at once. Nothing is called if it cannot be made.
     pub fn request_still(
         &self,
-        path: &Path,
+        location: &Location,
         mtime: i64,
         media: Media,
         size: Size,
         wanted: impl Fn() -> bool + 'static,
         on_ready: impl FnOnce(&gdk::Texture) + 'static,
     ) {
-        self.request_still_or_failed(path, mtime, media, size, wanted, move |texture| {
+        self.request_still_or_failed(location, mtime, media, size, wanted, move |texture| {
             if let Some(texture) = texture {
                 on_ready(texture);
             }
@@ -556,16 +558,16 @@ impl Thumbnails {
     /// caller can count it as done.
     pub fn request_still_or_failed(
         &self,
-        path: &Path,
+        location: &Location,
         mtime: i64,
         media: Media,
         size: Size,
         wanted: impl Fn() -> bool + 'static,
         on_done: impl FnOnce(Option<&gdk::Texture>) + 'static,
     ) {
-        let frame = (media == Media::Video).then(|| chosen_frame(path)).flatten();
-        let crop = (media == Media::Video).then(|| chosen_crop(path, self.inner.crop_video.get())).flatten();
-        let key = key_with(path, mtime, self.capped(size, media), Job::Still(media), frame, crop);
+        let frame = (media == Media::Video).then(|| chosen_frame(location)).flatten();
+        let crop = (media == Media::Video).then(|| chosen_crop(location, self.inner.crop_video.get())).flatten();
+        let key = key_with(location, mtime, self.capped(size, media), Job::Still(media), frame, crop);
         self.request(key, None, wanted, move |textures| on_done(textures.first()));
     }
 
@@ -574,7 +576,7 @@ impl Thumbnails {
     /// `rank` says how far the item is from the screen now: the nearest is made first.
     pub fn prefetch_still(
         &self,
-        path: &Path,
+        location: &Location,
         mtime: i64,
         media: Media,
         size: Size,
@@ -582,9 +584,9 @@ impl Thumbnails {
         wanted: impl Fn() -> bool + 'static,
         on_ready: impl FnOnce(&gdk::Texture) + 'static,
     ) {
-        let frame = (media == Media::Video).then(|| chosen_frame(path)).flatten();
-        let crop = (media == Media::Video).then(|| chosen_crop(path, self.inner.crop_video.get())).flatten();
-        let key = key_with(path, mtime, self.capped(size, media), Job::Still(media), frame, crop);
+        let frame = (media == Media::Video).then(|| chosen_frame(location)).flatten();
+        let crop = (media == Media::Video).then(|| chosen_crop(location, self.inner.crop_video.get())).flatten();
+        let key = key_with(location, mtime, self.capped(size, media), Job::Still(media), frame, crop);
         self.request(key, Some(Rc::new(rank)), wanted, move |textures| {
             if let Some(texture) = textures.first() {
                 on_ready(texture);
@@ -595,21 +597,21 @@ impl Thumbnails {
     /// Calls `on_ready` with the frames of the video at `path`, spread through it, once they are made.
     pub fn request_frames(
         &self,
-        path: &Path,
+        location: &Location,
         mtime: i64,
         size: Size,
         wanted: impl Fn() -> bool + 'static,
         on_ready: impl FnOnce(&[gdk::Texture]) + 'static,
     ) {
-        self.request(key(path, mtime, self.capped(size, Media::Video), Job::Frames), None, wanted, on_ready);
+        self.request(key(location, mtime, self.capped(size, Media::Video), Job::Frames), None, wanted, on_ready);
     }
 
     /// Sets the frame `frame` as the video's thumbnail, removes the thumbnails already made for it, and makes one at
     /// `pixels` across. `on_ready` is called on the main loop once it is made.
-    pub fn set_frame(&self, path: &Path, mtime: i64, frame: i64, pixels: i32, on_ready: impl FnOnce() + 'static) {
+    pub fn set_frame(&self, location: &Location, mtime: i64, frame: i64, pixels: i32, on_ready: impl FnOnce() + 'static) {
         match ThumbnailFrames::shared() {
             Some(frames) => {
-                if let Err(err) = frames.set(path, Some(frame)) {
+                if let Err(err) = frames.set(location, Some(frame)) {
                     eprintln!("rsimgv: could not keep the thumbnail frame: {err}");
                     return;
                 }
@@ -619,19 +621,19 @@ impl Thumbnails {
                 return;
             }
         }
-        self.remove_stills(path);
+        self.remove_stills(location);
         let size = Size::for_pixels(pixels);
-        self.request_still(path, mtime, Media::Video, size, || true, move |_| on_ready());
+        self.request_still(location, mtime, Media::Video, size, || true, move |_| on_ready());
     }
 
     /// Removes the still thumbnails of `path` from memory and the cache, in every size, so the next one is made again.
-    fn remove_stills(&self, path: &Path) {
+    fn remove_stills(&self, location: &Location) {
         let keys: Vec<Key> = self
             .inner
             .textures
             .borrow()
             .keys()
-            .filter(|key| key.path == path && matches!(key.job, Job::Still(_)))
+            .filter(|key| key.location == *location && matches!(key.job, Job::Still(_)))
             .cloned()
             .collect();
         for key in &keys {
@@ -639,15 +641,15 @@ impl Thumbnails {
             self.inner.failed.borrow_mut().remove(key);
         }
         let failed: Vec<Key> =
-            self.inner.failed.borrow().iter().filter(|key| key.path == path && matches!(key.job, Job::Still(_))).cloned().collect();
+            self.inner.failed.borrow().iter().filter(|key| key.location == *location && matches!(key.job, Job::Still(_))).cloned().collect();
         for key in failed {
             self.inner.failed.borrow_mut().remove(&key);
         }
-        let still = |key: &Key| key.path == path && matches!(key.job, Job::Still(_));
+        let still = |key: &Key| key.location == *location && matches!(key.job, Job::Still(_));
         self.inner.queued.borrow_mut().retain(|key, _| !still(key));
         self.inner.waiters.borrow_mut().retain(|key, _| !still(key));
         if self.inner.disk_cache.get() {
-            if let Ok(uri) = glib::filename_to_uri(path, None) {
+            if let Some(uri) = thumbnail_uri(location) {
                 let digest = string_hash(uri.as_str());
                 for size in SIZES {
                     let file = filed(&self.inner.root.join(size.to_string()), &format!("{digest}.png"));
@@ -922,14 +924,14 @@ fn bytes_of(textures: &[gdk::Texture]) -> usize {
         .sum()
 }
 
-fn key(path: &Path, mtime: i64, size: Size, job: Job) -> Key {
-    key_with(path, mtime, size, job, None, None)
+fn key(location: &Location, mtime: i64, size: Size, job: Job) -> Key {
+    key_with(location, mtime, size, job, None, None)
 }
 
 /// The key of a job, with the frame and crop a video's still is to be made from.
-fn key_with(path: &Path, mtime: i64, size: Size, job: Job, frame: Option<i64>, crop: Option<CropRect>) -> Key {
+fn key_with(location: &Location, mtime: i64, size: Size, job: Job, frame: Option<i64>, crop: Option<CropRect>) -> Key {
     Key {
-        path: path.to_path_buf(),
+        location: location.clone(),
         mtime,
         size,
         job,
@@ -938,14 +940,14 @@ fn key_with(path: &Path, mtime: i64, size: Size, job: Job, frame: Option<i64>, c
     }
 }
 
-/// The frame chosen for the video at `path`'s thumbnail, if one is.
-fn chosen_frame(path: &Path) -> Option<i64> {
-    ThumbnailFrames::shared()?.get(path).ok().flatten()
+/// The frame chosen for the video at `location`'s thumbnail, if one is.
+fn chosen_frame(location: &Location) -> Option<i64> {
+    ThumbnailFrames::shared()?.get(location).ok().flatten()
 }
 
 /// The crop locked for the video at `path`, if thumbnails are to follow it.
-fn chosen_crop(path: &Path, enabled: bool) -> Option<CropRect> {
-    enabled.then(|| VideoCrops::shared()?.get(path).ok().flatten()).flatten()
+fn chosen_crop(location: &Location, enabled: bool) -> Option<CropRect> {
+    enabled.then(|| VideoCrops::shared()?.get(location).ok().flatten()).flatten()
 }
 
 /// The decoded pixels of one thumbnail. Decoding happens on a worker thread; only the cheap wrap into a texture
@@ -959,9 +961,13 @@ pub(crate) struct Pixels {
 }
 
 impl Pixels {
-    /// The pixels of the picture at `path`, decoded in full.
-    pub(crate) fn from_file(path: &Path) -> Result<Self, glib::Error> {
-        gdk_pixbuf::Pixbuf::from_file(path).map(|pixbuf| Self::from_pixbuf(&pixbuf))
+    /// The pixels of the picture at `location`, decoded in full.
+    pub(crate) fn from_file(location: &Location) -> Result<Self, glib::Error> {
+        let pixbuf = match location.as_local_path() {
+            Some(path) => gdk_pixbuf::Pixbuf::from_file(path)?,
+            None => gdk_pixbuf::Pixbuf::from_stream(&contents(location)?, None::<&gio::Cancellable>)?,
+        };
+        Ok(Self::from_pixbuf(&pixbuf))
     }
 
     fn from_pixbuf(pixbuf: &gdk_pixbuf::Pixbuf) -> Self {
@@ -1061,8 +1067,8 @@ fn make_cancellable(root: Option<&Path>, key: &Key, cancel: Arc<AtomicBool>) -> 
 
 /// The pixels of the largest still thumbnail in the cache under `root` for the file at `path` modified at `mtime`, if there
 /// is one larger than `above` pixels. A thumbnail made for another time is not current and is passed over.
-fn largest_on_disk(root: &Path, path: &Path, mtime: i64, above: i32, frame: Option<i64>, crop: Option<CropRect>) -> Option<Pixels> {
-    let uri = glib::filename_to_uri(path, None).ok()?;
+fn largest_on_disk(root: &Path, location: &Location, mtime: i64, above: i32, frame: Option<i64>, crop: Option<CropRect>) -> Option<Pixels> {
+    let uri = thumbnail_uri(location)?;
     let digest = string_hash(uri.as_str());
     let frame = frame_tag(frame);
     let crop = crop_tag(crop);
@@ -1079,12 +1085,12 @@ fn largest_on_disk(root: &Path, path: &Path, mtime: i64, above: i32, frame: Opti
 /// The PNG bytes, and the size in pixels, of the largest cached still thumbnail of the file at `path`, as it is now, that is
 /// at most `max_size` pixels across. Nothing is made, so `None` for a file that has not been thumbnailed to that size or
 /// less, or whose thumbnails are not kept on the disk.
-pub fn cached_still_png(path: &Path, max_size: i32) -> Option<(i32, Vec<u8>)> {
-    let uri = glib::filename_to_uri(path, None).ok()?;
+pub fn cached_still_png(location: &Location, max_size: i32) -> Option<(i32, Vec<u8>)> {
+    let uri = thumbnail_uri(location)?;
     let digest = string_hash(uri.as_str());
-    let stamp = stamp(path).to_string();
-    let frame = frame_tag(chosen_frame(path));
-    let crop = crop_tag(chosen_crop(path, crate::settings::app_settings().boolean("thumbnails.crop-video")));
+    let stamp = stamp(location).to_string();
+    let frame = frame_tag(chosen_frame(location));
+    let crop = crop_tag(chosen_crop(location, crate::settings::app_settings().boolean("thumbnails.crop-video")));
     let root = glib::user_cache_dir().join("rsimgv");
     let found: Vec<(i32, Vec<u8>)> = SIZES
         .iter()
@@ -1102,7 +1108,7 @@ pub fn cached_still_png(path: &Path, max_size: i32) -> Option<(i32, Vec<u8>)> {
 /// The pixels of a job: from the cache under `root` where they are current, or made and cached now. With no `root`,
 /// they are made without touching the disk. `None` if the file cannot be decoded.
 fn make(root: Option<&Path>, key: &Key) -> Option<Vec<Pixels>> {
-    let uri = glib::filename_to_uri(&key.path, None).ok()?;
+    let uri = thumbnail_uri(&key.location)?;
     let digest = string_hash(uri.as_str());
     match key.job {
         Job::Still(media) => {
@@ -1123,11 +1129,11 @@ fn make(root: Option<&Path>, key: &Key) -> Option<Vec<Pixels>> {
                     return Some(vec![scaled]);
                 }
             }
-            let still = cached_or_made(file.as_deref(), &uri, key.mtime, frame, crop, || still_pixbuf(&key.path, key.size, media, frame, crop))?;
+            let still = cached_or_made(file.as_deref(), &uri, key.mtime, frame, crop, || still_pixbuf(&key.location, key.size, media, frame, crop))?;
             Some(vec![still])
         }
         Job::Frames => {
-            let duration = duration_of(root, &digest, &key.path, key.mtime)?;
+            let duration = duration_of(root, &digest, &key.location, key.mtime)?;
             // Frames are spread evenly through the video, at most a second apart, and at most MAX_FRAMES.
             let count = (duration as usize).clamp(1, MAX_FRAMES);
             // A frame that cannot be made is left out, and the others still play.
@@ -1135,7 +1141,9 @@ fn make(root: Option<&Path>, key: &Key) -> Option<Vec<Pixels>> {
                 .filter_map(|index| {
                     let file = root.map(|root| filed(&root.join("frames").join(key.size.dir_name()), &format!("{digest}-{index}.png")));
                     let at = duration * (index as f64 + 0.5) / count as f64;
-                    cached_or_made(file.as_deref(), &uri, key.mtime, None, None, || frame_pixbuf(&key.path, at, key.size, None))
+                    cached_or_made(file.as_deref(), &uri, key.mtime, None, None, || {
+                        frame_pixbuf(&blocking::local_copy(&key.location).ok()?, at, key.size, None)
+                    })
                 })
                 .collect();
             (!frames.is_empty()).then_some(frames)
@@ -1164,20 +1172,45 @@ fn cached_pixels(file: &Path, mtime: i64, frame: Option<i64>, crop: Option<CropR
 
 /// The still thumbnail's picture: the picture scaled down, or a frame a tenth of the way into a video, or the frame
 /// chosen for it.
-fn still_pixbuf(path: &Path, size: Size, media: Media, frame: Option<i64>, crop: Option<CropRect>) -> Option<gdk_pixbuf::Pixbuf> {
+fn still_pixbuf(location: &Location, size: Size, media: Media, frame: Option<i64>, crop: Option<CropRect>) -> Option<gdk_pixbuf::Pixbuf> {
     match media {
         Media::Picture => {
             let pixels = size.pixels();
-            gdk_pixbuf::Pixbuf::from_file_at_scale(path, pixels, pixels, true).ok()
-        }
-        Media::Video => match frame {
-            Some(frame) => chosen_frame_pixbuf(path, frame, size, crop),
-            None => {
-                let at = video_duration(path).map_or(0.0, |duration| duration * 0.1);
-                frame_pixbuf(path, at, size, crop)
+            match location.as_local_path() {
+                Some(path) => gdk_pixbuf::Pixbuf::from_file_at_scale(path, pixels, pixels, true).ok(),
+                None => {
+                    let stream = contents(location).ok()?;
+                    gdk_pixbuf::Pixbuf::from_stream_at_scale(&stream, pixels, pixels, true, None::<&gio::Cancellable>).ok()
+                }
             }
-        },
+        }
+        Media::Video => {
+            // `ffmpeg` needs a path, so a video without one is copied to the cache.
+            let path = blocking::local_copy(location).ok()?;
+            match frame {
+                Some(frame) => chosen_frame_pixbuf(&path, frame, size, crop),
+                None => {
+                    let at = video_duration(&path).map_or(0.0, |duration| duration * 0.1);
+                    frame_pixbuf(&path, at, size, crop)
+                }
+            }
+        }
     }
+}
+
+/// The name a thumbnail of the file at `location` is kept under and records: for a local file the URI that other
+/// programs give it, so their thumbnails and these name it alike.
+fn thumbnail_uri(location: &Location) -> Option<String> {
+    match location.as_local_path() {
+        Some(path) => glib::filename_to_uri(path, None).ok().map(String::from),
+        None => Some(location.uri().to_owned()),
+    }
+}
+
+/// The contents of the file at `location`, as a stream for decoding a picture from.
+fn contents(location: &Location) -> Result<gio::MemoryInputStream, glib::Error> {
+    let data = blocking::read(location).map_err(|err| glib::Error::new(gio::IOErrorEnum::Failed, &err.to_string()))?;
+    Ok(gio::MemoryInputStream::from_bytes(&glib::Bytes::from_owned(data)))
 }
 
 /// The frame numbered `frame` of the video at `path`, scaled to fit the size class. The frame is selected by the
@@ -1227,8 +1260,9 @@ fn frame_pixbuf(path: &Path, seconds: f64, size: Size, crop: Option<CropRect>) -
 /// The length of the video at `path` in seconds. It is read from the record kept for the video under `root` while the
 /// file has the modification time `mtime`, so a video whose frames are cached is not probed again. Otherwise `ffprobe`
 /// is asked, and the answer is recorded. With no `root`, `ffprobe` is always asked.
-fn duration_of(root: Option<&Path>, digest: &str, path: &Path, mtime: i64) -> Option<f64> {
-    let Some(root) = root else { return video_duration(path) };
+fn duration_of(root: Option<&Path>, digest: &str, location: &Location, mtime: i64) -> Option<f64> {
+    let probed = || video_duration(&blocking::local_copy(location).ok()?);
+    let Some(root) = root else { return probed() };
     let record = filed(&root.join("durations"), digest);
     if let Ok(text) = std::fs::read_to_string(&record) {
         let mut lines = text.lines();
@@ -1238,7 +1272,7 @@ fn duration_of(root: Option<&Path>, digest: &str, path: &Path, mtime: i64) -> Op
             }
         }
     }
-    let seconds = video_duration(path)?;
+    let seconds = probed()?;
     // A record that cannot be written only costs the next run its probe.
     let _ = write_atomically(&record, format!("{mtime}\n{seconds}\n").as_bytes());
     Some(seconds)
@@ -1295,14 +1329,19 @@ fn run_within(command: &mut Command, timeout: Duration) -> std::io::Result<Optio
     Ok(status.success().then_some(data))
 }
 
-/// A stamp of when the file at `path` was last modified: its time in nanoseconds since the epoch, or 0 if it cannot
-/// be read. Thumbnails are kept for the stamp they were made at, so a rewrite within the same second is not missed.
-pub fn stamp(path: &Path) -> i64 {
-    std::fs::metadata(path)
-        .and_then(|metadata| metadata.modified())
-        .ok()
-        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
-        .map_or(0, |duration| duration.as_nanos() as i64)
+/// A stamp of when the file at `location` was last modified: its time in nanoseconds since the epoch, or 0 if it is not
+/// known. Thumbnails are kept for the stamp they were made at, so a rewrite within the same second is not missed. A file
+/// that is not local is not asked about, since that could stall the interface: its time is the one its folder's listing
+/// gave, to the second. For the main thread, except for local files.
+pub fn stamp(location: &Location) -> i64 {
+    match location.as_local_path() {
+        Some(path) => std::fs::metadata(path)
+            .and_then(|metadata| metadata.modified())
+            .ok()
+            .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+            .map_or(0, |duration| duration.as_nanos() as i64),
+        None => FileStore::shared().peek(location).map_or(0, |entry| entry.modified() as i64 * 1_000_000_000),
+    }
 }
 
 /// The tag a thumbnail's PNG holds for the frame it was made from: the frame number, or `auto` for the default frame.
@@ -1438,7 +1477,7 @@ mod tests {
     fn makes_a_thumbnail_once_and_reuses_it_while_the_picture_is_unchanged() {
         let (root, dir) = folder("reuse");
         let path = picture(&dir, 600, 300);
-        let key = |mtime| key(&path, mtime, Size::for_pixels(128), Job::Still(Media::Picture));
+        let key = |mtime| key(&Location::local(&path), mtime, Size::for_pixels(128), Job::Still(Media::Picture));
         let first = make(Some(&root), &key(1000)).expect("made");
         let file = only_file(&root.join("128"));
         let made = gdk_pixbuf::Pixbuf::from_file(&file).unwrap();
@@ -1462,7 +1501,7 @@ mod tests {
     fn without_the_cache_a_thumbnail_is_made_without_touching_the_disk() {
         let (root, dir) = folder("no-cache");
         let path = picture(&dir, 600, 300);
-        let key = key(&path, 1000, Size::for_pixels(128), Job::Still(Media::Picture));
+        let key = key(&Location::local(&path), 1000, Size::for_pixels(128), Job::Still(Media::Picture));
         let made = make(None, &key).expect("made");
         assert!(made[0].width <= 128 && made[0].height <= 128);
         assert!(!root.exists(), "nothing is written");
@@ -1480,9 +1519,9 @@ mod tests {
         // The cache is not borrowed while a callback runs, so a callback may ask for another thumbnail.
         let (root, dir) = folder("reentrant");
         let path = picture(&dir, 16, 16);
-        let key = key(&path, 1, Size::for_pixels(128), Job::Still(Media::Picture));
+        let key = key(&Location::local(&path), 1, Size::for_pixels(128), Job::Still(Media::Picture));
         let thumbnails = Thumbnails::with_root(root);
-        thumbnails.remember(key.clone(), vec![Pixels::from_file(&path).expect("read").texture()]);
+        thumbnails.remember(key.clone(), vec![Pixels::from_file(&Location::local(&path)).expect("read").texture()]);
         let again = thumbnails.clone();
         let seen = Rc::new(Cell::new(0));
         let counted = seen.clone();
@@ -1500,7 +1539,7 @@ mod tests {
     #[test]
     fn the_newest_wanted_job_goes_first_and_unwanted_ones_are_dropped() {
         let thumbnails = Thumbnails::with_root(PathBuf::new());
-        let job = |name: &str| key(Path::new(name), 1, Size::for_pixels(128), Job::Still(Media::Picture));
+        let job = |name: &str| key(&Location::local(name), 1, Size::for_pixels(128), Job::Still(Media::Picture));
         let waiter = |wanted: bool| Waiter {
             wanted: Rc::new(move || wanted),
             urgent: true,
@@ -1527,7 +1566,7 @@ mod tests {
     #[test]
     fn jobs_for_things_on_screen_go_before_the_rest_whatever_the_order() {
         let thumbnails = Thumbnails::with_root(PathBuf::new());
-        let job = |name: &str| key(Path::new(name), 1, Size::for_pixels(128), Job::Still(Media::Picture));
+        let job = |name: &str| key(&Location::local(name), 1, Size::for_pixels(128), Job::Still(Media::Picture));
         let waiter = |urgent: bool| Waiter { wanted: Rc::new(|| true), urgent, rank: None, on_ready: Box::new(|_| {}) };
         let (visible, near, far) = (job("visible.png"), job("near.png"), job("far.png"));
         {
@@ -1562,7 +1601,7 @@ mod tests {
     #[test]
     fn asking_again_drops_the_requests_that_no_longer_want_it() {
         let thumbnails = Thumbnails::with_root(PathBuf::new());
-        let job = key(Path::new("picture.png"), 1, Size::for_pixels(128), Job::Still(Media::Picture));
+        let job = key(&Location::local("picture.png"), 1, Size::for_pixels(128), Job::Still(Media::Picture));
         let waiter = |wanted: bool| Waiter {
             wanted: Rc::new(move || wanted),
             urgent: true,
@@ -1612,7 +1651,7 @@ mod tests {
                 thumbnails.set_thread_count(1);
                 for index in 0..3 {
                     thumbnails.request(
-                        key(&dir.join(format!("missing-{index}.png")), 1, Size::for_pixels(128), Job::Still(Media::Picture)),
+                        key(&crate::vfs::Location::local(&dir.join(format!("missing-{index}.png"))), 1, Size::for_pixels(128), Job::Still(Media::Picture)),
                         None,
                         || true,
                         |_| {},
@@ -1634,8 +1673,8 @@ mod tests {
         let (root, dir) = folder(name);
         let path = picture(&dir, 16, 16);
         let thumbnails = Thumbnails::with_root(root);
-        let job = key(&path, 1, Size::for_pixels(128), Job::Still(Media::Picture));
-        thumbnails.remember(job.clone(), vec![Pixels::from_file(&path).expect("read").texture()]);
+        let job = key(&Location::local(&path), 1, Size::for_pixels(128), Job::Still(Media::Picture));
+        thumbnails.remember(job.clone(), vec![Pixels::from_file(&Location::local(&path)).expect("read").texture()]);
         let on_screen = Rc::new(Cell::new(true));
         let flag = on_screen.clone();
         // A context of its own, so a job a test leaves behind does not outlive it on the process's context.
@@ -1651,11 +1690,11 @@ mod tests {
     fn a_thumbnail_is_let_go_once_no_item_shows_it() {
         let (thumbnails, path, on_screen) = loaded("unload");
         thumbnails.unload_offscreen();
-        assert!(thumbnails.has_loaded(&path), "still on screen");
+        assert!(thumbnails.has_loaded(&Location::local(&path)), "still on screen");
 
         on_screen.set(false);
         thumbnails.unload_offscreen();
-        assert!(!thumbnails.has_loaded(&path), "no longer on screen");
+        assert!(!thumbnails.has_loaded(&Location::local(&path)), "no longer on screen");
         assert_eq!(thumbnails.inner.bytes.get(), 0);
         assert!(thumbnails.inner.holders.borrow().is_empty());
     }
@@ -1663,7 +1702,7 @@ mod tests {
     #[test]
     fn asking_again_and_again_keeps_only_the_latest_holders() {
         let (thumbnails, path, _on_screen) = loaded("holders");
-        let job = key(&path, 1, Size::for_pixels(128), Job::Still(Media::Picture));
+        let job = key(&Location::local(&path), 1, Size::for_pixels(128), Job::Still(Media::Picture));
         for _ in 0..3 * MAX_HOLDERS {
             thumbnails.request(job.clone(), None, || true, |_| {});
         }
@@ -1676,7 +1715,7 @@ mod tests {
         thumbnails.inner.unload_offscreen.set(false);
         on_screen.set(false);
         thumbnails.unload_offscreen();
-        assert!(thumbnails.has_loaded(&path));
+        assert!(thumbnails.has_loaded(&Location::local(&path)));
         assert!(thumbnails.inner.holders.borrow().is_empty(), "what is off screen is still forgotten");
     }
 
@@ -1695,7 +1734,7 @@ mod tests {
         let (root, dir) = folder("not-picture");
         let path = dir.join("text.png");
         std::fs::write(&path, b"not an image").unwrap();
-        assert!(make(Some(&root), &key(&path, 1, Size::for_pixels(128), Job::Still(Media::Picture))).is_none());
+        assert!(make(Some(&root), &key(&Location::local(&path), 1, Size::for_pixels(128), Job::Still(Media::Picture))).is_none());
     }
 
     #[test]
@@ -1724,9 +1763,9 @@ mod tests {
             eprintln!("ffmpeg is not installed; skipping");
             return;
         };
-        let still = make(Some(&root), &key(&path, 7, Size::for_pixels(128), Job::Still(Media::Video))).expect("still");
+        let still = make(Some(&root), &key(&Location::local(&path), 7, Size::for_pixels(128), Job::Still(Media::Video))).expect("still");
         assert_eq!(still.len(), 1);
-        let frames = make(Some(&root), &key(&path, 7, Size::for_pixels(128), Job::Frames)).expect("frames");
+        let frames = make(Some(&root), &key(&Location::local(&path), 7, Size::for_pixels(128), Job::Frames)).expect("frames");
         // A four-second clip gives one frame a second.
         assert_eq!(frames.len(), 4);
         for frame in &frames {

@@ -12,21 +12,16 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, VecDeque};
-use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use gio::prelude::*;
 use gtk::{gio, glib};
 
-use super::changes::{self, Change};
+use super::changes;
 use super::monitor::DirMonitor;
 use super::FileEntry;
+use crate::vfs::{self, Change, Location, VfsError};
 
-/// The attributes read for every entry.
-const QUERY_ATTRIBUTES: &str = "standard::name,standard::display-name,standard::type,standard::size,\
-standard::icon,standard::content-type,standard::is-hidden,time::modified";
-/// Entries requested per batch, as Nautilus does.
-const BATCH_SIZE: i32 = 100;
 /// Finished listings that nobody reads are kept this many at most; the least recently used go first.
 const MAX_IDLE_LISTINGS: usize = 16;
 /// The entries of the finished listings that nobody reads are kept this many at most, so a huge folder cannot keep
@@ -48,7 +43,7 @@ pub struct FileStore {
 
 #[derive(Default)]
 struct Inner {
-    listings: RefCell<HashMap<PathBuf, Listing>>,
+    listings: RefCell<HashMap<Location, Listing>>,
     next_reader: Cell<u64>,
     tick: Cell<u64>,
     /// Runs of changes waiting to be applied, oldest first, and whether they are being applied now. A run is applied
@@ -87,9 +82,9 @@ pub enum ListingChange {
     /// New entries for files whose contents or attributes changed.
     Changed(Vec<FileEntry>),
     /// The paths of files that are gone.
-    Removed(Vec<PathBuf>),
+    Removed(Vec<Location>),
     /// Files that moved within the folder: each old path with the entry that replaces it.
-    Moved(Vec<(PathBuf, FileEntry)>),
+    Moved(Vec<(Location, FileEntry)>),
     /// The listing cannot be brought up to date from changes, so the folder should be listed again.
     Reload,
 }
@@ -107,7 +102,7 @@ struct Watcher {
 /// once nobody watches it.
 pub struct Watching {
     store: FileStore,
-    dir: PathBuf,
+    dir: Location,
     id: u64,
     active: Rc<Cell<bool>>,
 }
@@ -142,7 +137,7 @@ struct Reader {
 /// A reader's hold on a folder's listing. Cancelling it stops its callbacks.
 pub struct Reading {
     store: FileStore,
-    dir: PathBuf,
+    dir: Location,
     id: u64,
     active: Rc<Cell<bool>>,
 }
@@ -166,7 +161,7 @@ impl FileStore {
     /// given to the reader straight away.
     pub fn read(
         &self,
-        dir: &Path,
+        dir: &Location,
         on_batch: impl Fn(&[FileEntry]) + 'static,
         on_done: impl Fn(Result<(), String>) + 'static,
     ) -> Reading {
@@ -184,7 +179,7 @@ impl FileStore {
         let (fresh, cancel, entries, done) = {
             let mut listings = self.inner.listings.borrow_mut();
             let fresh = !listings.contains_key(dir);
-            let listing = listings.entry(dir.to_path_buf()).or_insert_with(|| Listing {
+            let listing = listings.entry(dir.clone()).or_insert_with(|| Listing {
                 state: State::Loading,
                 entries: Vec::new(),
                 readers: Vec::new(),
@@ -207,7 +202,7 @@ impl FileStore {
         };
 
         if fresh {
-            glib::spawn_future_local(read(self.clone(), dir.to_path_buf(), cancel));
+            glib::spawn_future_local(read(self.clone(), dir.clone(), cancel));
         } else {
             // The entries listed so far are given now, before anything read after them, and the end of the read, if it
             // has come, is given on the main loop.
@@ -225,15 +220,22 @@ impl FileStore {
 
         Reading {
             store: self.clone(),
-            dir: dir.to_path_buf(),
+            dir: dir.clone(),
             id,
             active,
         }
     }
 
+    /// The entry for the file at `location` in its folder's listing, if the folder is listed. Nothing is read.
+    pub fn peek(&self, location: &Location) -> Option<FileEntry> {
+        let listings = self.inner.listings.borrow();
+        let listing = listings.get(&location.parent()?)?;
+        listing.entries.iter().find(|entry| entry.location() == location).cloned()
+    }
+
     /// Forgets `dir`'s listing if it has finished and nobody is reading it, so the next read lists the
     /// folder afresh. A listing that is watched is kept: it is being kept up to date.
-    pub fn discard_idle(&self, dir: &Path) {
+    pub fn discard_idle(&self, dir: &Location) {
         let mut listings = self.inner.listings.borrow_mut();
         let idle = listings.get(dir).is_some_and(|listing| {
             listing.readers.is_empty() && listing.watchers.is_empty() && !matches!(listing.state, State::Loading)
@@ -245,7 +247,7 @@ impl FileStore {
 
     /// Tells `on_change` of changes to `dir`'s listing, and monitors the folder for as long as anyone watches it. The
     /// folder has to have a listing already, from a read; there is nothing to watch otherwise.
-    pub fn watch(&self, dir: &Path, on_change: impl Fn(&ListingChange) + 'static) -> Option<Watching> {
+    pub fn watch(&self, dir: &Location, on_change: impl Fn(&ListingChange) + 'static) -> Option<Watching> {
         let id = self.inner.next_reader.get();
         self.inner.next_reader.set(id + 1);
         let active = Rc::new(Cell::new(true));
@@ -255,11 +257,11 @@ impl FileStore {
         if listing.monitor.is_none() {
             listing.monitor = Some(DirMonitor::new(dir));
         }
-        Some(Watching { store: self.clone(), dir: dir.to_path_buf(), id, active })
+        Some(Watching { store: self.clone(), dir: dir.clone(), id, active })
     }
 
     /// Drops the watcher `id` of `dir`'s listing, and the monitor if that was the last.
-    fn unwatch(&self, dir: &Path, id: u64) {
+    fn unwatch(&self, dir: &Location, id: u64) {
         let monitor = {
             let mut listings = self.inner.listings.borrow_mut();
             let Some(listing) = listings.get_mut(dir) else { return };
@@ -304,7 +306,7 @@ impl FileStore {
     /// change to a file the listing does not have is ignored: if the file is new, an addition comes for it.
     async fn apply_updates(&self, run: Vec<Change>) {
         let adding = matches!(run[0], Change::Added(_));
-        let paths: Vec<PathBuf> = run
+        let paths: Vec<Location> = run
             .into_iter()
             .filter_map(|change| match change {
                 Change::Added(path) | Change::Changed(path) => Some(path),
@@ -313,20 +315,20 @@ impl FileStore {
             .collect();
         if paths.len() > MAX_INCREMENTAL {
             for dir in paths.iter().filter_map(|path| path.parent()).collect::<std::collections::HashSet<_>>() {
-                self.emit(dir, &ListingChange::Reload);
+                self.emit(&dir, &ListingChange::Reload);
             }
             return;
         }
         let mut found = Vec::new();
         for path in paths {
-            let Some(dir) = path.parent().map(Path::to_path_buf) else { continue };
+            let Some(dir) = path.parent() else { continue };
             if self.settled(&dir) {
                 if let Some(entry) = query_entry(&path).await {
                     found.push((dir, entry));
                 }
             }
         }
-        let mut deltas: Vec<(PathBuf, Delta)> = Vec::new();
+        let mut deltas: Vec<(Location, Delta)> = Vec::new();
         for (dir, entry) in found {
             let Some(delta) = self.upsert(&dir, entry, adding) else { continue };
             match deltas.iter_mut().find(|(known, _)| *known == dir) {
@@ -341,7 +343,7 @@ impl FileStore {
 
     /// Puts `entry` in `dir`'s listing: in place of the entry for the same path, or, if `add` and there is none, as a
     /// new one. What changed in the listing, if anything.
-    fn upsert(&self, dir: &Path, entry: FileEntry, add: bool) -> Option<Delta> {
+    fn upsert(&self, dir: &Location, entry: FileEntry, add: bool) -> Option<Delta> {
         let mut listings = self.inner.listings.borrow_mut();
         let listing = listings.get_mut(dir)?;
         if matches!(listing.state, State::Loading) {
@@ -349,7 +351,7 @@ impl FileStore {
             return None;
         }
         let mut delta = Delta::default();
-        match listing.entries.iter().position(|known| known.path() == entry.path()) {
+        match listing.entries.iter().position(|known| known.location() == entry.location()) {
             Some(position) => {
                 listing.entries[position] = entry.clone();
                 delta.changed.push(entry);
@@ -364,14 +366,14 @@ impl FileStore {
     }
 
     /// Takes `path`'s entry out of `dir`'s listing. Whether there was one.
-    fn take_entry(&self, dir: &Path, path: &Path) -> bool {
+    fn take_entry(&self, dir: &Location, path: &Location) -> bool {
         let mut listings = self.inner.listings.borrow_mut();
         let Some(listing) = listings.get_mut(dir) else { return false };
         if matches!(listing.state, State::Loading) {
             listing.stale = true;
             return false;
         }
-        match listing.entries.iter().position(|known| known.path() == path) {
+        match listing.entries.iter().position(|known| known.location() == path) {
             Some(position) => {
                 listing.entries.remove(position);
                 true
@@ -383,7 +385,7 @@ impl FileStore {
     async fn apply_moves(&self, run: Vec<Change>) {
         for change in run {
             let Change::Moved { from, to } = change else { continue };
-            let (Some(from_dir), Some(to_dir)) = (from.parent().map(Path::to_path_buf), to.parent().map(Path::to_path_buf))
+            let (Some(from_dir), Some(to_dir)) = (from.parent(), to.parent())
             else {
                 continue;
             };
@@ -424,15 +426,15 @@ impl FileStore {
     }
 
     fn apply_removals(&self, run: Vec<Change>) {
-        let mut deltas: Vec<(PathBuf, Delta)> = Vec::new();
+        let mut deltas: Vec<(Location, Delta)> = Vec::new();
         for change in run {
             let (Change::Removed(path) | Change::Unmounted(path)) = change else { continue };
             self.clear_under(&path);
             let Some(dir) = path.parent() else { continue };
-            if self.take_entry(dir, &path) {
-                match deltas.iter_mut().find(|(known, _)| known == dir) {
+            if self.take_entry(&dir, &path) {
+                match deltas.iter_mut().find(|(known, _)| *known == dir) {
                     Some((_, known)) => known.removed.push(path),
-                    None => deltas.push((dir.to_path_buf(), Delta { removed: vec![path], ..Delta::default() })),
+                    None => deltas.push((dir, Delta { removed: vec![path], ..Delta::default() })),
                 }
             }
         }
@@ -442,14 +444,14 @@ impl FileStore {
     }
 
     /// Empties the listings of `path` and of the folders under it, for a folder that is gone or moved.
-    fn clear_under(&self, path: &Path) {
-        let emptied: Vec<(PathBuf, Vec<PathBuf>)> = {
+    fn clear_under(&self, path: &Location) {
+        let emptied: Vec<(Location, Vec<Location>)> = {
             let mut listings = self.inner.listings.borrow_mut();
             listings
                 .iter_mut()
                 .filter(|(dir, listing)| dir.starts_with(path) && !listing.entries.is_empty())
                 .map(|(dir, listing)| {
-                    let gone = listing.entries.drain(..).map(|entry| entry.path().to_path_buf()).collect();
+                    let gone = listing.entries.drain(..).map(|entry| entry.location().clone()).collect();
                     (dir.clone(), gone)
                 })
                 .collect()
@@ -461,7 +463,7 @@ impl FileStore {
 
     /// Whether `dir`'s listing is there and finished, so that a change can be applied to it. A listing being read is
     /// marked, since the read may not have seen the change.
-    fn settled(&self, dir: &Path) -> bool {
+    fn settled(&self, dir: &Location) -> bool {
         let mut listings = self.inner.listings.borrow_mut();
         match listings.get_mut(dir) {
             None => false,
@@ -473,7 +475,7 @@ impl FileStore {
         }
     }
 
-    fn emit_delta(&self, dir: &Path, delta: Delta) {
+    fn emit_delta(&self, dir: &Location, delta: Delta) {
         if !delta.removed.is_empty() {
             self.emit(dir, &ListingChange::Removed(delta.removed));
         }
@@ -486,7 +488,7 @@ impl FileStore {
     }
 
     /// Tells the watchers of `dir`'s listing about `change`.
-    fn emit(&self, dir: &Path, change: &ListingChange) {
+    fn emit(&self, dir: &Location, change: &ListingChange) {
         let watchers = match self.inner.listings.borrow().get(dir) {
             Some(listing) => listing.watchers.clone(),
             None => return,
@@ -503,7 +505,7 @@ impl FileStore {
     }
 
     /// Drops the reader `id` from `dir`'s listing. The read is cancelled if that was its last reader.
-    fn detach(&self, dir: &Path, id: u64) {
+    fn detach(&self, dir: &Location, id: u64) {
         let cancel = {
             let mut listings = self.inner.listings.borrow_mut();
             let Some(listing) = listings.get_mut(dir) else { return };
@@ -521,7 +523,7 @@ impl FileStore {
     }
 
     /// Adds a batch to `dir`'s listing and gives it to the readers still waiting.
-    fn append(&self, dir: &Path, batch: &[FileEntry]) {
+    fn append(&self, dir: &Location, batch: &[FileEntry]) {
         let readers = {
             let mut listings = self.inner.listings.borrow_mut();
             let Some(listing) = listings.get_mut(dir) else { return };
@@ -534,7 +536,7 @@ impl FileStore {
     }
 
     /// Ends `dir`'s read: the listing is kept, and the readers are told how it ended.
-    fn finish(&self, dir: &Path, result: Result<(), String>) {
+    fn finish(&self, dir: &Location, result: Result<(), String>) {
         let readers = {
             let mut listings = self.inner.listings.borrow_mut();
             let Some(listing) = listings.get_mut(dir) else { return };
@@ -559,7 +561,7 @@ impl FileStore {
     /// and `MAX_IDLE_ENTRIES` entries in all. The rest are dropped.
     fn trim(&self) {
         let mut listings = self.inner.listings.borrow_mut();
-        let mut idle: Vec<(u64, PathBuf, usize)> = listings
+        let mut idle: Vec<(u64, Location, usize)> = listings
             .iter()
             .filter(|(_, listing)| {
                 listing.readers.is_empty() && listing.watchers.is_empty() && !matches!(listing.state, State::Loading)
@@ -579,7 +581,7 @@ impl FileStore {
 }
 
 /// Reads `dir` in batches into the store, then ends the read.
-async fn read(store: FileStore, dir: PathBuf, cancel: gio::Cancellable) {
+async fn read(store: FileStore, dir: Location, cancel: gio::Cancellable) {
     let result = read_batches(&store, &dir, &cancel).await;
     // A cancelled read has no listing left to finish.
     if !cancel.is_cancelled() {
@@ -587,44 +589,35 @@ async fn read(store: FileStore, dir: PathBuf, cancel: gio::Cancellable) {
     }
 }
 
-async fn read_batches(store: &FileStore, dir: &Path, cancel: &gio::Cancellable) -> Result<(), glib::Error> {
-    let enumerator = enumerate(dir, cancel).await?;
-    while !cancel.is_cancelled() {
-        let infos = next_files(&enumerator, cancel).await?;
-        if infos.is_empty() || cancel.is_cancelled() {
-            break;
-        }
-        let batch: Vec<FileEntry> = infos
-            .into_iter()
-            .map(|info| FileEntry::new(dir.join(info.name()), info))
-            .collect();
-        store.append(dir, &batch);
-    }
-    Ok(())
-}
-
-/// The enumerator of the children of `dir`. A cancelled read stops in the middle of the I/O, not after it.
-async fn enumerate(dir: &Path, cancel: &gio::Cancellable) -> Result<gio::FileEnumerator, glib::Error> {
-    let (sender, receiver) = futures_channel::oneshot::channel();
-    gio::File::for_path(dir).enumerate_children_async(
-        QUERY_ATTRIBUTES,
-        gio::FileQueryInfoFlags::NONE,
-        glib::Priority::DEFAULT,
-        Some(cancel),
-        move |result| {
-            let _ = sender.send(result);
-        },
-    );
-    receiver.await.unwrap_or_else(|_| Err(cancelled()))
-}
-
-/// The next batch of the children being enumerated, or none at the end.
-async fn next_files(enumerator: &gio::FileEnumerator, cancel: &gio::Cancellable) -> Result<Vec<gio::FileInfo>, glib::Error> {
-    let (sender, receiver) = futures_channel::oneshot::channel();
-    enumerator.next_files_async(BATCH_SIZE, glib::Priority::DEFAULT, Some(cancel), move |result| {
-        let _ = sender.send(result);
-    });
-    receiver.await.unwrap_or_else(|_| Err(cancelled()))
+/// Lists `dir` on a worker thread, and gives each batch to the store as it arrives. A cancelled read stops in the
+/// middle of the listing, not after it.
+async fn read_batches(store: &FileStore, dir: &Location, cancel: &gio::Cancellable) -> Result<(), VfsError> {
+    let (sender, mut batches) = futures_channel::mpsc::unbounded();
+    let listing = {
+        let cancel = cancel.clone();
+        vfs::run(dir, move |provider, dir| {
+            provider.list(dir, &cancel, &mut |batch| {
+                let _ = sender.unbounded_send(batch);
+            })
+        })
+    };
+    // The batches end when the listing drops the sender, so they are all taken in while it is waited for.
+    let taking = {
+        let (store, dir, cancel) = (store.clone(), dir.clone(), cancel.clone());
+        glib::spawn_future_local(async move {
+            while let Ok(batch) = batches.recv().await {
+                if cancel.is_cancelled() {
+                    break;
+                }
+                let batch: Vec<FileEntry> =
+                    batch.iter().map(|metadata| FileEntry::new(dir.join(&metadata.name), metadata)).collect();
+                store.append(&dir, &batch);
+            }
+        })
+    };
+    let result = listing.await;
+    let _ = taking.await;
+    result
 }
 
 /// What a run of changes did to one folder's listing.
@@ -632,7 +625,7 @@ async fn next_files(enumerator: &gio::FileEnumerator, cancel: &gio::Cancellable)
 struct Delta {
     added: Vec<FileEntry>,
     changed: Vec<FileEntry>,
-    removed: Vec<PathBuf>,
+    removed: Vec<Location>,
 }
 
 impl Delta {
@@ -643,22 +636,21 @@ impl Delta {
     }
 }
 
-/// The entry for the file at `path` as it is now, or none if it cannot be looked at.
-async fn query_entry(path: &Path) -> Option<FileEntry> {
-    let info = gio::File::for_path(path)
-        .query_info_future(QUERY_ATTRIBUTES, gio::FileQueryInfoFlags::NONE, glib::Priority::DEFAULT)
-        .await
-        .ok()?;
-    Some(FileEntry::new(path.to_path_buf(), info))
-}
-
-fn cancelled() -> glib::Error {
-    glib::Error::new(gio::IOErrorEnum::Cancelled, "the read was cancelled")
+/// The entry for the file at `location` as it is now, or none if it cannot be looked at.
+async fn query_entry(location: &Location) -> Option<FileEntry> {
+    let metadata = vfs::stat(location).await.ok()?;
+    Some(FileEntry::new(location.clone(), &metadata))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::{Path, PathBuf};
+
+    /// The location of a local path.
+    fn at(path: &Path) -> Location {
+        Location::local(path)
+    }
 
     /// A folder with `count` files, named so each test has its own.
     fn folder(name: &str, count: usize) -> PathBuf {
@@ -691,7 +683,7 @@ mod tests {
             let done = Rc::new(RefCell::new(None));
             let store = FileStore::default();
             let _reading = store.read(
-                &dir,
+                &at(&dir),
                 {
                     let batches = batches.clone();
                     move |batch: &[FileEntry]| batches.borrow_mut().push(batch.len())
@@ -715,7 +707,7 @@ mod tests {
         ctx.with_thread_default(|| {
             let store = FileStore::default();
             let first = Rc::new(Cell::new(false));
-            let _first = store.read(&dir, |_| {}, {
+            let _first = store.read(&at(&dir), |_| {}, {
                 let first = first.clone();
                 move |_| first.set(true)
             });
@@ -724,7 +716,7 @@ mod tests {
             let seen = Rc::new(RefCell::new(0));
             let done = Rc::new(Cell::new(false));
             let _second = store.read(
-                &dir,
+                &at(&dir),
                 {
                     let seen = seen.clone();
                     move |batch: &[FileEntry]| *seen.borrow_mut() += batch.len()
@@ -753,9 +745,9 @@ mod tests {
             let first = {
                 let (store, joined, seen, at_end, done) = (store.clone(), joined.clone(), seen.clone(), at_end.clone(), done.clone());
                 let batches = Rc::new(Cell::new(0));
-                let folder = dir.clone();
+                let folder = at(&dir);
                 store.clone().read(
-                    &dir,
+                    &at(&dir),
                     move |_batch: &[FileEntry]| {
                         batches.set(batches.get() + 1);
                         // Joins after the first batch, while the rest of the folder is still being read.
@@ -792,18 +784,18 @@ mod tests {
         ctx.with_thread_default(|| {
             let store = FileStore::default();
             let finished = Rc::new(Cell::new(false));
-            let reading = store.read(&dir, |_| {}, {
+            let reading = store.read(&at(&dir), |_| {}, {
                 let finished = finished.clone();
                 move |_| finished.set(true)
             });
             reading.cancel();
-            assert!(!store.inner.listings.borrow().contains_key(&dir));
+            assert!(!store.inner.listings.borrow().contains_key(&at(&dir)));
             // Let the cancelled read run to its end; it must not finish a listing that is gone.
             for _ in 0..50 {
                 ctx.iteration(false);
             }
             assert!(!finished.get());
-            assert!(!store.inner.listings.borrow().contains_key(&dir));
+            assert!(!store.inner.listings.borrow().contains_key(&at(&dir)));
         })
         .unwrap();
     }
@@ -811,7 +803,7 @@ mod tests {
     /// Reads `dir` to the end.
     fn list(ctx: &glib::MainContext, store: &FileStore, dir: &Path) {
         let done = Rc::new(Cell::new(false));
-        store.read(dir, |_| {}, {
+        store.read(&at(dir), |_| {}, {
             let done = done.clone();
             move |_| done.set(true)
         });
@@ -822,9 +814,9 @@ mod tests {
     fn record(store: &FileStore, dir: &Path) -> (Watching, Rc<RefCell<Vec<String>>>) {
         let seen = Rc::new(RefCell::new(Vec::new()));
         let name = |entry: &FileEntry| entry.name();
-        let file = |path: &Path| path.file_name().unwrap().to_string_lossy().into_owned();
+        let file = |location: &Location| location.name();
         let watching = store
-            .watch(dir, {
+            .watch(&at(dir), {
                 let seen = seen.clone();
                 move |change| {
                     let mut seen = seen.borrow_mut();
@@ -846,7 +838,7 @@ mod tests {
     /// The names in `dir`'s listing, in order.
     fn listed(store: &FileStore, dir: &Path) -> Vec<String> {
         let listings = store.inner.listings.borrow();
-        let mut names: Vec<String> = listings[dir].entries.iter().map(|entry| entry.name()).collect();
+        let mut names: Vec<String> = listings[&at(dir)].entries.iter().map(|entry| entry.name()).collect();
         names.sort();
         names
     }
@@ -865,7 +857,7 @@ mod tests {
             list(&ctx, &store, &dir);
             let (_watching, seen) = record(&store, &dir);
             std::fs::write(dir.join("new.txt"), b"x").unwrap();
-            store.notify(vec![Change::Added(dir.join("new.txt"))]);
+            store.notify(vec![Change::Added(at(&dir.join("new.txt")))]);
             settle(&ctx, &store);
             assert_eq!(*seen.borrow(), ["added:new.txt"]);
             assert_eq!(listed(&store, &dir), ["file-0000.txt", "file-0001.txt", "new.txt"]);
@@ -884,12 +876,12 @@ mod tests {
             std::fs::write(dir.join("file-0000.txt"), b"longer now").unwrap();
             std::fs::write(dir.join("stranger.txt"), b"x").unwrap();
             store.notify(vec![
-                Change::Changed(dir.join("file-0000.txt")),
-                Change::Changed(dir.join("stranger.txt")),
+                Change::Changed(at(&dir.join("file-0000.txt"))),
+                Change::Changed(at(&dir.join("stranger.txt"))),
             ]);
             settle(&ctx, &store);
             assert_eq!(*seen.borrow(), ["changed:file-0000.txt"]);
-            let size = store.inner.listings.borrow()[&dir].entries[0].size();
+            let size = store.inner.listings.borrow()[&at(&dir)].entries[0].size();
             assert_eq!(size, 10);
             assert_eq!(listed(&store, &dir), ["file-0000.txt"]);
         })
@@ -905,7 +897,7 @@ mod tests {
             list(&ctx, &store, &dir);
             let (_watching, seen) = record(&store, &dir);
             std::fs::remove_file(dir.join("file-0001.txt")).unwrap();
-            store.notify(vec![Change::Removed(dir.join("file-0001.txt")), Change::Removed(dir.join("never-listed"))]);
+            store.notify(vec![Change::Removed(at(&dir.join("file-0001.txt"))), Change::Removed(at(&dir.join("never-listed")))]);
             settle(&ctx, &store);
             assert_eq!(*seen.borrow(), ["removed:file-0001.txt"]);
             assert_eq!(listed(&store, &dir), ["file-0000.txt", "file-0002.txt"]);
@@ -921,7 +913,7 @@ mod tests {
             let store = FileStore::default();
             list(&ctx, &store, &dir);
             // The file is already gone when the addition is looked at, and the removal is applied after it.
-            store.notify(vec![Change::Added(dir.join("brief.txt")), Change::Removed(dir.join("brief.txt"))]);
+            store.notify(vec![Change::Added(at(&dir.join("brief.txt"))), Change::Removed(at(&dir.join("brief.txt")))]);
             settle(&ctx, &store);
             assert_eq!(listed(&store, &dir), ["file-0000.txt"]);
         })
@@ -937,7 +929,7 @@ mod tests {
             list(&ctx, &store, &dir);
             let (_watching, seen) = record(&store, &dir);
             std::fs::rename(dir.join("file-0000.txt"), dir.join("renamed.txt")).unwrap();
-            store.notify(vec![Change::Moved { from: dir.join("file-0000.txt"), to: dir.join("renamed.txt") }]);
+            store.notify(vec![Change::Moved { from: at(&dir.join("file-0000.txt")), to: at(&dir.join("renamed.txt")) }]);
             settle(&ctx, &store);
             assert_eq!(*seen.borrow(), ["moved:file-0000.txt>renamed.txt"]);
             assert_eq!(listed(&store, &dir), ["file-0001.txt", "renamed.txt"]);
@@ -957,7 +949,7 @@ mod tests {
             let (_from_watching, left) = record(&store, &from);
             let (_to_watching, joined) = record(&store, &to);
             std::fs::rename(from.join("file-0000.txt"), to.join("arrived.txt")).unwrap();
-            store.notify(vec![Change::Moved { from: from.join("file-0000.txt"), to: to.join("arrived.txt") }]);
+            store.notify(vec![Change::Moved { from: at(&from.join("file-0000.txt")), to: at(&to.join("arrived.txt")) }]);
             settle(&ctx, &store);
             assert_eq!(*left.borrow(), ["removed:file-0000.txt"]);
             assert_eq!(*joined.borrow(), ["added:arrived.txt"]);
@@ -980,7 +972,7 @@ mod tests {
             list(&ctx, &store, &child);
             let (_watching, seen) = record(&store, &child);
             std::fs::remove_dir_all(&child).unwrap();
-            store.notify(vec![Change::Removed(child.clone())]);
+            store.notify(vec![Change::Removed(at(&child.clone()))]);
             settle(&ctx, &store);
             assert_eq!(*seen.borrow(), ["removed:inside.txt"]);
             assert!(listed(&store, &child).is_empty());
@@ -997,7 +989,7 @@ mod tests {
             let store = FileStore::default();
             list(&ctx, &store, &dir);
             let (_watching, seen) = record(&store, &dir);
-            let flood = (0..=MAX_INCREMENTAL).map(|i| Change::Added(dir.join(format!("flood-{i}")))).collect();
+            let flood = (0..=MAX_INCREMENTAL).map(|i| Change::Added(at(&dir.join(format!("flood-{i}"))))).collect();
             store.notify(flood);
             settle(&ctx, &store);
             assert_eq!(*seen.borrow(), ["reload"]);
@@ -1012,13 +1004,13 @@ mod tests {
         ctx.with_thread_default(|| {
             let store = FileStore::default();
             let done = Rc::new(Cell::new(false));
-            store.read(&dir, |_| {}, {
+            store.read(&at(&dir), |_| {}, {
                 let done = done.clone();
                 move |_| done.set(true)
             });
             let (_watching, seen) = record(&store, &dir);
             std::fs::write(dir.join("late.txt"), b"x").unwrap();
-            store.notify(vec![Change::Added(dir.join("late.txt"))]);
+            store.notify(vec![Change::Added(at(&dir.join("late.txt")))]);
             run_until(&ctx, "read", || done.get());
             settle(&ctx, &store);
             let late = listed(&store, &dir).iter().filter(|name| *name == "late.txt").count();
@@ -1037,13 +1029,13 @@ mod tests {
             let store = FileStore::default();
             list(&ctx, &store, &dir);
             let (watching, _seen) = record(&store, &dir);
-            store.discard_idle(&dir);
-            assert!(store.inner.listings.borrow().contains_key(&dir));
-            assert!(store.inner.listings.borrow()[&dir].monitor.is_some());
+            store.discard_idle(&at(&dir));
+            assert!(store.inner.listings.borrow().contains_key(&at(&dir)));
+            assert!(store.inner.listings.borrow()[&at(&dir)].monitor.is_some());
             watching.cancel();
-            assert!(store.inner.listings.borrow()[&dir].monitor.is_none());
-            store.discard_idle(&dir);
-            assert!(!store.inner.listings.borrow().contains_key(&dir));
+            assert!(store.inner.listings.borrow()[&at(&dir)].monitor.is_none());
+            store.discard_idle(&at(&dir));
+            assert!(!store.inner.listings.borrow().contains_key(&at(&dir)));
         })
         .unwrap();
     }
@@ -1056,7 +1048,7 @@ mod tests {
             let store = FileStore::shared();
             list(&ctx, &store, &dir);
             let (_watching, seen) = record(&store, &dir);
-            assert!(store.inner.listings.borrow()[&dir].monitor.as_ref().unwrap().is_watching());
+            assert!(store.inner.listings.borrow()[&at(&dir)].monitor.as_ref().unwrap().is_watching());
             std::fs::write(dir.join("fresh.txt"), b"x").unwrap();
             run_until(&ctx, "the monitor's report", || seen.borrow().iter().any(|told| told == "added:fresh.txt"));
             std::fs::rename(dir.join("fresh.txt"), dir.join("fresher.txt")).unwrap();

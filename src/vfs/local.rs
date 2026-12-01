@@ -9,7 +9,7 @@ use gtk::{gio, glib};
 use super::gio_info::{self, metadata_from_info};
 use super::{
     Cancel, Capabilities, Change, ChangeSink, Child, FileKind, Location, Metadata, Provider, ReadSeek, VfsError,
-    WatchGuard,
+    Usage, WatchGuard,
 };
 
 pub struct LocalProvider;
@@ -66,6 +66,25 @@ impl Provider for LocalProvider {
                 Child { name: entry.file_name(), kind }
             })
             .collect())
+    }
+
+    fn usage(&self, dir: &Location) -> Result<(Vec<Usage>, bool), VfsError> {
+        let mut usage = Vec::new();
+        let mut complete = true;
+        for entry in std::fs::read_dir(path_of(dir)?)? {
+            let Ok(entry) = entry else {
+                complete = false;
+                continue;
+            };
+            match entry.file_type() {
+                Ok(kind) => {
+                    let size = if kind.is_dir() { 0 } else { entry.metadata().map_or(0, |metadata| metadata.len()) };
+                    usage.push(Usage { name: entry.file_name(), is_dir: kind.is_dir(), size });
+                }
+                Err(_) => complete = false,
+            }
+        }
+        Ok((usage, complete))
     }
 
     fn open(&self, location: &Location) -> Result<Box<dyn ReadSeek>, VfsError> {

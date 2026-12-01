@@ -14,13 +14,13 @@
 //! fit mode, zoom and pan. The preferences choose which of these are kept.
 
 use std::collections::HashSet;
-use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 use serde_yaml_ng::{Mapping, Value};
 use xxhash_rust::xxh3::xxh3_128;
 
+use crate::vfs::{blocking, Location};
 use crate::settings::config_path;
 
 /// How many bytes are hashed from each end of the file, for the movie hash.
@@ -36,15 +36,15 @@ const ROUNDS: usize = 8;
 /// seeds an XXH3-128 state. Then up to `ROUNDS` samples of `SAMPLE` bytes from the middle of the file are mixed in,
 /// each at an offset drawn from the state. An offset that was already sampled is redrawn after folding it into the
 /// state. A file too small to hold one sample is hashed from its movie hash alone.
-pub fn content_hash(path: &Path) -> std::io::Result<String> {
-    Ok(content_hash_and_movie(path)?.0)
+pub fn content_hash(location: &Location) -> std::io::Result<String> {
+    Ok(content_hash_and_movie(location)?.0)
 }
 
-/// The content hash of the file at `path`, and its movie hash, which the content hash starts from. Both are read
+/// The content hash of the file at `location`, and its movie hash, which the content hash starts from. Both are read
 /// once, because the movie hash covers the first and last chunks that the content hash would otherwise read again.
-fn content_hash_and_movie(path: &Path) -> std::io::Result<(String, u64)> {
-    let mut file = File::open(path)?;
-    let size = file.metadata()?.len();
+fn content_hash_and_movie(location: &Location) -> std::io::Result<(String, u64)> {
+    let mut file = blocking::open(location).map_err(std::io::Error::other)?;
+    let size = file.seek(SeekFrom::End(0))?;
     let movie = movie_hash_of(&mut file, size)?;
     let mut state = mix(&[&movie.to_le_bytes()]);
     // The sample offsets are CHUNK, CHUNK + SAMPLE, and so on up to the last one that ends before the final chunk.
@@ -68,7 +68,7 @@ fn content_hash_and_movie(path: &Path) -> std::io::Result<(String, u64)> {
 /// The movie hash of the file: its size plus every little-endian 64-bit word in its first and last 64 KiB, wrapping.
 /// Each chunk is padded with zeros to 64 KiB, and a file shorter than that is hashed from the start twice, as the
 /// reference implementation does.
-fn movie_hash_of(file: &mut File, size: u64) -> std::io::Result<u64> {
+fn movie_hash_of(file: &mut (impl Read + Seek + ?Sized), size: u64) -> std::io::Result<u64> {
     let mut hash = size;
     let mut chunk = vec![0u8; CHUNK as usize];
     for offset in [0, size.saturating_sub(CHUNK)] {
@@ -146,10 +146,10 @@ pub struct FileSettings {
 }
 
 impl FileSettings {
-    /// The settings of the file at `path`. A file with none yet starts empty. `Err` if the file cannot be read.
+    /// The settings of the file at `location`. A file with none yet starts empty. `Err` if the file cannot be read.
     /// Settings kept under the old movie-hash name move to the content-hash name, so play positions survive the change.
-    pub fn for_path(path: &Path) -> std::io::Result<Self> {
-        let (hash, movie) = content_hash_and_movie(path)?;
+    pub fn for_file(location: &Location) -> std::io::Result<Self> {
+        let (hash, movie) = content_hash_and_movie(location)?;
         let file = settings_file(&hash);
         migrate_file(&settings_file(&format!("{movie:016x}")), &file);
         Ok(Self::at(file))
@@ -288,16 +288,16 @@ mod tests {
     }
 
     /// Writes `data` to a temporary file, hashes it with `hash`, and removes the file.
-    fn hashed<T>(name: &str, data: &[u8], hash: impl Fn(&Path) -> std::io::Result<T>) -> T {
+    fn hashed<T>(name: &str, data: &[u8], hash: impl Fn(&Location) -> std::io::Result<T>) -> T {
         let path = std::env::temp_dir().join(format!("rsimgv-content-hash-{}-{name}", std::process::id()));
         std::fs::write(&path, data).unwrap();
-        let hash = hash(&path).unwrap();
+        let hash = hash(&Location::local(&path)).unwrap();
         let _ = std::fs::remove_file(&path);
         hash
     }
 
-    fn movie_hex(path: &Path) -> std::io::Result<String> {
-        let mut file = File::open(path)?;
+    fn movie_hex(path: &Location) -> std::io::Result<String> {
+        let mut file = std::fs::File::open(path.as_local_path().unwrap())?;
         let size = file.metadata()?.len();
         Ok(format!("{:016x}", movie_hash_of(&mut file, size)?))
     }

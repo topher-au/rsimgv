@@ -2,32 +2,40 @@
 //! it, and its last subfolder's deepest last descendant comes before it. Pure apart from `child_directories`, which
 //! reads the disk; the traversal takes the child lookup as a parameter so it can be tested on a made-up tree.
 
-use std::path::{Path, PathBuf};
-
 use super::natural_cmp;
+use crate::vfs::{blocking, Child, FileKind, Location};
 
 /// The subfolders of `folder`, in the order the tree shows them. Hidden folders are left out unless `show_hidden`.
-pub fn child_directories(folder: &Path, show_hidden: bool) -> Vec<PathBuf> {
-    let Ok(read) = std::fs::read_dir(folder) else { return Vec::new() };
-    let mut children: Vec<(String, PathBuf)> = read
-        .flatten()
+pub fn child_directories(folder: &Location, show_hidden: bool) -> Vec<Location> {
+    let mut children: Vec<(String, Location)> = blocking::children(folder)
+        .unwrap_or_default()
+        .into_iter()
         // A symbolic link is not followed, so a link back up the tree cannot make the walk endless.
-        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
-        .map(|entry| (entry.file_name().to_string_lossy().into_owned(), entry.path()))
+        .filter(|child| child.kind == FileKind::Directory)
+        .map(|child| (child.name.to_string_lossy().into_owned(), folder.join(&child.name)))
         .filter(|(name, _)| show_hidden || !name.starts_with('.'))
         .collect();
     children.sort_by(|(a, _), (b, _)| natural_cmp(a, b));
-    children.into_iter().map(|(_, path)| path).collect()
+    children.into_iter().map(|(_, location)| location).collect()
+}
+
+/// Whether `child` of `folder` is a file, or a link to one.
+fn is_file(folder: &Location, child: &Child) -> bool {
+    match child.kind {
+        FileKind::File => true,
+        FileKind::Symlink => blocking::stat(&folder.join(&child.name)).is_ok_and(|target| target.is_file()),
+        FileKind::Directory | FileKind::Other => false,
+    }
 }
 
 /// The folder after `current` in depth-first order: its first subfolder if it has one, otherwise the next sibling of
 /// it or of the nearest ancestor that has one. `None` when the traversal is at its end.
-pub fn next_folder(current: &Path, children: &dyn Fn(&Path) -> Vec<PathBuf>) -> Option<PathBuf> {
+pub fn next_folder(current: &Location, children: &dyn Fn(&Location) -> Vec<Location>) -> Option<Location> {
     if let Some(first) = children(current).into_iter().next() {
         return Some(first);
     }
-    let mut current = current.to_path_buf();
-    while let Some(parent) = current.parent().map(Path::to_path_buf) {
+    let mut current = current.clone();
+    while let Some(parent) = current.parent() {
         let siblings = children(&parent);
         let index = siblings.iter().position(|sibling| *sibling == current)?;
         if let Some(next) = siblings.get(index + 1) {
@@ -40,8 +48,8 @@ pub fn next_folder(current: &Path, children: &dyn Fn(&Path) -> Vec<PathBuf>) -> 
 
 /// The folder before `current` in depth-first order: the deepest last descendant of its previous sibling, or the
 /// parent when it is the first sibling. `None` at the root.
-pub fn previous_folder(current: &Path, children: &dyn Fn(&Path) -> Vec<PathBuf>) -> Option<PathBuf> {
-    let parent = current.parent()?.to_path_buf();
+pub fn previous_folder(current: &Location, children: &dyn Fn(&Location) -> Vec<Location>) -> Option<Location> {
+    let parent = current.parent()?;
     let siblings = children(&parent);
     let index = siblings.iter().position(|sibling| sibling == current)?;
     if index == 0 {
@@ -81,23 +89,25 @@ impl MediaFilter {
 }
 
 /// Whether `folder` holds at least one picture or video that `filter` accepts. Folders in it do not count.
-pub fn has_media(folder: &Path, filter: MediaFilter) -> bool {
-    let Ok(read) = std::fs::read_dir(folder) else { return false };
-    read.flatten().any(|entry| entry.path().is_file() && filter.accepts(&entry.file_name().to_string_lossy()))
+pub fn has_media(folder: &Location, filter: MediaFilter) -> bool {
+    let Ok(children) = blocking::children(folder) else { return false };
+    children.iter().any(|child| filter.accepts(&child.name.to_string_lossy()) && is_file(folder, child))
 }
 
 /// The pictures and videos in `folder` and the folders under it, depth first, each folder's in name order. Hidden files
 /// and folders are left out unless `show_hidden`. This reads the disk, so it runs on a worker thread.
-pub fn media_files(folder: &Path, show_hidden: bool) -> Vec<PathBuf> {
-    let mut files: Vec<(String, PathBuf)> = std::fs::read_dir(folder)
+pub fn media_files(folder: &Location, show_hidden: bool) -> Vec<Location> {
+    let mut files: Vec<(String, Location)> = blocking::children(folder)
+        .unwrap_or_default()
         .into_iter()
-        .flatten()
-        .flatten()
-        .map(|entry| (entry.file_name().to_string_lossy().into_owned(), entry.path()))
-        .filter(|(name, path)| (show_hidden || !name.starts_with('.')) && is_media_name(name) && path.is_file())
+        .filter(|child| {
+            let name = child.name.to_string_lossy();
+            (show_hidden || !name.starts_with('.')) && is_media_name(&name) && is_file(folder, child)
+        })
+        .map(|child| (child.name.to_string_lossy().into_owned(), folder.join(&child.name)))
         .collect();
     files.sort_by(|(a, _), (b, _)| natural_cmp(a, b));
-    let mut found: Vec<PathBuf> = files.into_iter().map(|(_, path)| path).collect();
+    let mut found: Vec<Location> = files.into_iter().map(|(_, location)| location).collect();
     for child in child_directories(folder, show_hidden) {
         found.extend(media_files(&child, show_hidden));
     }
@@ -106,11 +116,11 @@ pub fn media_files(folder: &Path, show_hidden: bool) -> Vec<PathBuf> {
 
 /// The next folder in depth-first order that holds media. Folders without any are passed over.
 pub fn next_media_folder(
-    current: &Path,
-    children: &dyn Fn(&Path) -> Vec<PathBuf>,
-    has_media: &dyn Fn(&Path) -> bool,
-) -> Option<PathBuf> {
-    let mut folder = current.to_path_buf();
+    current: &Location,
+    children: &dyn Fn(&Location) -> Vec<Location>,
+    has_media: &dyn Fn(&Location) -> bool,
+) -> Option<Location> {
+    let mut folder = current.clone();
     loop {
         folder = next_folder(&folder, children)?;
         if has_media(&folder) {
@@ -121,11 +131,11 @@ pub fn next_media_folder(
 
 /// The previous folder in depth-first order that holds media. Folders without any are passed over.
 pub fn previous_media_folder(
-    current: &Path,
-    children: &dyn Fn(&Path) -> Vec<PathBuf>,
-    has_media: &dyn Fn(&Path) -> bool,
-) -> Option<PathBuf> {
-    let mut folder = current.to_path_buf();
+    current: &Location,
+    children: &dyn Fn(&Location) -> Vec<Location>,
+    has_media: &dyn Fn(&Location) -> bool,
+) -> Option<Location> {
+    let mut folder = current.clone();
     loop {
         folder = previous_folder(&folder, children)?;
         if has_media(&folder) {
@@ -141,26 +151,23 @@ mod tests {
     use super::*;
 
     /// The example tree from the specification.
-    fn example_tree() -> HashMap<PathBuf, Vec<PathBuf>> {
-        let home = PathBuf::from("/home");
+    fn example_tree() -> HashMap<Location, Vec<Location>> {
+        let home = Location::local("/home");
         let user1 = home.join("user1");
         let user2 = home.join("user2");
         let user3 = home.join("user3");
         let mut tree = HashMap::new();
-        tree.insert(PathBuf::from("/"), vec![home.clone()]);
+        tree.insert(Location::local("/"), vec![home.clone()]);
         tree.insert(home, vec![user1.clone(), user2.clone(), user3]);
         tree.insert(
-            user1,
-            ["Desktop", "Documents", "Downloads", "Music", "Pictures", "Videos"]
-                .iter()
-                .map(|name| PathBuf::from("/home/user1").join(name))
-                .collect(),
+            user1.clone(),
+            ["Desktop", "Documents", "Downloads", "Music", "Pictures", "Videos"].iter().map(|name| user1.join(name)).collect(),
         );
         tree
     }
 
-    fn lookup(tree: &HashMap<PathBuf, Vec<PathBuf>>) -> impl Fn(&Path) -> Vec<PathBuf> + '_ {
-        move |folder: &Path| tree.get(folder).cloned().unwrap_or_default()
+    fn lookup(tree: &HashMap<Location, Vec<Location>>) -> impl Fn(&Location) -> Vec<Location> + '_ {
+        move |folder: &Location| tree.get(folder).cloned().unwrap_or_default()
     }
 
     #[test]
@@ -180,13 +187,13 @@ mod tests {
     fn next_walks_the_tree_in_depth_first_order() {
         let tree = example_tree();
         let children = lookup(&tree);
-        let mut folder = PathBuf::from("/home");
+        let mut folder = Location::local("/home");
         let mut order = Vec::new();
         while let Some(next) = next_folder(&folder, &children) {
             order.push(next.clone());
             folder = next;
         }
-        let expected: Vec<PathBuf> = [
+        let expected: Vec<Location> = [
             "/home/user1",
             "/home/user1/Desktop",
             "/home/user1/Documents",
@@ -198,7 +205,7 @@ mod tests {
             "/home/user3",
         ]
         .iter()
-        .map(PathBuf::from)
+        .map(Location::local)
         .collect();
         assert_eq!(order, expected);
     }
@@ -207,10 +214,10 @@ mod tests {
     fn previous_reverses_the_next_order() {
         let tree = example_tree();
         let children = lookup(&tree);
-        assert_eq!(previous_folder(Path::new("/home/user2"), &children), Some(PathBuf::from("/home/user1/Videos")));
-        assert_eq!(previous_folder(Path::new("/home/user1/Desktop"), &children), Some(PathBuf::from("/home/user1")));
-        assert_eq!(previous_folder(Path::new("/home/user1"), &children), Some(PathBuf::from("/home")));
-        assert_eq!(previous_folder(Path::new("/"), &children), None);
-        assert_eq!(next_folder(Path::new("/home/user3"), &children), None);
+        assert_eq!(previous_folder(&Location::local("/home/user2"), &children), Some(Location::local("/home/user1/Videos")));
+        assert_eq!(previous_folder(&Location::local("/home/user1/Desktop"), &children), Some(Location::local("/home/user1")));
+        assert_eq!(previous_folder(&Location::local("/home/user1"), &children), Some(Location::local("/home")));
+        assert_eq!(previous_folder(&Location::local("/"), &children), None);
+        assert_eq!(next_folder(&Location::local("/home/user3"), &children), None);
     }
 }

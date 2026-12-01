@@ -2,6 +2,8 @@
 //! reading the video's content hash.
 
 use std::path::Path;
+
+use crate::vfs::Location;
 use std::sync::{Mutex, MutexGuard, OnceLock};
 
 use crate::mpv::framing::CropRect;
@@ -38,12 +40,12 @@ impl VideoCrops {
     }
 
     /// The crop locked for the video at `path`, if one is.
-    pub fn get(&self, path: &Path) -> rusqlite::Result<Option<CropRect>> {
+    pub fn get(&self, path: &Location) -> rusqlite::Result<Option<CropRect>> {
         self.lock().video_crop(path)
     }
 
     /// Keeps `crop` for the video at `path`, or clears it for `None`.
-    pub fn set(&self, path: &Path, crop: Option<CropRect>) -> rusqlite::Result<()> {
+    pub fn set(&self, path: &Location, crop: Option<CropRect>) -> rusqlite::Result<()> {
         self.lock().set_video_crop(path, crop)
     }
 }

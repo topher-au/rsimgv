@@ -14,6 +14,7 @@ use gtk::{gio, glib};
 
 use adw::prelude::{AdwDialogExt, AlertDialogExt};
 
+use crate::vfs::Location;
 use crate::storage::watch_history::{format_duration, WatchEntry, WatchHistory};
 
 use super::window::{Destination, Window};
@@ -113,7 +114,7 @@ pub fn present(parent: &Window, history: &'static WatchHistory) {
                 return;
             };
             let Some(entry) = entries.get(hash.string().as_str()) else { return };
-            if !entry.path.is_file() {
+            if gone(&entry.path) {
                 return;
             }
             if let Some(window) = weak.upgrade() {
@@ -189,7 +190,7 @@ fn cell_factory(column: Column, entries: Rc<HashMap<String, WatchEntry>>) -> gtk
             Column::Filename => {
                 label.set_text(&filename(entry));
                 label.set_tooltip_text(Some(&tooltip(entry)));
-                if entry.path.is_file() {
+                if !gone(&entry.path) {
                     label.remove_css_class("dim-label");
                 } else {
                     label.add_css_class("dim-label");
@@ -231,14 +232,22 @@ fn entry_for<'a>(entries: &'a HashMap<String, WatchEntry>, object: &glib::Object
     entries.get(hash.string().as_str())
 }
 
+/// Whether the file at `location` is known not to be there: a remote file nothing is known of may be.
+fn gone(location: &Location) -> bool {
+    match crate::fs::known_dir(location) {
+        Some(is_dir) => is_dir,
+        None => location.is_local(),
+    }
+}
+
 /// The entry's file name, or its whole path when it has none.
 fn filename(entry: &WatchEntry) -> String {
-    entry.path.file_name().map_or_else(|| entry.path.display().to_string(), |name| name.to_string_lossy().into_owned())
+    entry.path.name()
 }
 
 /// The entry's path, and when it was last viewed, or that it is no longer there.
 fn tooltip(entry: &WatchEntry) -> String {
-    if !entry.path.is_file() {
+    if gone(&entry.path) {
         return format!("{} is no longer there", entry.path.display());
     }
     let last = glib::DateTime::from_unix_local(entry.last_viewed)

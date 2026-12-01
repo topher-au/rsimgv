@@ -6,7 +6,6 @@
 //! What it shows is worked out in `fs::properties`; this draws it.
 
 use std::cell::{Cell, RefCell};
-use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -23,6 +22,7 @@ use crate::fs::properties::{
 };
 use crate::fs::thumbnail::{Media as ThumbnailMedia, Size as ThumbnailSize, Thumbnails};
 use crate::storage::watch_history::format_duration;
+use crate::vfs::{self, Location};
 
 /// The width of the dialog, as Nautilus's.
 const WIDTH: i32 = 480;
@@ -54,10 +54,10 @@ pub struct Properties {
     dialog: glib::WeakRef<adw::Dialog>,
     nav: adw::NavigationView,
     toasts: adw::ToastOverlay,
-    paths: Vec<PathBuf>,
+    paths: Vec<Location>,
     /// The folder the browse view shows, whose own listing says where its files are, so no parent row is needed.
-    current_folder: Option<PathBuf>,
-    open: Rc<dyn Fn(&Path)>,
+    current_folder: Option<Location>,
+    open: Rc<dyn Fn(&Location)>,
     facts: RefCell<Vec<FileFacts>>,
     /// The bytes free where the first folder is, for a selection of folders.
     free: Cell<Option<u64>>,
@@ -94,16 +94,16 @@ pub struct Properties {
     monitors: RefCell<Vec<gio::FileMonitor>>,
     refresh_generation: Cell<u64>,
     /// The thumbnail asked for, so a changed file asks again and an answer for an older one is dropped.
-    thumbnail_for: RefCell<Option<(PathBuf, Option<i64>)>>,
+    thumbnail_for: RefCell<Option<(Location, Option<i64>)>>,
 }
 
 /// Shows the properties of `paths` over `parent`. `current_folder` is the folder being browsed, and `open` takes the
 /// dialog's user to a folder it links to. Returns the dialog's state, which a test looks into.
 pub fn present(
     parent: &impl IsA<gtk::Widget>,
-    paths: Vec<PathBuf>,
-    current_folder: Option<PathBuf>,
-    open: impl Fn(&Path) + 'static,
+    paths: Vec<Location>,
+    current_folder: Option<Location>,
+    open: impl Fn(&Location) + 'static,
 ) -> Rc<Properties> {
     let this = Properties::new(paths, current_folder, Rc::new(open));
     let dialog = adw::Dialog::builder().title("Properties").content_width(WIDTH).child(&this.toasts).build();
@@ -119,7 +119,7 @@ pub fn present(
 }
 
 impl Properties {
-    fn new(paths: Vec<PathBuf>, current_folder: Option<PathBuf>, open: Rc<dyn Fn(&Path)>) -> Rc<Self> {
+    fn new(paths: Vec<Location>, current_folder: Option<Location>, open: Rc<dyn Fn(&Location)>) -> Rc<Self> {
         let label = |class: &str| {
             let label = gtk::Label::builder()
                 .selectable(true)
@@ -347,7 +347,7 @@ impl Properties {
         let paths = self.paths.clone();
         gio::spawn_blocking(move || {
             let facts: Vec<FileFacts> = paths.iter().filter_map(|path| FileFacts::query(path).ok()).collect();
-            let free = facts.iter().all(|file| file.is_dir).then(|| facts.first().and_then(|file| free_space(&file.path))).flatten();
+            let free = facts.iter().all(|file| file.is_dir).then(|| facts.first().and_then(|file| free_space(&file.location))).flatten();
             (facts, free)
         })
         .await
@@ -382,7 +382,7 @@ impl Properties {
 
         // Name and kind.
         let names: Vec<String> = facts.iter().map(|file| file.name.clone()).collect();
-        let name = if !multi && first.path == Path::new("/") {
+        let name = if !multi && first.location == Location::local("/") {
             glib::os_info("NAME").map_or_else(|| "Operating System".to_owned(), |name| name.to_string())
         } else {
             name_summary(&names)
@@ -411,10 +411,10 @@ impl Properties {
         let link = (!multi && first.is_symlink).then(|| first.link_target.clone()).flatten();
         self.link_row.set_visible(link.is_some());
         self.link_row.set_subtitle(link.as_deref().unwrap_or_default());
-        let parent = first.path.parent().filter(|parent| facts.iter().all(|file| file.path.parent() == Some(*parent)));
-        let parent = parent.filter(|parent| self.current_folder.as_deref() != Some(*parent));
+        let parent = first.location.parent().filter(|parent| facts.iter().all(|file| file.location.parent().as_ref() == Some(parent)));
+        let parent = parent.filter(|parent| self.current_folder.as_ref() != Some(parent));
         self.parent_row.set_visible(parent.is_some());
-        self.parent_row.set_subtitle(&parent.map(|parent| parent.to_string_lossy().into_owned()).unwrap_or_default());
+        self.parent_row.set_subtitle(&parent.map(|parent| parent.display()).unwrap_or_default());
         self.locations.set_visible(self.link_row.get_visible() || self.parent_row.get_visible());
 
         // When it changed.
@@ -458,7 +458,7 @@ impl Properties {
             None
         };
         let Some(media) = media.filter(|_| !self.is_multi() && !first.is_dir) else { return };
-        let key = (first.path.clone(), first.modified);
+        let key = (first.location.clone(), first.modified);
         if self.thumbnail_for.borrow().as_ref() == Some(&key) {
             return;
         }
@@ -470,7 +470,7 @@ impl Properties {
             move || weak.upgrade().is_some_and(|this| this.thumbnail_for.borrow().as_ref() == Some(&key))
         };
         Thumbnails::shared().request_still(
-            &first.path,
+            &first.location,
             first.modified.unwrap_or_default(),
             media,
             ThumbnailSize::for_pixels(ICON_SIZE * 2),
@@ -497,14 +497,14 @@ impl Properties {
         let known = is_media
             .then(|| {
                 let weak = Rc::downgrade(self);
-                let path = first.path.clone();
+                let path = first.location.clone();
                 let wanted = {
                     let weak = weak.clone();
                     move || weak.upgrade().is_some()
                 };
-                MediaInfo::shared().request(&first.path, first.modified.unwrap_or_default(), first.size, wanted, move || {
+                MediaInfo::shared().request(&first.location, first.modified.unwrap_or_default(), first.size, wanted, move || {
                     if let Some(this) = weak.upgrade() {
-                        let first = this.facts.borrow().iter().find(|file| file.path == path).cloned();
+                        let first = this.facts.borrow().iter().find(|file| file.location == path).cloned();
                         if let Some(first) = first {
                             this.update_media(&first);
                         }
@@ -642,7 +642,7 @@ impl Properties {
     }
 
     /// Writes the new modes on a worker, then reads the files again. A mode that could not be written is reported.
-    fn write_modes(self: &Rc<Self>, modes: Vec<(PathBuf, u32)>) {
+    fn write_modes(self: &Rc<Self>, modes: Vec<(Location, u32)>) {
         if modes.is_empty() {
             return;
         }
@@ -667,7 +667,7 @@ impl Properties {
         let cancel = Arc::new(AtomicBool::new(false));
         self.count_cancel.replace(cancel.clone()).store(true, Ordering::Relaxed);
         let shared: Arc<Mutex<(Counts, bool)>> = Arc::default();
-        let paths: Vec<PathBuf> = facts.iter().map(|file| file.path.clone()).collect();
+        let paths: Vec<Location> = facts.iter().map(|file| file.location.clone()).collect();
         if visible {
             self.spinner.set_visible(true);
             self.contents.set_text(&contents_text(&Counts::default(), true));
@@ -712,10 +712,11 @@ impl Properties {
             .paths
             .iter()
             .filter_map(|path| {
-                let file = gio::File::for_path(path);
+                // Only a file GIO can reach is watched.
+                let file = vfs::to_gio(path)?;
                 // A folder is watched for what is added to and removed from it, which changes what it holds.
                 let flags = gio::FileMonitorFlags::WATCH_MOVES;
-                let monitor = if path.is_dir() {
+                let monitor = if crate::fs::known_dir(path) == Some(true) {
                     file.monitor_directory(flags, gio::Cancellable::NONE)
                 } else {
                     file.monitor_file(flags, gio::Cancellable::NONE)
@@ -774,7 +775,14 @@ impl Properties {
         let facts = self.facts.borrow();
         let Some(file) = facts.first() else { return };
         let Some(target) = file.link_target.as_deref() else { return };
-        let target = file.path.parent().map_or_else(|| PathBuf::from(target), |parent| parent.join(target));
+        // A relative target is taken from the folder the link is in, and its `..` worked out by reading it back.
+        let target = match file.location.parent() {
+            Some(parent) => {
+                let joined = parent.join(target);
+                if joined.is_local() { joined } else { Location::from_stored(joined.uri()) }
+            }
+            None => Location::from_stored(target),
+        };
         drop(facts);
         (self.open)(&target);
         self.close();
@@ -782,7 +790,7 @@ impl Properties {
 
     /// Opens the folder the files are in, and closes the dialog.
     fn open_parent_folder(&self) {
-        let parent = self.facts.borrow().first().and_then(|file| file.path.parent().map(Path::to_path_buf));
+        let parent = self.facts.borrow().first().and_then(|file| file.location.parent());
         if let Some(parent) = parent {
             (self.open)(&parent);
             self.close();
@@ -811,6 +819,7 @@ pub(crate) mod tests {
     use std::time::Instant;
 
     use super::*;
+    use std::path::{Path, PathBuf};
     use crate::fs::properties::Access;
 
     fn wait_for(what: &str, mut cond: impl FnMut() -> bool) {
@@ -837,7 +846,9 @@ pub(crate) mod tests {
         window.present();
         let opened = Rc::new(RefCell::new(Vec::new()));
         let sink = opened.clone();
-        let properties = present(&window, paths, current, move |path| sink.borrow_mut().push(path.to_path_buf()));
+        let paths = paths.iter().map(crate::vfs::Location::local).collect();
+        let current = current.map(crate::vfs::Location::local);
+        let properties = present(&window, paths, current, move |path| sink.borrow_mut().push(path.as_local_path().unwrap().to_path_buf()));
         wait_for("the properties", || properties.nav.visible_page_tag().as_deref() == Some("main"));
         (window, properties, opened)
     }
