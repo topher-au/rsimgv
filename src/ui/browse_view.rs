@@ -2493,7 +2493,7 @@ impl BrowseView {
             model
                 .item(position)
                 .and_downcast::<FileEntry>()
-                .is_some_and(|entry| entry.name() == file || entry.location().display() == file)
+                .is_some_and(|entry| entry.name() == file || entry.location().to_stored() == file)
         })?;
         self.imp().grid.select(position);
         model.item(position).and_downcast::<FileEntry>().map(|entry| entry.name())

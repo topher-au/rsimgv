@@ -255,7 +255,7 @@ impl Provider for PythonProvider {
             return None;
         }
         self.optional("local_path", |object| {
-            object.call_method1("local_path", (location.uri(),))?.extract::<Option<PathBuf>>().map_err(PyErr::from)
+            object.call_method1("local_path", (location.uri(),))?.extract::<Option<PathBuf>>()
         })
         .ok()
         .flatten()
@@ -274,7 +274,7 @@ impl Provider for PythonProvider {
 
     fn free_space(&self, location: &Location) -> Option<u64> {
         self.optional("free_space", |object| {
-            object.call_method1("free_space", (location.uri(),))?.extract::<Option<u64>>().map_err(PyErr::from)
+            object.call_method1("free_space", (location.uri(),))?.extract::<Option<u64>>()
         })
         .ok()
         .flatten()
