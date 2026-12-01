@@ -797,6 +797,54 @@
       <default>'forward'</default>
       <summary>What the mouse's forward button does: back, up, previous, next, forward, or none</summary>
     </key>
+    <key name="primary-left" type="s">
+      <choices>
+        <choice value="none"/>
+        <choice value="play-pause"/>
+        <choice value="mute"/>
+        <choice value="fullscreen"/>
+        <choice value="context-menu"/>
+      </choices>
+      <default>'play-pause'</default>
+      <summary>What the left button does when clicked on the media viewer: none, play-pause, mute, fullscreen or context-menu</summary>
+    </key>
+    <key name="primary-middle" type="s">
+      <choices>
+        <choice value="none"/>
+        <choice value="play-pause"/>
+        <choice value="mute"/>
+        <choice value="fullscreen"/>
+        <choice value="context-menu"/>
+      </choices>
+      <default>'mute'</default>
+      <summary>What the middle button does when clicked on the media viewer: none, play-pause, mute, fullscreen or context-menu</summary>
+    </key>
+    <key name="primary-right" type="s">
+      <choices>
+        <choice value="none"/>
+        <choice value="play-pause"/>
+        <choice value="mute"/>
+        <choice value="fullscreen"/>
+        <choice value="context-menu"/>
+      </choices>
+      <default>'context-menu'</default>
+      <summary>What the right button does when clicked on the media viewer: none, play-pause, mute, fullscreen or context-menu</summary>
+    </key>
+    <key name="drag-window" type="b">
+      <default>false</default>
+      <summary>Drag the window by its media frame, holding the key in drag-window-modifier if one is set</summary>
+    </key>
+    <key name="drag-window-modifier" type="s">
+      <choices>
+        <choice value="none"/>
+        <choice value="ctrl"/>
+        <choice value="shift"/>
+        <choice value="alt"/>
+        <choice value="super"/>
+      </choices>
+      <default>'none'</default>
+      <summary>The key to hold to drag the window by the media frame: none, ctrl, shift, alt or super</summary>
+    </key>
   </schema>
   <schema id="au.topher.rsimgv.mouse.scroll" path="/au/topher/rsimgv/mouse/scroll/">
     <key name="image" type="s">
