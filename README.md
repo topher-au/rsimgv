@@ -51,6 +51,8 @@ script, or drive from another program.
 - Search by name, any attribute, or one attribute such as size, modified time or type, optionally through every
   folder below the current one.
 - A path bar with clickable breadcrumbs and manual location entry.
+- Servers and devices through GVfs (`sftp://`, `smb://` and so on), and `.zip` and `.cbz` archives opened as
+  folders with a bundled plugin.
 
 **View**
 
@@ -70,8 +72,8 @@ script, or drive from another program.
 
 **Extend**
 
-- Python plugins add actions, keybindings, menus, events, sidebar panels and settings. They are off until each
-  is enabled. Bundled plugins describe pictures with a vision model, upscale them, chat about them, and serve
+- Python plugins add actions, keybindings, menus, events, sidebar panels, settings and filesystems. They are off
+  until each is enabled. Bundled plugins open archives, describe pictures with a vision model, upscale them, chat about them, and serve
   rsimgv over the Model Context Protocol.
 - A remote control interface over a Unix socket, TCP or HTTP, with an Open WebUI tool in
   [`clients/open-webui`](clients/open-webui).
@@ -123,7 +125,7 @@ installed beside the libraries it links.
 ## Usage
 
 ```sh
-rsimgv [FILE_OR_FOLDER...]
+rsimgv [FILE_FOLDER_OR_URI...]
 ```
 
 Each argument opens in a new tab of the open window, or of a new window if none is open. A folder opens in its
@@ -164,6 +166,7 @@ API and the IPC behaviour.
 
 | Bundled plugin | What it does |
 | --- | --- |
+| **Zip Archives** | Opens `.zip` and `.cbz` files as folders. |
 | **LLM Screenshot** | Sends the viewer's picture or video frame to an OpenAI-compatible vision model and shows the description. |
 | **AI Upscale** | Keeps upscaled copies of pictures, shown in the viewer, with a side-by-side comparison. |
 | **LLM Chat** | A chat about the current picture in the sidebar and viewer, with memories, viewer control and voice. |
@@ -194,6 +197,7 @@ each to the release. The website in [`site/`](site) is a static site built by `p
 src/
   main.rs            application startup, actions, icon theme registration
   fs/                directory entries, lazy tree nodes, natural sort, folder sorting, thumbnails
+  vfs/               locations, filesystem providers (local, GVfs) and cached copies
   keybindings/       keybinding table, chords and actions
   media/             picture orientation and resampling
   mpv/               libmpv player, video framing, and SVP frame interpolation

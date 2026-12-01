@@ -50,6 +50,8 @@ mirrored: false</code></pre>
 <h2>Thumbnail cache: <code>~/.cache/rsimgv/</code></h2>
 <p>Thumbnails are PNG files in a folder per size (32, 64, 128, 256, 512, 1024 and 2048), filed under the first two characters of their name so no folder holds very many files. Video preview frames are in a <code>frames</code> folder beside them. Thumbnails that have not been made for ninety days are removed in the background when rsimgv starts; one that is needed again is simply made again. The whole folder is safe to delete. To stop using it, turn off <em>Enable thumbnail cache</em> in <em>Performance</em>, and thumbnails then last only as long as they are in memory.</p>
 
+<p>The <code>vfs</code> folder holds copies of files that have no local path, such as videos inside archives, made so they can be played. It is kept to 2 GiB, dropping the least recently used copies.</p>
+
 <h2>Sockets</h2>
 <table>
 <thead><tr><th>Path</th><th>What</th></tr></thead>

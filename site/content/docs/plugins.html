@@ -1,7 +1,7 @@
 title: Plugins
-desc: Python plugins in rsimgv: discovery, the manifest, the Python API, actions, menus, events, panels, settings and the bundled LLM Screenshot plugin.
+desc: Python plugins in rsimgv: discovery, the manifest, the Python API, actions, menus, events, panels, settings, filesystems and the bundled plugins.
 ---
-<p class="lead">Plugins extend rsimgv with Python: they can add actions, keybindings, menus, events and sidebar panels, and declare their own settings. Four plugins are bundled: <strong>LLM Screenshot</strong> sends the viewer's picture or video frame to an OpenAI-compatible vision model, <strong>AI Upscale</strong> enlarges pictures, <strong>LLM Chat</strong> is a chat about what you are looking at, and <strong>MCP Server</strong> lets MCP clients drive rsimgv. Every plugin is off until you switch it on.</p>
+<p class="lead">Plugins extend rsimgv with Python: they can add actions, keybindings, menus, events, sidebar panels and <a href="#filesystems">filesystems</a>, and declare their own settings. Five plugins are bundled: <strong>Zip Archives</strong> opens <code>.zip</code> and <code>.cbz</code> files as folders, <strong>LLM Screenshot</strong> sends the viewer's picture or video frame to an OpenAI-compatible vision model, <strong>AI Upscale</strong> enlarges pictures, <strong>LLM Chat</strong> is a chat about what you are looking at, and <strong>MCP Server</strong> lets MCP clients drive rsimgv. Every plugin is off until you switch it on.</p>
 
 {{shot prefs-plugins "The Plugins page under Integration"}}
 
@@ -149,11 +149,54 @@ rsimgv.action_done(result)</code></pre>
   <li>Plugins are trusted code. A C-extension crash can terminate rsimgv.</li>
 </ul>
 
+<h2 id="filesystems">Filesystems</h2>
+<p>A plugin can serve files under a URI scheme of its own, which rsimgv then browses like any folder: the browse view, thumbnails, the viewer, the playlist, bookmarks and the remote control all take its locations.</p>
+<pre><code>contributes:
+  filesystems:
+    - scheme: zip
+      label: Zip archives
+      # Files that open as folders of this scheme.
+      containers:
+        extensions: [zip, cbz]
+        content-types: [application/zip, application/vnd.comicbook+zip]
+      # Places listed under Locations in the sidebar.
+      mounts: []
+      # mounts: [{label: My Gallery, root: "gallery:///", icon: folder-remote-symbolic}]</code></pre>
+<p>A scheme is two or more lower-case letters, digits, <code>+</code>, <code>-</code> or <code>.</code>, starting with a letter. <code>file</code>, <code>http</code>, <code>https</code> and the schemes GIO already serves cannot be taken. When a location of the scheme is first wanted, the plugin is started if need be and <code>create_filesystem(scheme)</code> is called on it. It returns an object with these methods, where every <code>uri</code> is a string.</p>
+<table>
+<thead><tr><th>Method</th><th>What it does</th></tr></thead>
+<tbody>
+<tr><td><code>list(uri)</code></td><td>Required. Returns or yields a dictionary for each file in the folder.</td></tr>
+<tr><td><code>stat(uri)</code></td><td>Required. Returns the dictionary for one file; <code>name</code> may be left out.</td></tr>
+<tr><td><code>open(uri)</code></td><td>Required. Returns a binary file object with <code>read(size)</code>, <code>seek(offset, whence)</code> and <code>tell()</code>.</td></tr>
+<tr><td><code>local_path(uri)</code></td><td>A path at which other programs can read the file, or <code>None</code>.</td></tr>
+<tr><td><code>delete(uri)</code></td><td>Deletes the file. Without it, rsimgv does not offer to.</td></tr>
+<tr><td><code>set_mode(uri, mode)</code></td><td>Sets the permission bits. Without it, permissions cannot be changed.</td></tr>
+<tr><td><code>free_space(uri)</code></td><td>The bytes free, or <code>None</code>.</td></tr>
+<tr><td><code>watch(uri)</code>, <code>unwatch(uri)</code></td><td>Starts and stops reporting changes to a folder with <code>rsimgv.vfs.notify</code>.</td></tr>
+</tbody>
+</table>
+<p>A file's dictionary has <code>name</code> (without any <code>/</code>), and optionally <code>is_dir</code>, <code>size</code>, <code>modified</code>, <code>accessed</code> and <code>created</code> (seconds since the epoch), <code>content_type</code>, <code>display_name</code>, <code>hidden</code>, <code>is_symlink</code>, <code>symlink_target</code>, <code>mode</code>, <code>owner</code> and <code>group</code>. Raise <code>FileNotFoundError</code> for a file that is not there and <code>PermissionError</code> for one that may not be read.</p>
+<p>Inside a container a location is <code>scheme:&lt;container's location&gt;!/&lt;path inside&gt;</code>, such as <code>zip:file:///home/me/a.cbz!/ch1/p01.jpg</code>, and containers nest. The <code>rsimgv.vfs</code> module helps:</p>
+<pre><code>rsimgv.vfs.open(uri) -&gt; file          # any location, read-only
+rsimgv.vfs.stat(uri) -&gt; dict          # name, is_dir, size, modified
+rsimgv.vfs.split(uri) -&gt; (container_uri, inner_path)
+rsimgv.vfs.notify(uri, kind, to=None) # added, changed, removed, moved, unmounted</code></pre>
+<ul>
+  <li><code>list</code>, <code>stat</code>, <code>open</code> and the files it returns are called on worker threads. They may block, and must not touch GTK or call <code>rsimgv.host.call</code>. One filesystem is called from one thread at a time.</li>
+  <li><code>watch</code> and <code>unwatch</code> are called on the main thread and wait for any call in progress, so keep a filesystem that watches quick.</li>
+  <li>A file with no local path is copied to <code>~/.cache/rsimgv/vfs</code>, which is kept to 2 GiB, for video playback, <code>ffmpeg</code>, <code>ffprobe</code> and scripts.</li>
+  <li>Events and the action context name files by <code>uri</code>, with <code>path</code> set only for a local file.</li>
+</ul>
+
 <h2>Plugins and the remote control</h2>
 <p><code>actions.run</code> with a plugin action blocks until the plugin calls <code>rsimgv.action_done</code> and returns its result:</p>
 <pre><code>{"id": 1, "method": "actions.run", "params": {"name": "plugin.com.example.llm-screenshot.analyze"}}
 {"id": 1, "result": {"result": "The picture shows ..."}}</code></pre>
 <p><code>plugins.list</code>, <code>plugins.reload</code>, <code>plugins.settings</code> and <code>plugins.set-setting</code> are also available. See <a href="remote-control.html#plugins">Remote control: plugins</a>. A plugin action started from a keybinding or menu does not wait; it reports errors as window notifications.</p>
+
+<h2>The bundled Zip Archives plugin</h2>
+<p><code>au.topher.zip-archives</code> opens <code>.zip</code> and <code>.cbz</code> files as folders. Switch it on, then open an archive as you would a folder. Archives are read only, and may be anywhere rsimgv can read, including on a mounted server or inside another archive. See <a href="browsing.html#other-locations">Servers, devices and archives</a>.</p>
 
 <h2>The bundled LLM Screenshot plugin</h2>
 <p>Open a picture or video and press <kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>L</kbd>, or choose <strong>Analyze with LLM</strong> from the main menu. The viewer's current picture or video frame is sent to an OpenAI-compatible vision model, and the description appears in a persistent overlay notification and in the sidebar panel.</p>
