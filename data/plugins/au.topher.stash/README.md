@@ -34,6 +34,15 @@ A file is named after its title, followed by `[s12]` for scene 12 or `[i34]` for
 file, so bookmarks and playlist entries keep working when a title changes. A scene or image with several files shows
 the first.
 
+## Files on this computer
+
+If the path Stash gives for a file also exists on this computer, and the file there has the same size and
+[oshash](https://github.com/stashapp/stash/tree/develop/pkg/hash/oshash), rsimgv reads that file instead of the
+server: for playback, thumbnails, scripts and dragging to other applications. Nothing is streamed, and the API key is
+not used for it. This works when Stash runs on this computer, or its library is mounted at the same path. A server
+that sees the files under other paths, as in a container, is streamed from. Only the first file of a scene or image is
+looked for, and an image without an oshash is always read from the server.
+
 ## Properties
 
 The properties window of a scene or an image shows everything the server knows of it: its details, ratings and play
@@ -46,9 +55,9 @@ removed from the addresses shown. This needs the server to allow GraphQL introsp
 ## Limits
 
 - Read only: nothing in Stash is changed or deleted.
-- Videos are played from the server directly. `ffmpeg` and `ffprobe` also read them there to make thumbnails, so a
-  large folder makes many requests the first time.
-- **The API key is visible while videos are read.** `ffmpeg`, `ffprobe` and the player are given an address with the
+- Videos not on this computer are played from the server directly. `ffmpeg` and `ffprobe` also read them there to
+  make thumbnails, so a large folder makes many requests the first time.
+- **The API key is visible while videos are streamed.** `ffmpeg`, `ffprobe` and the player are given an address with the
   key in it, so other users of this computer can see it in the process list, and error messages may print it. The same
   address is passed to your scripts as the file's path, and goes with a video dragged to another application.
 - The window can pause while a long folder is still listing, if you hover over a video to preview it.

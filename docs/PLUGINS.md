@@ -286,7 +286,8 @@ does not wait; it reports errors as window notifications.
 
 `au.topher.stash` serves a [Stash](https://github.com/stashapp/stash) server's scenes, images, galleries,
 performers, studios and tags under `stash:///`, listed under Locations in the sidebar. Set the server address and API
-key in its settings. Videos play from the server directly, with the key in the address given to the player and
+key in its settings. A file that is also on this computer, at the server's path and with the same oshash, is read from disk.
+Other videos play from the server directly, with the key in the address given to the player and
 `ffmpeg`. See the plugin's README for the layout and limits.
 
 ## Bundled LLM Screenshot plugin
