@@ -10,6 +10,8 @@
 //! as much. It is not the video's playback position.
 
 use std::path::Path;
+
+use crate::vfs::Location;
 use std::sync::{Mutex, MutexGuard, OnceLock};
 
 pub use super::media_index::WatchEntry;
@@ -49,7 +51,7 @@ impl WatchHistory {
     /// Records that the file with content hash `hash` was watched at `path`: one more view if `viewed`, and `seconds`
     /// more time. A record is kept even for a file that was not watched long enough to count as a view, as long as some
     /// time was spent on it.
-    pub fn record(&self, hash: &str, path: &Path, viewed: bool, seconds: f64) -> rusqlite::Result<()> {
+    pub fn record(&self, hash: &str, path: &Location, viewed: bool, seconds: f64) -> rusqlite::Result<()> {
         self.lock().record_watch(hash, path, viewed, seconds)
     }
 
@@ -60,7 +62,7 @@ impl WatchHistory {
 
     /// The views and watched time of the file last seen at `path`, added up over every record that names it. This is
     /// for looking a file up in the browse view, where reading the file to find its content hash would be too slow.
-    pub fn totals_at(&self, path: &Path) -> rusqlite::Result<Option<(u64, f64)>> {
+    pub fn totals_at(&self, path: &Location) -> rusqlite::Result<Option<(u64, f64)>> {
         self.lock().watch_totals_at(path)
     }
 
@@ -111,9 +113,9 @@ mod tests {
     #[test]
     fn views_and_time_add_up() {
         let (history, path, _) = history();
-        history.record("abc", &path, true, 30.0).unwrap();
-        history.record("abc", &path, true, 12.5).unwrap();
-        history.record("abc", &path, false, 7.5).unwrap();
+        history.record("abc", &crate::vfs::Location::local(&path), true, 30.0).unwrap();
+        history.record("abc", &crate::vfs::Location::local(&path), true, 12.5).unwrap();
+        history.record("abc", &crate::vfs::Location::local(&path), false, 7.5).unwrap();
         let entry = history.entry("abc").unwrap().unwrap();
         assert_eq!(entry.views, 2, "a play that did not count is not a view");
         assert!((entry.watched_seconds - 50.0).abs() < 1e-9, "all time spent watching counts");
@@ -124,24 +126,24 @@ mod tests {
     #[test]
     fn a_flash_of_a_file_is_not_recorded() {
         let (history, path, _) = history();
-        history.record("abc", &path, false, 0.1).unwrap();
+        history.record("abc", &crate::vfs::Location::local(&path), false, 0.1).unwrap();
         assert_eq!(history.entry("abc").unwrap(), None);
     }
 
     #[test]
     fn totals_are_found_by_path_for_the_browse_view() {
         let (history, path, _) = history();
-        history.record("one", &path, true, 10.0).unwrap();
-        history.record("two", &path, false, 5.0).unwrap();
-        assert_eq!(history.totals_at(&path).unwrap(), Some((1, 15.0)));
-        assert_eq!(history.totals_at(Path::new("/elsewhere/clip.mp4")).unwrap(), None);
+        history.record("one", &crate::vfs::Location::local(&path), true, 10.0).unwrap();
+        history.record("two", &crate::vfs::Location::local(&path), false, 5.0).unwrap();
+        assert_eq!(history.totals_at(&crate::vfs::Location::local(&path)).unwrap(), Some((1, 15.0)));
+        assert_eq!(history.totals_at(&crate::vfs::Location::local("/elsewhere/clip.mp4")).unwrap(), None);
     }
 
     #[test]
     fn recent_files_are_newest_first() {
         let (history, path, file) = history();
-        history.record("old", &path, true, 10.0).unwrap();
-        history.record("new", &path, true, 20.0).unwrap();
+        history.record("old", &crate::vfs::Location::local(&path), true, 10.0).unwrap();
+        history.record("new", &crate::vfs::Location::local(&path), true, 20.0).unwrap();
         // Make the order distinct even when both writes fall in the same second.
         let connection = rusqlite::Connection::open(file).unwrap();
         connection.execute("UPDATE watch SET last_viewed = 100 WHERE hash = 'old'", []).unwrap();
@@ -154,7 +156,7 @@ mod tests {
     #[test]
     fn clearing_empties_the_history() {
         let (history, path, _) = history();
-        history.record("abc", &path, true, 10.0).unwrap();
+        history.record("abc", &crate::vfs::Location::local(&path), true, 10.0).unwrap();
         history.clear().unwrap();
         assert!(history.recent(10).unwrap().is_empty());
         assert_eq!(history.entry("abc").unwrap(), None);

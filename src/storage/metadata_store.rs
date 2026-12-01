@@ -4,10 +4,10 @@
 //! metadata store; a store that keeps nothing stands in when it cannot be opened.
 
 use std::io;
-use std::path::{Path, PathBuf};
 
 use crate::fs::metadata::MediaMetadata;
 use crate::search::query::Token;
+use crate::vfs::Location;
 
 /// What is known about a file, as a store keeps it. Each store keeps only some of these fields: the JSON files keep the
 /// raw probe, and the database keeps the metadata, the movie hash and the file type.
@@ -25,13 +25,13 @@ pub struct Stored {
 pub trait MetadataStore {
     /// The record of the file at `path`, if it was recorded at this modification time and size. A record from
     /// another time, or of another size, is out of date: it is forgotten, and nothing is returned.
-    fn lookup(&self, path: &Path, mtime: i64, size: u64) -> Option<Stored>;
+    fn lookup(&self, path: &Location, mtime: i64, size: u64) -> Option<Stored>;
 
     /// Records what was read from the file at `path`, at this modification time and size.
-    fn record(&self, path: &Path, mtime: i64, size: u64, stored: &Stored) -> io::Result<()>;
+    fn record(&self, path: &Location, mtime: i64, size: u64, stored: &Stored) -> io::Result<()>;
 
     /// Forgets the record of the file at `path`, if there is one.
-    fn forget(&self, path: &Path) -> io::Result<()>;
+    fn forget(&self, path: &Location) -> io::Result<()>;
 
     /// Whether the store keeps each file's content hash, which then has to be read along with its metadata.
     fn keeps_hash(&self) -> bool;
@@ -39,7 +39,7 @@ pub trait MetadataStore {
     /// The paths of the files whose records match `tokens`. `None` for a store that cannot search across files.
     // Nothing searches yet; the search bar will.
     #[allow(dead_code)]
-    fn search(&self, tokens: &[Token]) -> Option<Vec<PathBuf>> {
+    fn search(&self, tokens: &[Token]) -> Option<Vec<Location>> {
         let _ = tokens;
         None
     }

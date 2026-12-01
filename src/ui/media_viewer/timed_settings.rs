@@ -96,7 +96,7 @@ impl MediaViewer {
         let imp = self.imp();
         let mut settings = imp.file_settings.borrow_mut().take();
         if settings.is_none() {
-            settings = self.shown_path().and_then(|path| FileSettings::for_path(&path).ok());
+            settings = self.shown_path().and_then(|path| FileSettings::for_file(&path).ok());
         }
         let Some(current) = settings.as_mut() else {
             eprintln!("rsimgv: could not keep the timed settings: the file's settings cannot be read");

@@ -7,7 +7,6 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
 use std::rc::Rc;
 
 use gtk::prelude::*;
@@ -15,6 +14,7 @@ use gtk::subclass::prelude::*;
 use gtk::{gdk, glib, graphene, gsk};
 
 use crate::fs::FileEntry;
+use crate::vfs::Location;
 
 /// Space between items horizontally and vertically, in pixels.
 const SPACING_X: i32 = 8;
@@ -305,7 +305,7 @@ mod imp {
         /// The selection whose changes are followed, so they are connected once.
         pub(super) connected: RefCell<Option<glib::WeakRef<gtk::SingleSelection>>>,
         /// The items marked for acting on together, by path, so a mark follows its item through a relayout.
-        pub(super) marked: RefCell<HashSet<PathBuf>>,
+        pub(super) marked: RefCell<HashSet<Location>>,
         /// Whether a batch of changes to the items is being made, in which the marks are not pruned item by item.
         pub(super) batching: Cell<bool>,
         /// The position a shift-click extends the marks from: where the last plain or ctrl-click, or the
@@ -576,7 +576,7 @@ impl ItemGrid {
     }
 
     /// The paths of the marked items, in the order they are listed.
-    pub fn marked_paths(&self) -> Vec<PathBuf> {
+    pub fn marked_paths(&self) -> Vec<Location> {
         let marked = self.imp().marked.borrow();
         if marked.is_empty() {
             return Vec::new();
@@ -586,7 +586,7 @@ impl ItemGrid {
 
     /// Marks every item, as a select-all does.
     pub fn mark_all(&self) {
-        let paths: HashSet<PathBuf> = (0..self.item_count()).filter_map(|position| self.path_at(position)).collect();
+        let paths: HashSet<Location> = (0..self.item_count()).filter_map(|position| self.path_at(position)).collect();
         if !paths.is_empty() {
             self.imp().marked.replace(paths);
             self.marks_changed();
@@ -620,7 +620,7 @@ impl ItemGrid {
     fn mark_range_to(&self, position: u32) {
         let anchor = self.imp().anchor.get().unwrap_or(position);
         let (first, last) = (anchor.min(position), anchor.max(position));
-        let paths: HashSet<PathBuf> = (first..=last).filter_map(|index| self.path_at(index)).collect();
+        let paths: HashSet<Location> = (first..=last).filter_map(|index| self.path_at(index)).collect();
         self.imp().marked.replace(paths);
         self.marks_changed();
         self.select(position);
@@ -632,7 +632,7 @@ impl ItemGrid {
         if self.imp().batching.get() || self.imp().marked.borrow().is_empty() {
             return;
         }
-        let listed: HashSet<PathBuf> = (0..self.item_count()).filter_map(|position| self.path_at(position)).collect();
+        let listed: HashSet<Location> = (0..self.item_count()).filter_map(|position| self.path_at(position)).collect();
         let before = self.imp().marked.borrow().len();
         self.imp().marked.borrow_mut().retain(|path| listed.contains(path));
         if self.imp().marked.borrow().len() != before {
@@ -656,9 +656,9 @@ impl ItemGrid {
     }
 
     /// The path of the item at `position`.
-    fn path_at(&self, position: u32) -> Option<PathBuf> {
+    fn path_at(&self, position: u32) -> Option<Location> {
         let model = self.imp().model.borrow().clone()?;
-        model.item(position).and_downcast::<FileEntry>().map(|entry| entry.path().to_path_buf())
+        model.item(position).and_downcast::<FileEntry>().map(|entry| entry.location().clone())
     }
 
     /// Whether the item at `position` is marked.

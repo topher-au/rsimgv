@@ -1,17 +1,18 @@
 //! A file or folder shown in the browse view.
 
 use std::cell::OnceCell;
-use std::path::{Path, PathBuf};
 
 use gtk::{gio, glib};
 use gtk::glib::subclass::prelude::*;
+
+use crate::vfs::{FileKind, Location, Metadata};
 
 mod imp {
     use super::*;
 
     #[derive(Default)]
     pub struct FileEntry {
-        pub(super) path: OnceCell<PathBuf>,
+        pub(super) location: OnceCell<Location>,
         pub(super) info: OnceCell<gio::FileInfo>,
         /// The display name, kept so that sorting compares names without making a copy of each one.
         pub(super) name: OnceCell<String>,
@@ -31,16 +32,18 @@ glib::wrapper! {
 }
 
 impl FileEntry {
-    pub fn new(path: PathBuf, info: gio::FileInfo) -> Self {
+    /// The entry for the file at `location` that `metadata` describes.
+    pub fn new(location: Location, metadata: &Metadata) -> Self {
         let entry: Self = glib::Object::new();
+        let info = file_info(metadata);
         let _ = entry.imp().name.set(info.display_name().to_string());
-        let _ = entry.imp().path.set(path);
+        let _ = entry.imp().location.set(location);
         let _ = entry.imp().info.set(info);
         entry
     }
 
-    pub fn path(&self) -> &Path {
-        self.imp().path.get().expect("path is set in new")
+    pub fn location(&self) -> &Location {
+        self.imp().location.get().expect("location is set in new")
     }
 
     pub fn info(&self) -> &gio::FileInfo {
@@ -73,4 +76,36 @@ impl FileEntry {
     pub fn content_type(&self) -> String {
         self.info().attribute_string("standard::content-type").map(|kind| kind.to_string()).unwrap_or_default()
     }
+}
+
+/// `metadata` as GIO describes a file, with the content type and icon filled in where it has none.
+fn file_info(metadata: &Metadata) -> gio::FileInfo {
+    let info = gio::FileInfo::new();
+    info.set_name(&metadata.name);
+    info.set_display_name(&metadata.display_name);
+    info.set_file_type(match metadata.kind {
+        FileKind::File => gio::FileType::Regular,
+        FileKind::Directory => gio::FileType::Directory,
+        FileKind::Symlink => gio::FileType::SymbolicLink,
+        FileKind::Other => gio::FileType::Special,
+    });
+    info.set_size(metadata.size as i64);
+    info.set_is_hidden(metadata.hidden);
+    info.set_is_symlink(metadata.is_symlink);
+    if let Some(modified) = metadata.modified {
+        info.set_attribute_uint64("time::modified", modified.max(0) as u64);
+    }
+    let content_type = match &metadata.content_type {
+        Some(content_type) => content_type.clone(),
+        None if metadata.is_dir() => "inode/directory".to_owned(),
+        None => gio::content_type_guess(Some(std::path::Path::new(&metadata.name)), None::<&[u8]>).0.to_string(),
+    };
+    info.set_content_type(&content_type);
+    if metadata.icon_names.is_empty() {
+        info.set_icon(&gio::content_type_get_icon(&content_type));
+    } else {
+        let names: Vec<&str> = metadata.icon_names.iter().map(String::as_str).collect();
+        info.set_icon(&gio::ThemedIcon::from_names(&names));
+    }
+    info
 }

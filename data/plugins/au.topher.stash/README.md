@@ -1,68 +1,65 @@
-# Stash Browser — Python
+# Stash
 
-Browses the library of a [Stash](https://stashapp.cc) server in a sidebar beside rsimgv's browse view, and opens
-its scenes and images in rsimgv's viewer. It only reads from the server: nothing in the library is changed, and
-play counts and resume positions are not sent back.
+Browses the scenes and images of a [Stash](https://github.com/stashapp/stash) server as folders, and plays them in
+rsimgv.
 
-## Requirements
+## Setting up
 
-- A build of rsimgv with the `python` plugin feature enabled.
-- A recent Stash server: images are read through `visual_files`, and groups need Stash 0.27 or newer.
+1. Switch **Stash** on under **Preferences → Plugins**.
+2. Open its settings and enter the server's address, and an API key if the server asks for a login. The key is in
+   Stash under **Settings → Security**. Instead of entering it, you can set it in the `STASH_API_KEY` environment
+   variable.
+3. Pick **Stash** under **Locations** in the sidebar, or type `stash:///` into the path bar.
 
-## Use
+| Setting | Default | What it is |
+| --- | --- | --- |
+| Server address | `http://localhost:9999` | The address of the Stash web interface. |
+| API key | empty | Saved as plain text in the plugin's `config.json`. |
+| API key environment variable | `STASH_API_KEY` | Read when no key is entered. |
+| Timeout (seconds) | 30 | How long to wait for the server. |
 
-Switch the plugin on under **Preferences → Plugins**, then set the server URL and, for a server with
-authentication, the API key (Stash: *Settings → Security*). The sidebar appears on the right of the browse view;
-drag its edge to widen it. Press `Ctrl+Alt+S` or choose **Show or hide Stash browser** from the main menu to hide
-or show it. From the viewer, the same key goes back to browsing with the sidebar shown.
+## What is listed
 
-- Choose **Scenes**, **Images**, **Galleries**, **Performers**, **Studios**, **Tags** or **Groups**, search, and sort.
-- Click a performer, studio, tag, group or gallery to list what is in it. The back button returns.
-- Click a scene or image to open it. The browse view goes to the folder holding the file, and the viewer opens;
-  use the back button of the browse view to return to the folder you were in.
-- **Open all as folder** gathers every scene or image listed so far into one folder, so the viewer can step through
-  them. Load more first to include more. In download mode, or for images, this fetches each item that is not local.
+```
+stash:///
+  Scenes/                  every scene
+  Images/                  every image
+  Galleries/<title> [id]/  the gallery's images
+  Performers/<name> [id]/  the performer's scenes and images
+  Studios/<name> [id]/     the studio's own scenes and images
+  Tags/<name> [id]/        the scenes and images with the tag
+```
 
-## How items are opened
+A file is named after its title, followed by `[s12]` for scene 12 or `[i34]` for image 34. The id is what finds the
+file, so bookmarks and playlist entries keep working when a title changes. A scene or image with several files shows
+the first.
 
-| Case | What the viewer opens |
-| --- | --- |
-| This computer has the file | The original, with everything rsimgv does for a local file. |
-| A video, `video_mode` is `stream` | A small playlist file holding the server's stream address. |
-| A video, `video_mode` is `download`, or an image | A copy downloaded into the cache. |
+## Files on this computer
 
-A file counts as local when it is at the server's path, or at the path given by the mapping, and has the size the
-server reports. For a server in a container that mounts `/mnt/media` as `/data`, set the mapping to
-`/data=/mnt/media`. Images inside zip archives are always downloaded.
+If the path Stash gives for a file also exists on this computer, and the file there has the same size and
+[oshash](https://github.com/stashapp/stash/tree/develop/pkg/hash/oshash), rsimgv reads that file instead of the
+server: for playback, thumbnails, scripts and dragging to other applications. Nothing is streamed, and the API key is
+not used for it. This works when Stash runs on this computer, or its library is mounted at the same path. A server
+that sees the files under other paths, as in a container, is streamed from. Only the first file of a scene or image is
+looked for, and an image without an oshash is always read from the server.
 
-### Limits of streamed videos
+## Properties
 
-The file rsimgv sees is the playlist, not the video, so thumbnails, seek previews and file properties describe the
-playlist or are missing. Playback positions and other per-file settings are kept for it. If a stream does not play,
-set `video_mode` to `download`.
+The properties window of a scene or an image shows everything the server knows of it: its details, ratings and play
+history, the files and their fingerprints, markers, captions, addresses and custom fields. Performers, studios, tags,
+galleries and groups are listed by name and id.
 
-## Cache and privacy
+The fields are read from the server's GraphQL schema, so they follow the version of Stash you run. The API key is
+removed from the addresses shown. This needs the server to allow GraphQL introspection, which Stash does.
 
-Downloads and playlist files are kept in `~/.cache/rsimgv/stash/`, and are not removed on their own. Choose
-**Clear Stash cache** from the main menu to delete them. A playlist file contains the stream address, **including
-the API key**; the files are readable only by you. rsimgv's viewing history and last folder record what you open,
-as for any file. Thumbnails shown in the sidebar are held in memory only.
+## Limits
 
-The API key is sent only to the configured server address. Addresses the server returns are moved to that address
-first. Over plain `http` the key travels unencrypted, so use `https` beyond your own machine or trusted network.
-
-## Configure
-
-Use **Preferences → Plugins → Stash Browser**. The values are saved in
-`~/.config/rsimgv/plugins/au.topher.stash/config.json`.
-
-| Setting | Meaning |
-| --- | --- |
-| `server_url` | The server's address, such as `http://localhost:9999`. |
-| `api_key_env` | The environment variable holding the API key (`STASH_API_KEY`). |
-| `api_key_file` | A file holding only the API key, used when the variable is not set. Useful when rsimgv is started from the desktop. |
-| `use_local_files` | Open the original file when this computer has it. |
-| `path_map` | `server=local` folder pairs, one per line or separated by semicolons. |
-| `video_mode` | `stream` or `download`, for videos that are not local. |
-| `page_size` | Items fetched at a time. |
-| `timeout_seconds` | How long a request may take to answer. |
+- Read only: nothing in Stash is changed or deleted.
+- Videos not on this computer are played from the server directly. `ffmpeg` and `ffprobe` also read them there to
+  make thumbnails, so a large folder makes many requests the first time.
+- **The API key is visible while videos are streamed.** `ffmpeg`, `ffprobe` and the player are given an address with the
+  key in it, so other users of this computer can see it in the process list, and error messages may print it. The same
+  address is passed to your scripts as the file's path, and goes with a video dragged to another application.
+- The window can pause while a long folder is still listing, if you hover over a video to preview it.
+- A very large folder, such as **Scenes** in a big library, takes a while to list.
+- Images are copied to `~/.cache/rsimgv/vfs` when their details are read.

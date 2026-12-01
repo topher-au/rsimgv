@@ -1,0 +1,304 @@
+//! The virtual filesystem: every file the app shows is named by a `Location` and reached through the `Provider` of its
+//! scheme. The local filesystem is one provider among them, and plugins add others.
+//!
+//! The async functions are for the main thread: they find the provider there, which may load a plugin, and do the work
+//! on a worker thread. The functions in `blocking` are for code already on a worker thread.
+
+mod cache;
+mod gvfs;
+mod gio_info;
+mod local;
+mod location;
+mod provider;
+
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::rc::Rc;
+use std::sync::{Arc, LazyLock, RwLock};
+
+use gtk::gio;
+
+pub use gvfs::mount;
+pub use local::LocalProvider;
+pub use location::{Location, LOCAL_SCHEME};
+pub use provider::{
+    Cancel, Capabilities, Change, ChangeSink, Child, FileKind, Metadata, PropertyGroup, Provider, ReadSeek, Usage, VfsError, WatchGuard,
+};
+
+/// A file type that a scheme opens as though it were a folder.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ContainerClaim {
+    pub scheme: String,
+    /// File name extensions, in lower case and without the dot.
+    pub extensions: Vec<String>,
+    pub content_types: Vec<String>,
+}
+
+/// A place to start browsing a scheme from, listed in the sidebar.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Mount {
+    pub label: String,
+    pub root: Location,
+    /// A themed icon's name.
+    pub icon: Option<String>,
+}
+
+#[derive(Default)]
+struct Registry {
+    providers: HashMap<String, Arc<dyn Provider>>,
+    claims: Vec<ContainerClaim>,
+    mounts: Vec<Mount>,
+    /// Schemes whose providers may not be made yet.
+    declared: HashSet<String>,
+}
+
+static REGISTRY: LazyLock<RwLock<Registry>> = LazyLock::new(|| {
+    let mut registry = Registry::default();
+    registry.providers.insert(LOCAL_SCHEME.to_owned(), Arc::new(LocalProvider));
+    let gvfs: Arc<dyn Provider> = Arc::new(gvfs::GioProvider);
+    for scheme in gvfs::schemes() {
+        registry.providers.insert(scheme, gvfs.clone());
+    }
+    RwLock::new(registry)
+});
+
+/// Makes the provider of a scheme available, for a scheme whose provider is made when first wanted.
+type Loader = Rc<dyn Fn(&str) -> Result<(), VfsError>>;
+
+thread_local! {
+    static LOADER: RefCell<Option<Loader>> = const { RefCell::new(None) };
+}
+
+fn read_registry() -> std::sync::RwLockReadGuard<'static, Registry> {
+    REGISTRY.read().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn write_registry() -> std::sync::RwLockWriteGuard<'static, Registry> {
+    REGISTRY.write().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Serves `scheme` with `provider` from now on.
+#[cfg_attr(not(feature = "python"), allow(dead_code))] // Only plugins add providers.
+pub fn register(scheme: &str, provider: Arc<dyn Provider>) {
+    write_registry().providers.insert(scheme.to_owned(), provider);
+}
+
+/// Takes away the provider of `scheme`. Its container claims and mounts stay.
+#[cfg_attr(not(feature = "python"), allow(dead_code))] // Only plugins add providers.
+pub fn unregister(scheme: &str) {
+    write_registry().providers.remove(scheme);
+}
+
+/// Sets what the sidebar and the file lists offer of `scheme`, in place of what it offered before.
+pub fn offer(scheme: &str, claim: Option<ContainerClaim>, mounts: Vec<Mount>) {
+    let mut registry = write_registry();
+    registry.claims.retain(|claim| claim.scheme != scheme);
+    registry.mounts.retain(|mount| mount.root.scheme() != scheme);
+    registry.claims.extend(claim);
+    registry.mounts.extend(mounts);
+}
+
+/// The places offered for browsing, in the order they were registered.
+pub fn mounts() -> Vec<Mount> {
+    read_registry().mounts.clone()
+}
+
+/// The schemes that are the app's own or the system's, which a plugin cannot provide.
+pub fn built_in_schemes() -> Vec<String> {
+    let mut schemes = gvfs::schemes();
+    schemes.extend(["file", "http", "https", "resource"].map(String::from));
+    schemes
+}
+
+/// Notes that something provides `scheme`, whose provider is made when first wanted.
+pub fn declare(scheme: &str) {
+    write_registry().declared.insert(scheme.to_owned());
+}
+
+/// Whether locations of `scheme` are something the app can open, or could with a plugin it has.
+pub fn knows(scheme: &str) -> bool {
+    let registry = read_registry();
+    registry.providers.contains_key(scheme) || registry.declared.contains(scheme)
+}
+
+/// Sets how a scheme with no provider yet gets one. Called from the main thread.
+pub fn set_loader(loader: impl Fn(&str) -> Result<(), VfsError> + 'static) {
+    LOADER.with(|slot| *slot.borrow_mut() = Some(Rc::new(loader)));
+}
+
+/// The location of a file as GIO names it, such as one a dialog or a drop gives. A place the app can open under its
+/// URI keeps it, and anything else is taken at the local path GIO has for it, if it has one.
+pub fn from_gio(file: &gio::File) -> Option<Location> {
+    use gio::prelude::FileExt;
+
+    let named = Location::from_uri(&file.uri()).filter(|location| location.is_local() || knows(location.scheme()));
+    named.or_else(|| file.path().map(Location::local))
+}
+
+/// `location` as a file other applications can be given, if they have a way to reach it.
+pub fn to_gio(location: &Location) -> Option<gio::File> {
+    use gio::prelude::VfsExt;
+
+    if let Some(path) = location.as_local_path() {
+        return Some(gio::File::for_path(path));
+    }
+    if let Some(path) = registered(location).and_then(|provider| provider.local_path(location)) {
+        return Some(gio::File::for_path(path));
+    }
+    let gio_reads_it = gio::Vfs::default().supported_uri_schemes().iter().any(|scheme| scheme == location.scheme());
+    (gio_reads_it && !read_registry().declared.contains(location.scheme())).then(|| gio::File::for_uri(location.uri()))
+}
+
+/// The inside of the file at `location`, if a provider opens files of its kind as folders.
+pub fn container_for(location: &Location, content_type: Option<&str>) -> Option<Location> {
+    let extension = location.extension();
+    let registry = read_registry();
+    let claim = registry.claims.iter().find(|claim| {
+        extension.as_ref().is_some_and(|extension| claim.extensions.contains(extension))
+            || content_type.is_some_and(|kind| claim.content_types.iter().any(|claimed| claimed == kind))
+    })?;
+    Some(Location::container(&claim.scheme, location))
+}
+
+fn registered(location: &Location) -> Option<Arc<dyn Provider>> {
+    read_registry().providers.get(location.scheme()).cloned()
+}
+
+fn unavailable(location: &Location) -> VfsError {
+    VfsError::Unavailable(format!("Nothing can open {}: locations", location.scheme()))
+}
+
+/// The provider of `location`'s scheme, made now if need be. For the main thread.
+pub fn provider_for(location: &Location) -> Result<Arc<dyn Provider>, VfsError> {
+    // A file inside a container is read through the container, which may be another scheme's.
+    if let Some((outer, _)) = location.split_container() {
+        provider_for(&outer)?;
+    }
+    if let Some(provider) = registered(location) {
+        return Ok(provider);
+    }
+    if let Some(loader) = LOADER.with(|slot| slot.borrow().clone()) {
+        loader(location.scheme())?;
+    }
+    registered(location).ok_or_else(|| unavailable(location))
+}
+
+/// What the provider of `location` can do, or nothing if it has none.
+pub fn capabilities(location: &Location) -> Capabilities {
+    registered(location).map(|provider| provider.capabilities()).unwrap_or_default()
+}
+
+/// Runs `work` with the provider of `location` on a worker thread.
+pub async fn run<T: Send + 'static>(
+    location: &Location,
+    work: impl FnOnce(&dyn Provider, &Location) -> Result<T, VfsError> + Send + 'static,
+) -> Result<T, VfsError> {
+    let provider = provider_for(location)?;
+    let location = location.clone();
+    gio::spawn_blocking(move || work(provider.as_ref(), &location))
+        .await
+        .unwrap_or_else(|_| Err(VfsError::Other("The filesystem provider failed".to_owned())))
+}
+
+pub async fn stat(location: &Location) -> Result<Metadata, VfsError> {
+    run(location, |provider, location| provider.stat(location)).await
+}
+
+pub async fn delete(location: &Location) -> Result<(), VfsError> {
+    run(location, |provider, location| provider.delete(location)).await
+}
+
+/// A path at which other programs can read the file at `location`: its own, or a copy's.
+pub async fn local_copy(location: &Location, cancel: &Cancel) -> Result<PathBuf, VfsError> {
+    // A file that has a path needs no worker thread to say so.
+    if let Some(path) = location.as_local_path() {
+        return Ok(path.to_path_buf());
+    }
+    let cancel = cancel.clone();
+    run(location, move |provider, location| blocking::local_copy_with(provider, location, &cancel)).await
+}
+
+/// The same operations for code already on a worker thread. They find only providers that are registered: whatever made
+/// a location known on the main thread has loaded its provider.
+pub mod blocking {
+    use super::*;
+
+    pub fn provider_for(location: &Location) -> Result<Arc<dyn Provider>, VfsError> {
+        registered(location).ok_or_else(|| unavailable(location))
+    }
+
+    pub fn stat(location: &Location) -> Result<Metadata, VfsError> {
+        provider_for(location)?.stat(location)
+    }
+
+    pub fn details(location: &Location) -> Result<Metadata, VfsError> {
+        provider_for(location)?.details(location)
+    }
+
+    pub fn children(location: &Location) -> Result<Vec<Child>, VfsError> {
+        provider_for(location)?.children(location)
+    }
+
+    pub fn open(location: &Location) -> Result<Box<dyn ReadSeek>, VfsError> {
+        provider_for(location)?.open(location)
+    }
+
+    /// All of the file's contents.
+    pub fn read(location: &Location) -> Result<Vec<u8>, VfsError> {
+        let mut contents = Vec::new();
+        std::io::Read::read_to_end(&mut open(location)?, &mut contents)?;
+        Ok(contents)
+    }
+
+    pub fn set_mode(location: &Location, mode: u32) -> Result<(), VfsError> {
+        provider_for(location)?.set_mode(location, mode)
+    }
+
+    pub fn free_space(location: &Location) -> Option<u64> {
+        provider_for(location).ok()?.free_space(location)
+    }
+
+    pub fn local_copy(location: &Location) -> Result<PathBuf, VfsError> {
+        if let Some(path) = location.as_local_path() {
+            return Ok(path.to_path_buf());
+        }
+        local_copy_with(provider_for(location)?.as_ref(), location, &Cancel::new())
+    }
+
+    pub(super) fn local_copy_with(
+        provider: &dyn Provider,
+        location: &Location,
+        cancel: &Cancel,
+    ) -> Result<PathBuf, VfsError> {
+        match provider.local_path(location) {
+            Some(path) => Ok(path),
+            None => cache::materialise(provider, location, &cache::folder(), cancel),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn claimed_files_open_as_folders() {
+        offer(
+            "testzip",
+            Some(ContainerClaim {
+                scheme: "testzip".to_owned(),
+                extensions: vec!["tzip".to_owned()],
+                content_types: vec!["application/x-testzip".to_owned()],
+            }),
+            Vec::new(),
+        );
+        let by_name = Location::local("/a/b.TZIP");
+        assert_eq!(container_for(&by_name, None), Some(Location::container("testzip", &by_name)));
+        let by_type = Location::local("/a/b");
+        assert!(container_for(&by_type, Some("application/x-testzip")).is_some());
+        assert_eq!(container_for(&Location::local("/a/b.png"), Some("image/png")), None);
+        offer("testzip", None, Vec::new());
+        assert_eq!(container_for(&by_name, None), None);
+    }
+}
