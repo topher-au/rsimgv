@@ -117,10 +117,12 @@ use crate::storage::bookmarks;
 use crate::storage::file_settings::FileSettings;
 use crate::services::image_encode::{self, Options};
 use crate::services::ipc::Error;
-use crate::keybindings::actions::{all, find, target_info, value_info, DEFAULT_NOTIFICATION_SECONDS, NOTIFICATION_LEVELS};
+use crate::keybindings::actions::{
+    all, find, renamed_from, target_info, value_info, Scope, DEFAULT_NOTIFICATION_SECONDS, NOTIFICATION_LEVELS,
+};
 use crate::keybindings::actions::Unit;
 use crate::search::query::{self, Facts};
-use crate::ui::{Level, Message, Window};
+use crate::ui::{Call, Level, Message, Window};
 use crate::ui::message_overlay::Position;
 
 pub fn handle(window: &Window, method: &str, params: &Value) -> Result<Value, Error> {
@@ -136,7 +138,14 @@ pub fn handle(window: &Window, method: &str, params: &Value) -> Result<Value, Er
                         "scope": action.default_context().id(),
                         "contexts": action.contexts().iter().map(|scope| scope.id()).collect::<Vec<_>>(),
                         "icon": action.icon,
-                        "defaults": action.defaults,
+                        "group": action.group(),
+                        "defaults": action.defaults.iter().map(|key| key.chord).collect::<Vec<_>>(),
+                        "default_bindings": action.defaults.iter().map(|key| json!({
+                            "key": key.chord,
+                            "context": key.context.unwrap_or(action.default_context()).id(),
+                            "target": key.target,
+                            "value": key.value,
+                        })).collect::<Vec<_>>(),
                         "value": value_info(action.name).map(|info| json!({
                             "label": info.label,
                             "unit": unit_name(info.unit),
@@ -157,7 +166,9 @@ pub fn handle(window: &Window, method: &str, params: &Value) -> Result<Value, Er
         }
         "actions.run" => {
             let name = text_param(params, "name")?;
-            if find(name).is_none() {
+            // A name from the earlier catalogue still runs the action it became.
+            let current = renamed_from(name).map_or(name, |renamed| renamed.new);
+            if find(current).is_none() {
                 return Err(Error::new("unknown_action", format!("no action named {name}")));
             }
             if name.starts_with("plugin.") {
@@ -187,12 +198,20 @@ pub fn handle(window: &Window, method: &str, params: &Value) -> Result<Value, Er
             let value = params.get("value").and_then(Value::as_f64);
             let target = optional_text(params, "target")?;
             if let Some(target) = target {
-                let takes_target = target_info(name).is_some_and(|info| info.has(target));
+                let takes_target = target_info(current).is_some_and(|info| info.has(target));
                 if !takes_target {
                     return Err(Error::new("invalid_params", format!("{name} does not take the target {target}")));
                 }
             }
-            if window.run_action_with(name, value, target) {
+            // The context an action that acts by context acts in, if the caller names one; else where the focus is.
+            let context = match optional_text(params, "context")? {
+                None => None,
+                Some(id) => match Scope::from_id(id) {
+                    Some(context) if find(current).is_some_and(|action| action.contexts().contains(&context)) => Some(context),
+                    _ => return Err(Error::new("invalid_params", format!("{name} cannot act in the context {id}"))),
+                },
+            };
+            if window.run_action_in(name, Call { value, target, context }) {
                 Ok(json!({}))
             } else {
                 Err(Error::new("not_run", format!("the window did not run {name}")))

@@ -38,23 +38,35 @@ class _ToolError(Exception):
 EXCLUDED_ACTIONS = frozenset({
     "app.quit", "win.notify",
     # Dialogs that wait for a person at the desktop.
-    "win.settings", "win.settings-keybindings", "win.open-folder", "win.edit-location", "win.bookmark-folder",
-    "win.playlist-load", "win.playlist-save", "win.playlist-clear", "browse.properties", "win.toggle-keybinds",
+    "win.settings", "nav.open-folder", "nav.edit-location", "nav.bookmark",
+    "playlist.load", "playlist.save", "playlist.clear", "browse.properties", "win.toggle-keybinds",
     # Need a pointer or a drag.
-    "image.zoom-in-at-pointer", "image.zoom-out-at-pointer", "browse.show-tooltip", "video.edit-crop",
-    # Keyboard cursor and marking, which depend on focus; select_file is the reliable route.
-    "browse.first", "browse.last", "browse.select-all", "browse.toggle-mark", "browse.toggle-search",
+    "browse.show-tooltip", "video.edit-crop",
+    # Keyboard cursor, marking and search, which depend on focus; select_file is the reliable route.
+    "cursor.toggle-mark", "cursor.select-all", "search.toggle", "search.focus",
+    "playlist.move", "playlist.remove-selected", "win.focus",
     # Layout chrome.
     "win.toggle-sidebar", "win.toggle-filesystem", "win.toggle-bookmarks", "win.toggle-playlist",
     "win.playlist-detach", "view.pin", "view.toggle-thumbnail-bar", "view.toggle-thumbnail-bar-pin",
     "view.toggle-thumbnail-bar-overlay", "view.toggle-status-bar",
+    # The names the excluded actions had before the actions were regrouped, which rsimgv still runs.
+    "win.settings-keybindings", "win.open-folder", "win.edit-location", "win.bookmark-folder",
+    "win.playlist-load", "win.playlist-save", "win.playlist-clear",
+    "image.zoom-in-at-pointer", "image.zoom-out-at-pointer",
+    "browse.first", "browse.last", "browse.select-all", "browse.toggle-mark", "browse.toggle-search", "browse.open",
 })
-EXCLUDED_ACTION_PREFIXES = ("browse.cursor-", "browse.keep-", "browse.extend-", "tree.", "playlist.", "win.focus-")
+EXCLUDED_ACTION_PREFIXES = (
+    "cursor.", "tree.",
+    "browse.cursor-", "browse.keep-", "browse.extend-", "playlist.cursor-", "playlist.extend-", "playlist.move-",
+    "playlist.select-", "playlist.toggle-search", "playlist.focus-search", "win.focus-",
+)
+# Choices of an action that stay out of reach while the action itself does not: zooming at the pointer needs one.
+EXCLUDED_TARGETS = frozenset({("zoom.in", "pointer"), ("zoom.out", "pointer")})
 EXCLUDED_SETTING_PREFIXES = ("plugins.",)
 
 
-def _action_excluded(name):
-    return name in EXCLUDED_ACTIONS or name.startswith(EXCLUDED_ACTION_PREFIXES)
+def _action_excluded(name, target=None):
+    return name in EXCLUDED_ACTIONS or name.startswith(EXCLUDED_ACTION_PREFIXES) or (name, target) in EXCLUDED_TARGETS
 
 
 def _setting_excluded(key):
@@ -214,7 +226,7 @@ def _try(method, params=None):
 
 
 def run_action(name, value=None, target=None):
-    if _action_excluded(name):
+    if _action_excluded(name, target):
         raise _ToolError(f"{name} is not available over MCP")
     params = {"name": name}
     if value is not None:
@@ -498,26 +510,29 @@ def remove_bookmark(args):
 # Viewer and playback --------------------------------------------------------------------
 
 VIEWER_NAVIGATE = ("previous", "next", "first", "last")
+# Each command is an action, with the target and the value it passes, if any.
 IMAGE_COMMANDS = {
-    "zoom_in": "image.zoom-in", "zoom_out": "image.zoom-out", "fit_window": "image.fit-window",
-    "fit_width": "image.fit-width", "fit_height": "image.fit-height", "fill": "image.fit-fill",
-    "original": "image.fit-original", "cycle_fit": "image.fit-cycle", "pan_up": "image.pan-up",
-    "pan_down": "image.pan-down", "pan_left": "image.pan-left", "pan_right": "image.pan-right",
-    "toggle_upscaled": "image.toggle-upscaled", "compare_upscaled": "image.compare-upscaled",
+    "zoom_in": ("zoom.in", "center"), "zoom_out": ("zoom.out", "center"), "fit_window": ("image.fit", "window"),
+    "fit_width": ("image.fit", "width"), "fit_height": ("image.fit", "height"), "fill": ("image.fit", "fill"),
+    "original": ("image.fit", "original"), "cycle_fit": ("image.fit-cycle", None), "pan_up": ("view.pan", "up"),
+    "pan_down": ("view.pan", "down"), "pan_left": ("view.pan", "left"), "pan_right": ("view.pan", "right"),
+    "toggle_upscaled": ("image.toggle-upscaled", None), "compare_upscaled": ("image.compare-upscaled", None),
 }
 TRANSFORM_COMMANDS = {
-    "rotate_cw": "view.rotate-clockwise", "rotate_ccw": "view.rotate-counter-clockwise",
-    "flip_h": "view.flip-horizontal", "flip_v": "view.flip-vertical", "set_rotation": "view.set-rotation",
+    "rotate_cw": ("view.rotate", None, 90), "rotate_ccw": ("view.rotate", None, -90),
+    "flip_h": ("view.flip", "horizontal", None), "flip_v": ("view.flip", "vertical", None),
+    "set_rotation": ("view.set-rotation", None, None),
 }
 VIDEO_PLAYBACK_COMMANDS = {
     "play_pause": "video.play-pause", "seek": "video.seek", "frame_step": "video.frame-seek",
     "set_speed": "video.set-speed", "repeat": "video.repeat", "mute": "video.mute", "volume": "video.volume",
 }
 VIDEO_VIEW_COMMANDS = {
-    "zoom_in": "video.zoom-in", "zoom_out": "video.zoom-out", "zoom_reset": "video.zoom-reset",
-    "pan_up": "video.pan-up", "pan_down": "video.pan-down", "pan_left": "video.pan-left",
-    "pan_right": "video.pan-right", "toggle_crop": "video.toggle-crop", "toggle_backdrop": "video.toggle-backdrop",
-    "toggle_svp": "video.toggle-svp", "set_aspect": "video.set-aspect", "cycle_aspect": "video.cycle-aspect",
+    "zoom_in": ("zoom.in", "center"), "zoom_out": ("zoom.out", "center"), "zoom_reset": ("zoom.reset", None),
+    "pan_up": ("view.pan", "up"), "pan_down": ("view.pan", "down"), "pan_left": ("view.pan", "left"),
+    "pan_right": ("view.pan", "right"), "toggle_crop": ("video.toggle-crop", None),
+    "toggle_backdrop": ("video.toggle-backdrop", None), "toggle_svp": ("video.toggle-svp", None),
+    "set_aspect": ("video.set-aspect", None), "cycle_aspect": ("video.cycle-aspect", None),
 }
 ASPECTS = ("auto", "4:3", "16:9", "9:16", "1:1", "3:2", "2:3", "21:9")
 
@@ -526,7 +541,7 @@ ASPECTS = ("auto", "4:3", "16:9", "9:16", "1:1", "3:2", "2:3", "21:9")
       "Show the previous, next, first or last item of the folder (or of the playlist while the viewer shows "
       "it). Use get_status afterwards to see what is shown.", {"to": _enum(VIEWER_NAVIGATE)}, ["to"])
 def viewer_navigate(args):
-    return run_action(f"view.{_choice(args, 'to', VIEWER_NAVIGATE)}")
+    return run_action("view.step", target=_choice(args, "to", VIEWER_NAVIGATE))
 
 
 @tool("image_view", "Zoom and fit a picture",
@@ -535,10 +550,10 @@ def viewer_navigate(args):
       {"command": _enum(IMAGE_COMMANDS), "steps": {"type": "integer", "minimum": 1, "maximum": MAX_STEPS,
                                                     "default": 1}}, ["command"])
 def image_view(args):
-    action = IMAGE_COMMANDS[_choice(args, "command", IMAGE_COMMANDS)]
+    action, target = IMAGE_COMMANDS[_choice(args, "command", IMAGE_COMMANDS)]
     steps = _integer(args, "steps", 1, 1, MAX_STEPS)
     for _ in range(steps):
-        result = run_action(action)
+        result = run_action(action, target=target)
     return {**result, "steps": steps}
 
 
@@ -549,12 +564,13 @@ def image_view(args):
       ["command"])
 def transform_view(args):
     command = _choice(args, "command", TRANSFORM_COMMANDS)
+    action, target, value = TRANSFORM_COMMANDS[command]
     if command != "set_rotation":
-        return run_action(TRANSFORM_COMMANDS[command])
+        return run_action(action, value, target)
     degrees = _integer(args, "degrees")
     if degrees not in (0, 90, 180, 270):
         raise _ToolError("degrees must be 0, 90, 180 or 270")
-    return run_action(TRANSFORM_COMMANDS[command], degrees)
+    return run_action(action, degrees)
 
 
 @tool("video_playback", "Control video playback",
@@ -579,8 +595,10 @@ def video_playback(args):
       {"command": _enum(VIDEO_VIEW_COMMANDS), "aspect": _enum(ASPECTS)}, ["command"])
 def video_view(args):
     command = _choice(args, "command", VIDEO_VIEW_COMMANDS)
-    target = _choice(args, "aspect", ASPECTS) if command == "set_aspect" else None
-    return run_action(VIDEO_VIEW_COMMANDS[command], target=target)
+    action, target = VIDEO_VIEW_COMMANDS[command]
+    if command == "set_aspect":
+        target = _choice(args, "aspect", ASPECTS)
+    return run_action(action, target=target)
 
 
 @tool("slideshow", "Slideshow", "Start or stop the slideshow (toggle), or switch its shuffle order (toggle_shuffle). "
@@ -598,7 +616,10 @@ PLAYLIST_COMMANDS = ("play", "next", "previous", "first", "last", "shuffle")
       "Show the playlist in the viewer (play), move through it, or switch its shuffle order (shuffle).",
       {"command": _enum(PLAYLIST_COMMANDS)}, ["command"])
 def playlist_control(args):
-    return run_action(f"win.playlist-{_choice(args, 'command', PLAYLIST_COMMANDS)}")
+    command = _choice(args, "command", PLAYLIST_COMMANDS)
+    if command in ("play", "shuffle"):
+        return run_action(f"playlist.{command}")
+    return run_action("playlist.step", target=command)
 
 
 @tool("get_playlist", "Get the playlist",
@@ -616,7 +637,7 @@ def get_playlist(args):
       "Add the item the viewer shows (or, while browsing, the marked items or the one under the cursor) to the "
       "playlist, or remove it if it is there.")
 def playlist_toggle_item(args):
-    return run_action("win.playlist-toggle")
+    return run_action("playlist.toggle")
 
 
 # Settings and messages ----------------------------------------------------------------------

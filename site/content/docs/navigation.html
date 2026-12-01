@@ -27,8 +27,8 @@ desc: The path bar, location entry, history, tabs, bookmarks, properties and mou
 <table>
 <thead><tr><th>Action</th><th>What it does</th></tr></thead>
 <tbody>
-<tr><td><code>win.next-folder</code>, <code>win.previous-folder</code></td><td>Go to the next or previous folder in depth-first order of the folder tree. In the viewer, go to the next or previous folder with a picture or video and show its first one.</td></tr>
-<tr><td><code>win.next-media-folder</code>, <code>win.previous-media-folder</code></td><td>Go to the next or previous folder that contains a picture or video, selecting its first item (or its last, going backwards).</td></tr>
+<tr><td><code>nav.folder</code> with <em>Next</em> or <em>Previous</em></td><td>Go to the next or previous folder in depth-first order of the folder tree. In the viewer, go to the next or previous folder with a picture or video and show its first one.</td></tr>
+<tr><td><code>nav.folder</code> with <em>Next with Media</em> or <em>Previous with Media</em></td><td>Go to the next or previous folder that contains a picture or video, selecting its first item (or its last, going backwards).</td></tr>
 </tbody>
 </table>
 <p>In the viewer, <em>When reaching the end</em> (<code>viewer.folder-end</code>) decides what stepping past the first or last item does: <code>stop</code>, <code>loop</code> around the folder, or go on to the <code>next-folder</code> that has media.</p>
