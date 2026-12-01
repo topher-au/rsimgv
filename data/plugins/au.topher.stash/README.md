@@ -34,6 +34,15 @@ A file is named after its title, followed by `[s12]` for scene 12 or `[i34]` for
 file, so bookmarks and playlist entries keep working when a title changes. A scene or image with several files shows
 the first.
 
+## Properties
+
+The properties window of a scene or an image shows everything the server knows of it: its details, ratings and play
+history, the files and their fingerprints, markers, captions, addresses and custom fields. Performers, studios, tags,
+galleries and groups are listed by name and id.
+
+The fields are read from the server's GraphQL schema, so they follow the version of Stash you run. The API key is
+removed from the addresses shown. This needs the server to allow GraphQL introspection, which Stash does.
+
 ## Limits
 
 - Read only: nothing in Stash is changed or deleted.
