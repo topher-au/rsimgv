@@ -68,6 +68,13 @@ mod imp {
         #[template_child]
         pub bookmarks_list: TemplateChild<gtk::ListBox>,
         #[template_child]
+        pub locations_expander: TemplateChild<gtk::Expander>,
+        /// The mounted volumes and the places plugins offer.
+        #[template_child]
+        pub locations_list: TemplateChild<gtk::ListBox>,
+        /// Where each row of `locations_list` goes, in their order.
+        pub(super) locations: RefCell<Vec<Location>>,
+        #[template_child]
         pub playlist_split: TemplateChild<OverlaySplitView>,
         /// The sidebar on the end side that holds a plugin's chat, outside the playlist's.
         #[template_child]
@@ -367,6 +374,7 @@ impl Window {
         let _ = window.imp().key_handler.set(keys);
         window.connect_sources();
         window.refresh_bookmarks();
+        window.watch_locations();
         let panel = PlaylistPanel::new(settings);
         let _ = window.imp().playlist_panel.set(panel);
         window.setup_playlist_splits(settings);
@@ -951,6 +959,9 @@ impl Window {
         let previous = imp.current_path.replace(Some(path.clone()));
         if previous.as_ref() != Some(path) && self.viewer_is_open() && !imp.playlist_playing.get() {
             self.announce_folder(path);
+        }
+        if previous.as_ref() != Some(path) {
+            self.mount_shown(path);
         }
         if let Err(err) = imp.path_bar.set_path(path) {
             eprintln!("rsimgv: {err:#}");
@@ -2720,6 +2731,125 @@ impl Window {
         self.sync_bookmark_selection();
     }
 
+    /// Lists the places to browse in the sidebar, and keeps the list as volumes are mounted and unmounted.
+    fn watch_locations(&self) {
+        self.imp().locations_list.connect_row_activated({
+            let weak = self.downgrade();
+            move |_, row| {
+                let Some(window) = weak.upgrade() else { return };
+                let location = window.imp().locations.borrow().get(row.index() as usize).cloned();
+                if let Some(location) = location {
+                    window.go_to(&location);
+                }
+            }
+        });
+        let volumes = gio::VolumeMonitor::get();
+        let refresh = |window: &glib::WeakRef<Window>| {
+            if let Some(window) = window.upgrade() {
+                window.refresh_locations();
+            }
+        };
+        let weak = self.downgrade();
+        volumes.connect_mount_added(move |_, _| refresh(&weak));
+        let weak = self.downgrade();
+        volumes.connect_mount_changed(move |_, _| refresh(&weak));
+        let weak = self.downgrade();
+        volumes.connect_mount_removed(move |_, _| refresh(&weak));
+        self.refresh_locations();
+    }
+
+    /// Shows the mounted volumes and the places plugins offer in the sidebar. The section is hidden when there are none.
+    pub fn refresh_locations(&self) {
+        let imp = self.imp();
+        let offered = vfs::mounts()
+            .into_iter()
+            .map(|mount| (mount.label, mount.icon.unwrap_or_else(|| "folder-remote-symbolic".to_owned()), mount.root));
+        let mounted = gio::VolumeMonitor::get().mounts().into_iter().filter(|mount| !mount.is_shadowed()).filter_map(|mount| {
+            let location = vfs::from_gio(&mount.root())?;
+            Some((mount.name().to_string(), mount.symbolic_icon(), location))
+        });
+
+        let list = &imp.locations_list;
+        list.remove_all();
+        let mut locations = Vec::new();
+        let rows = mounted
+            .map(|(name, icon, location)| (name, gtk::Image::from_gicon(&icon), location))
+            .chain(offered.map(|(name, icon, location)| (name, gtk::Image::from_icon_name(&icon), location)));
+        for (name, icon, location) in rows {
+            let content = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+            content.append(&icon);
+            let label = gtk::Label::new(Some(&name));
+            label.set_xalign(0.0);
+            label.set_ellipsize(gtk::pango::EllipsizeMode::End);
+            content.append(&label);
+            let row = gtk::ListBoxRow::new();
+            row.set_child(Some(&content));
+            row.set_tooltip_text(Some(&location.display()));
+            list.append(&row);
+            locations.push(location);
+        }
+        imp.locations_expander.set_visible(!locations.is_empty());
+        imp.locations.replace(locations);
+    }
+
+    /// What `location` is, mounting the place it is on first if that has to be done.
+    async fn stat_mounting(&self, location: &Location) -> Result<vfs::Metadata, vfs::VfsError> {
+        match vfs::stat(location).await {
+            Err(vfs::VfsError::NotMounted) => {
+                vfs::mount(location, Some(self.upcast_ref()))
+                    .await
+                    // A prompt the user dismissed has already said so.
+                    .map_err(|err| match err.kind::<gio::IOErrorEnum>() {
+                        Some(gio::IOErrorEnum::FailedHandled) => vfs::VfsError::Cancelled,
+                        _ => vfs::VfsError::from(err),
+                    })?;
+                vfs::stat(location).await
+            }
+            other => other,
+        }
+    }
+
+    /// Reports that `location` could not be opened, unless that was the user's own doing.
+    fn report_unopened(&self, location: &Location, err: &vfs::VfsError) {
+        if *err != vfs::VfsError::Cancelled {
+            self.notify_error(&format!("Could not open {}: {err}", location.display()));
+        }
+    }
+
+    /// Opens a place picked from the sidebar: a local folder at once, and anything else once it has been looked at,
+    /// and mounted if need be.
+    fn go_to(&self, location: &Location) {
+        if location.is_local() {
+            self.navigate(location);
+        } else {
+            self.open_location(location, Destination::CurrentTab, false);
+        }
+    }
+
+    /// Mounts the place the folder shown is on, if it is not mounted, and lists the folder once it is. This covers the
+    /// ways to a folder that do not look at it first, such as the history and the tabs of an earlier visit.
+    fn mount_shown(&self, location: &Location) {
+        if location.is_local() {
+            return;
+        }
+        let (weak, location) = (self.downgrade(), location.clone());
+        glib::spawn_future_local(async move {
+            if !matches!(vfs::stat(&location).await, Err(vfs::VfsError::NotMounted)) {
+                return;
+            }
+            let Some(window) = weak.upgrade() else { return };
+            match window.stat_mounting(&location).await {
+                Ok(_) => {
+                    if let Some(browse) = window.active_browse().filter(|browse| browse.path().as_ref() == Some(&location)) {
+                        browse.set_path(&location);
+                        window.imp().tree.reveal_path(&location);
+                    }
+                }
+                Err(err) => window.report_unopened(&location, &err),
+            }
+        });
+    }
+
     /// Highlights the bookmark of the folder shown, if it has one.
     fn sync_bookmark_selection(&self) {
         let list = &self.imp().bookmarks_list;
@@ -2828,13 +2958,12 @@ impl Window {
         }
         let (weak, location) = (self.downgrade(), location.clone());
         glib::spawn_future_local(async move {
-            let found = vfs::stat(&location).await;
             let Some(window) = weak.upgrade() else { return };
-            match found {
+            match window.stat_mounting(&location).await {
                 Ok(file) => {
                     window.open_known(&location, file.is_dir(), destination, select_item);
                 }
-                Err(err) => window.notify_error(&format!("Could not open {}: {err}", location.display())),
+                Err(err) => window.report_unopened(&location, &err),
             }
         });
         true
@@ -3653,7 +3782,7 @@ impl Window {
                 let Some(window) = weak.upgrade() else { return };
                 let path = bookmarks::with(|list| list.get(row.index() as usize).map(|bookmark| bookmark.path.clone()));
                 if let Some(path) = path {
-                    window.navigate(&path);
+                    window.go_to(&path);
                 }
                 // A folder that could not be opened, or the one already shown, leaves the highlight as it was.
                 window.sync_bookmark_selection();
@@ -4047,8 +4176,8 @@ impl Window {
         }
         let (weak, typed) = (self.downgrade(), text.to_owned());
         glib::spawn_future_local(async move {
-            let found = vfs::stat(&location).await;
             let Some(window) = weak.upgrade() else { return };
+            let found = window.stat_mounting(&location).await;
             // The answer is only wanted while what was typed is still there to be answered.
             if window.imp().location_entry.text() != typed {
                 return;
@@ -4057,7 +4186,7 @@ impl Window {
                 Ok(file) if file.is_dir() => window.navigate(&location),
                 Ok(_) => window.open_known(&location, false, Destination::CurrentTab, false),
                 Err(err) => {
-                    window.notify_error(&format!("Could not open {}: {err}", location.display()));
+                    window.report_unopened(&location, &err);
                     false
                 }
             };

@@ -5,6 +5,7 @@
 //! on a worker thread. The functions in `blocking` are for code already on a worker thread.
 
 mod cache;
+mod gvfs;
 mod gio_info;
 mod local;
 mod location;
@@ -18,6 +19,7 @@ use std::sync::{Arc, LazyLock, RwLock};
 
 use gtk::gio;
 
+pub use gvfs::mount;
 pub use local::LocalProvider;
 pub use location::{Location, LOCAL_SCHEME};
 pub use provider::{
@@ -54,6 +56,10 @@ struct Registry {
 static REGISTRY: LazyLock<RwLock<Registry>> = LazyLock::new(|| {
     let mut registry = Registry::default();
     registry.providers.insert(LOCAL_SCHEME.to_owned(), Arc::new(LocalProvider));
+    let gvfs: Arc<dyn Provider> = Arc::new(gvfs::GioProvider);
+    for scheme in gvfs::schemes() {
+        registry.providers.insert(scheme, gvfs.clone());
+    }
     RwLock::new(registry)
 });
 
