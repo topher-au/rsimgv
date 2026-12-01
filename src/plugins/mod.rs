@@ -1,7 +1,7 @@
 //! The plugin manager: discovery, Python loading, contributions, events, panels and hot reload.
 //!
 //! Plugins are trusted extensions. The Python backend embeds CPython through PyO3 and builds widgets through
-//! PyGObject; see `PLUGINS_PYTHON.md` for the design.
+//! PyGObject; see `docs/PLUGINS.md`.
 
 mod manifest;
 

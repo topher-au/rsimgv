@@ -900,6 +900,11 @@ fn is_media(entry: &FileEntry) -> bool {
         .is_some_and(|kind| kind.starts_with("image/") || kind.starts_with("video/"))
 }
 
+/// Whether `entry` is a file that opens as a folder, such as an archive a plugin reads.
+fn opens_as_folder(entry: &FileEntry) -> bool {
+    !entry.is_dir() && vfs::container_for(entry.location(), Some(&entry.content_type())).is_some()
+}
+
 /// Whether `entry`'s content type starts with `prefix`, such as `image/`.
 fn has_content_type(entry: &FileEntry, prefix: &str) -> bool {
     entry.info().content_type().is_some_and(|kind| kind.starts_with(prefix))
@@ -1242,7 +1247,8 @@ mod imp {
                 };
                 let visibility = view.imp().visibility.get();
                 let visible_when_hidden = visibility.show_hidden || !is_hidden(entry);
-                let visible_when_media = !visibility.media_only || entry.is_dir() || is_media(entry);
+                let visible_when_media =
+                    !visibility.media_only || entry.is_dir() || is_media(entry) || opens_as_folder(entry);
                 let visible_when_listed = !entry.is_dir() || visibility.folders_listed;
                 let visible_when_kind = entry.is_dir()
                     || !((!visibility.show_images && has_content_type(entry, "image/"))
