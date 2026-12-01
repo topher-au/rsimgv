@@ -486,16 +486,17 @@ ZOOM_LABELS = {
     "fill": "Fill the window",
     "original_size": "Original size",
 }
+# Each is an action and the target it chooses.
 ZOOM_ACTIONS = {
-    "in": "image.zoom-in",
-    "out": "image.zoom-out",
-    "fit_window": "image.fit-window",
-    "fit_width": "image.fit-width",
-    "fit_height": "image.fit-height",
-    "fill": "image.fit-fill",
-    "original_size": "image.fit-original",
+    "in": ("zoom.in", "center"),
+    "out": ("zoom.out", "center"),
+    "fit_window": ("image.fit", "window"),
+    "fit_width": ("image.fit", "width"),
+    "fit_height": ("image.fit", "height"),
+    "fill": ("image.fit", "fill"),
+    "original_size": ("image.fit", "original"),
 }
-NAVIGATE_ACTIONS = {"next": "view.next", "previous": "view.previous", "first": "view.first", "last": "view.last"}
+NAVIGATE_ACTIONS = ("next", "previous", "first", "last")
 
 
 def parse_text_tool_calls(text):
@@ -2362,11 +2363,13 @@ class Plugin:
             return 1
 
     @staticmethod
-    def _action(name, value=None):
+    def _action(name, value=None, target=None):
         """Runs one of the application's actions, as a keybinding would."""
         params = {"name": name}
         if value is not None:
             params["value"] = value
+        if target is not None:
+            params["target"] = target
         try:
             rsimgv.host.call("actions.run", params)
         except Exception as exc:
@@ -2417,7 +2420,7 @@ class Plugin:
         if direction not in NAVIGATE_ACTIONS:
             raise ValueError("to must be next, previous, first or last")
         try:
-            self._action(NAVIGATE_ACTIONS[direction])
+            self._action("view.step", target=direction)
         except Exception:
             # The viewer is not open, so move the selection in the folder being browsed instead.
             current = rsimgv.host.call("files.selected").get("index")
@@ -2443,7 +2446,7 @@ class Plugin:
             raise ValueError(f"action must be one of {', '.join(ZOOM_ACTIONS)}")
         steps = self._steps(args) if choice in ("in", "out") else 1
         for _ in range(steps):
-            self._action(ZOOM_ACTIONS[choice])
+            self._action(ZOOM_ACTIONS[choice][0], target=ZOOM_ACTIONS[choice][1])
         note = ZOOM_LABELS[choice] + (f" ×{steps}" if steps > 1 else "")
         return f"Done: {note.lower()}.", note
 
@@ -2453,7 +2456,7 @@ class Plugin:
             raise ValueError("direction must be up, down, left or right")
         steps = self._steps(args)
         for _ in range(steps):
-            self._action(f"image.pan-{direction}")
+            self._action("view.pan", target=direction)
         note = f"Pan {direction}" + (f" ×{steps}" if steps > 1 else "")
         return f"Done: {note.lower()}.", note
 
@@ -2468,7 +2471,7 @@ class Plugin:
         direction = args.get("direction")
         if direction not in ("horizontal", "vertical"):
             raise ValueError("direction must be horizontal or vertical")
-        self._action(f"view.flip-{direction}")
+        self._action("view.flip", target=direction)
         return f"Flipped {direction}ly.", f"Flip {direction}"
 
     def _tool_playback(self, request, args):

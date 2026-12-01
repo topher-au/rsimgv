@@ -12,8 +12,6 @@ use gtk::glib;
 
 use super::media_viewer::{MAX_VOLUME, VOLUME_STEP};
 
-/// How far a rewind or fast forward moves, in microseconds.
-pub const SEEK_STEP: i64 = 5_000_000;
 /// Microseconds in a second, the unit that media timestamps and durations use.
 const MICROS: f64 = 1_000_000.0;
 /// How long the position slider is left where the user put it after a seek, so a position that has not caught up with the seek
@@ -552,6 +550,7 @@ mod tests {
 
     #[test]
     fn seeks_stay_within_the_media() {
+        const SEEK_STEP: i64 = 5_000_000;
         assert_eq!(seek_target(5_000_000, -SEEK_STEP, 60_000_000), 0);
         assert_eq!(seek_target(55_000_000, SEEK_STEP, 60_000_000), 60_000_000);
         // An unknown duration does not stop a seek forward.

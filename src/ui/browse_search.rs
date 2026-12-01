@@ -86,4 +86,10 @@ impl BrowseSearch {
     pub fn toggle(&self) {
         self.bar.set_search_mode(!self.bar.is_search_mode());
     }
+
+    /// Shows the bar if it is hidden, and moves the focus to its field.
+    pub fn focus(&self) {
+        self.bar.set_search_mode(true);
+        self.entry.grab_focus();
+    }
 }
