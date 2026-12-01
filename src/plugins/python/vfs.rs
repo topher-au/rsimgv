@@ -1,0 +1,626 @@
+//! Filesystems written in Python: the adapter that serves a scheme with a plugin's object, and the `rsimgv.vfs`
+//! module a plugin reads other locations through.
+//!
+//! The app calls a filesystem's methods from several threads, but one at a time: each filesystem has a lock, taken
+//! with the interpreter released, which a thread that already holds it passes straight through, so a filesystem may
+//! open a file of its own scheme (an archive inside an archive) from within a call.
+
+use std::cell::RefCell;
+use std::io::{Read, Seek, SeekFrom};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::ThreadId;
+
+use pyo3::exceptions::{
+    PyFileNotFoundError, PyNotImplementedError, PyOSError, PyPermissionError, PyValueError,
+};
+use pyo3::prelude::*;
+use pyo3::types::{PyAny, PyBytes, PyDict, PyModule};
+
+use super::api;
+use crate::vfs::{
+    self, Cancel, Capabilities, Change, ChangeSink, FileKind, Location, Metadata, Provider, ReadSeek, VfsError,
+    WatchGuard,
+};
+
+/// Files given to the app per batch of a listing.
+const BATCH_SIZE: usize = 100;
+
+/// A lock that the thread holding it can take again.
+#[derive(Default)]
+struct Reentrant {
+    holder: Mutex<Option<(ThreadId, usize)>>,
+    released: Condvar,
+}
+
+struct Held<'a>(&'a Reentrant);
+
+impl Reentrant {
+    fn lock(&self) -> Held<'_> {
+        let me = std::thread::current().id();
+        let mut holder = self.holder.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        loop {
+            match &mut *holder {
+                None => {
+                    *holder = Some((me, 1));
+                    return Held(self);
+                }
+                Some((thread, depth)) if *thread == me => {
+                    *depth += 1;
+                    return Held(self);
+                }
+                Some(_) => holder = self.released.wait(holder).unwrap_or_else(|poisoned| poisoned.into_inner()),
+            }
+        }
+    }
+}
+
+impl Drop for Held<'_> {
+    fn drop(&mut self) {
+        let mut holder = self.0.holder.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some((_, depth)) = &mut *holder {
+            *depth -= 1;
+            if *depth == 0 {
+                *holder = None;
+                self.0.released.notify_one();
+            }
+        }
+    }
+}
+
+/// What a filesystem and the files it has open share.
+struct Shared {
+    plugin: String,
+    generation: u64,
+    lock: Reentrant,
+    /// Set when the plugin is stopped, after which nothing more of it is called.
+    retired: AtomicBool,
+}
+
+impl Shared {
+    /// Runs `call` with the interpreter, the filesystem's lock, and the plugin as the one calls to `rsimgv` belong to.
+    fn call<T>(&self, call: impl FnOnce(Python<'_>) -> PyResult<T>) -> Result<T, VfsError> {
+        Python::attach(|py| {
+            // Waiting for the lock with the interpreter held would stop the thread that holds the lock.
+            let _held = py.detach(|| self.lock.lock());
+            if self.retired.load(Ordering::SeqCst) {
+                return Err(VfsError::Unavailable(format!("The plugin {} has been stopped", self.plugin)));
+            }
+            api::with_context(&self.plugin, self.generation, || call(py)).map_err(|err| vfs_error(py, &err))
+        })
+    }
+}
+
+/// The failure a Python exception stands for. One that is not an ordinary answer about a file is printed in full.
+fn vfs_error(py: Python<'_>, err: &PyErr) -> VfsError {
+    if err.is_instance_of::<PyFileNotFoundError>(py) {
+        VfsError::NotFound
+    } else if err.is_instance_of::<PyPermissionError>(py) {
+        VfsError::PermissionDenied
+    } else if err.is_instance_of::<PyNotImplementedError>(py) {
+        VfsError::Unsupported
+    } else {
+        err.print(py);
+        VfsError::Other(err.to_string())
+    }
+}
+
+/// A plugin's object serving one scheme.
+pub struct PythonProvider {
+    shared: Arc<Shared>,
+    object: Py<PyAny>,
+    capabilities: Capabilities,
+    /// Whether the filesystem can name paths, so one that cannot is never waited for to say so.
+    has_local_paths: bool,
+}
+
+impl PythonProvider {
+    /// The provider that calls `object`, which must have `list`, `stat` and `open`.
+    pub fn new(py: Python<'_>, plugin: &str, generation: u64, object: Py<PyAny>) -> PyResult<Self> {
+        let bound = object.bind(py);
+        for method in ["list", "stat", "open"] {
+            if !bound.hasattr(method)? {
+                return Err(PyValueError::new_err(format!("the filesystem has no {method} method")));
+            }
+        }
+        let capabilities = Capabilities {
+            watch: bound.hasattr("watch")?,
+            delete: bound.hasattr("delete")?,
+            set_mode: bound.hasattr("set_mode")?,
+        };
+        let shared = Arc::new(Shared {
+            plugin: plugin.to_owned(),
+            generation,
+            lock: Reentrant::default(),
+            retired: AtomicBool::new(false),
+        });
+        let has_local_paths = bound.hasattr("local_path")?;
+        Ok(Self { shared, object, capabilities, has_local_paths })
+    }
+
+    /// Stops all further calls, for a plugin that is being unloaded.
+    pub fn retire(&self) {
+        self.shared.retired.store(true, Ordering::SeqCst);
+    }
+
+    /// Calls a method the filesystem may leave out. `None` if it has none by that name.
+    fn optional<T>(
+        &self,
+        method: &str,
+        call: impl FnOnce(&Bound<'_, PyAny>) -> PyResult<T>,
+    ) -> Result<Option<T>, VfsError> {
+        self.shared.call(|py| {
+            let object = self.object.bind(py);
+            if !object.hasattr(method)? {
+                return Ok(None);
+            }
+            call(object).map(Some)
+        })
+    }
+}
+
+/// The value of `key` in the dictionary `file`, if it has one that is not `None`.
+fn field<'py, T>(file: &Bound<'py, PyDict>, key: &str) -> PyResult<Option<T>>
+where
+    T: for<'a> FromPyObject<'a, 'py>,
+{
+    match file.get_item(key)? {
+        Some(value) if !value.is_none() => value
+            .extract::<T>()
+            .map(Some)
+            .map_err(|_| PyValueError::new_err(format!("the file's {key:?} is of the wrong type"))),
+        _ => Ok(None),
+    }
+}
+
+/// What a filesystem says of a file. `name` is used when it does not name the file, as `stat` need not.
+fn metadata(file: &Bound<'_, PyAny>, name: Option<std::ffi::OsString>) -> PyResult<Metadata> {
+    let file = file.cast::<PyDict>().map_err(|_| PyValueError::new_err("a file must be described by a dictionary"))?;
+    let name = match field::<String>(file, "name")? {
+        Some(name) => name.into(),
+        None => name.ok_or_else(|| PyValueError::new_err("a listed file needs a name"))?,
+    };
+    let text = name.to_string_lossy().into_owned();
+    // A name with a slash would lead somewhere other than the folder being listed.
+    if text.contains('/') || text == ".." || text == "." {
+        return Err(PyValueError::new_err(format!("{text:?} cannot be a file's name")));
+    }
+    let is_symlink = field::<bool>(file, "is_symlink")?.unwrap_or(false);
+    let kind = if field::<bool>(file, "is_dir")?.unwrap_or(false) { FileKind::Directory } else { FileKind::File };
+    // Times may be given as whole or fractional seconds.
+    let time = |key: &str| field::<f64>(file, key).map(|time| time.map(|seconds| seconds as i64));
+    Ok(Metadata {
+        display_name: field(file, "display_name")?.unwrap_or_else(|| text.clone()),
+        hidden: field(file, "hidden")?.unwrap_or_else(|| text.starts_with('.')),
+        name,
+        kind,
+        is_symlink,
+        size: field(file, "size")?.unwrap_or(0),
+        modified: time("modified")?,
+        accessed: time("accessed")?,
+        created: time("created")?,
+        content_type: field(file, "content_type")?,
+        icon_names: Vec::new(),
+        mode: field::<u32>(file, "mode")?.map(|mode| mode & 0o7777),
+        owner: field(file, "owner")?,
+        group: field(file, "group")?,
+        group_id: None,
+        symlink_target: field(file, "symlink_target")?,
+    })
+}
+
+impl Provider for PythonProvider {
+    fn capabilities(&self) -> Capabilities {
+        self.capabilities
+    }
+
+    fn list(&self, dir: &Location, cancel: &Cancel, batch: &mut dyn FnMut(Vec<Metadata>)) -> Result<(), VfsError> {
+        use gtk::gio::prelude::CancellableExt;
+
+        self.shared.call(|py| {
+            let files = self.object.bind(py).call_method1("list", (dir.uri(),))?;
+            let mut pending = Vec::new();
+            for file in files.try_iter()? {
+                if cancel.is_cancelled() {
+                    return Ok(());
+                }
+                pending.push(metadata(&file?, None)?);
+                if pending.len() == BATCH_SIZE {
+                    batch(std::mem::take(&mut pending));
+                }
+            }
+            if !pending.is_empty() {
+                batch(pending);
+            }
+            Ok(())
+        })
+    }
+
+    fn stat(&self, location: &Location) -> Result<Metadata, VfsError> {
+        self.shared.call(|py| {
+            let file = self.object.bind(py).call_method1("stat", (location.uri(),))?;
+            // A root has no name of its own.
+            metadata(&file, Some(location.file_name().unwrap_or_default()))
+        })
+    }
+
+    fn open(&self, location: &Location) -> Result<Box<dyn ReadSeek>, VfsError> {
+        let file = self.shared.call(|py| Ok(self.object.bind(py).call_method1("open", (location.uri(),))?.unbind()))?;
+        Ok(Box::new(PythonFile { shared: self.shared.clone(), file }))
+    }
+
+    fn local_path(&self, location: &Location) -> Option<PathBuf> {
+        if !self.has_local_paths {
+            return None;
+        }
+        self.optional("local_path", |object| {
+            object.call_method1("local_path", (location.uri(),))?.extract::<Option<PathBuf>>().map_err(PyErr::from)
+        })
+        .ok()
+        .flatten()
+        .flatten()
+    }
+
+    fn delete(&self, location: &Location) -> Result<(), VfsError> {
+        self.optional("delete", |object| object.call_method1("delete", (location.uri(),)).map(|_| ()))?
+            .ok_or(VfsError::Unsupported)
+    }
+
+    fn set_mode(&self, location: &Location, mode: u32) -> Result<(), VfsError> {
+        self.optional("set_mode", |object| object.call_method1("set_mode", (location.uri(), mode)).map(|_| ()))?
+            .ok_or(VfsError::Unsupported)
+    }
+
+    fn free_space(&self, location: &Location) -> Option<u64> {
+        self.optional("free_space", |object| {
+            object.call_method1("free_space", (location.uri(),))?.extract::<Option<u64>>().map_err(PyErr::from)
+        })
+        .ok()
+        .flatten()
+        .flatten()
+    }
+
+    fn watch(&self, dir: &Location, sink: ChangeSink) -> Option<WatchGuard> {
+        if !self.capabilities.watch {
+            return None;
+        }
+        self.shared.call(|py| self.object.bind(py).call_method1("watch", (dir.uri(),)).map(|_| ())).ok()?;
+        static WATCHES: AtomicU64 = AtomicU64::new(0);
+        let id = WATCHES.fetch_add(1, Ordering::Relaxed);
+        SINKS.with(|sinks| sinks.borrow_mut().push((id, dir.clone(), sink)));
+        let (shared, object, dir) = (self.shared.clone(), Python::attach(|py| self.object.clone_ref(py)), dir.clone());
+        Some(Box::new(Watching { id, shared, object, dir }))
+    }
+}
+
+/// A watch a plugin's filesystem was asked for, ended when this is dropped.
+struct Watching {
+    id: u64,
+    shared: Arc<Shared>,
+    object: Py<PyAny>,
+    dir: Location,
+}
+
+impl Drop for Watching {
+    fn drop(&mut self) {
+        SINKS.with(|sinks| sinks.borrow_mut().retain(|(id, _, _)| *id != self.id));
+        // A stopped plugin has nothing left to be told.
+        let _ = self.shared.call(|py| {
+            let object = self.object.bind(py);
+            if object.hasattr("unwatch")? {
+                object.call_method1("unwatch", (self.dir.uri(),))?;
+            }
+            Ok(())
+        });
+    }
+}
+
+thread_local! {
+    /// Where the changes of each watched folder are reported, on the main thread.
+    static SINKS: RefCell<Vec<(u64, Location, ChangeSink)>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Changes plugins have reported from any thread, waiting for the main thread.
+static NOTIFIED: Mutex<Vec<Change>> = Mutex::new(Vec::new());
+
+/// Gives the changes plugins have reported to the watches they concern. For the main thread.
+pub fn deliver_changes() {
+    let changes = std::mem::take(&mut *NOTIFIED.lock().unwrap_or_else(|poisoned| poisoned.into_inner()));
+    for change in changes {
+        let subject = match &change {
+            Change::Added(location) | Change::Changed(location) | Change::Removed(location) => location,
+            Change::Unmounted(location) => location,
+            Change::Moved { from, .. } => from,
+        };
+        let folder = subject.parent();
+        let sinks: Vec<ChangeSink> = SINKS.with(|sinks| {
+            sinks
+                .borrow()
+                .iter()
+                .filter(|(_, dir, _)| dir == subject || Some(dir) == folder.as_ref())
+                .map(|(_, _, sink)| sink.clone())
+                .collect()
+        });
+        // Every watch reports to the same queue, so one report of a change is enough.
+        if let Some(sink) = sinks.first() {
+            sink(change);
+        }
+    }
+}
+
+/// A file a plugin's filesystem has opened.
+struct PythonFile {
+    shared: Arc<Shared>,
+    file: Py<PyAny>,
+}
+
+impl Read for PythonFile {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        self.shared
+            .call(|py| {
+                let data = self.file.bind(py).call_method1("read", (buffer.len(),))?;
+                let data = data.cast::<PyBytes>().map_err(|_| PyValueError::new_err("read must return bytes"))?;
+                let data = data.as_bytes();
+                let count = data.len().min(buffer.len());
+                buffer[..count].copy_from_slice(&data[..count]);
+                Ok(count)
+            })
+            .map_err(std::io::Error::other)
+    }
+}
+
+impl Seek for PythonFile {
+    fn seek(&mut self, to: SeekFrom) -> std::io::Result<u64> {
+        let (offset, whence) = match to {
+            SeekFrom::Start(offset) => (i64::try_from(offset).map_err(std::io::Error::other)?, 0),
+            SeekFrom::Current(offset) => (offset, 1),
+            SeekFrom::End(offset) => (offset, 2),
+        };
+        self.shared
+            .call(|py| {
+                let file = self.file.bind(py);
+                file.call_method1("seek", (offset, whence))?;
+                file.call_method0("tell")?.extract::<u64>()
+            })
+            .map_err(std::io::Error::other)
+    }
+}
+
+impl Drop for PythonFile {
+    fn drop(&mut self) {
+        let _ = self.shared.call(|py| {
+            let file = self.file.bind(py);
+            if file.hasattr("close")? {
+                file.call_method0("close")?;
+            }
+            Ok(())
+        });
+    }
+}
+
+/// A file of any location, as `rsimgv.vfs.open` gives it to a plugin.
+#[pyclass]
+struct VfsFile {
+    file: Mutex<Option<Box<dyn ReadSeek>>>,
+}
+
+impl VfsFile {
+    /// Runs `work` on the open file with the interpreter released, since reading may take a while.
+    fn with<T: Send>(
+        &self,
+        py: Python<'_>,
+        work: impl FnOnce(&mut Box<dyn ReadSeek>) -> std::io::Result<T> + Send,
+    ) -> PyResult<T> {
+        py.detach(|| {
+            let mut file = self.file.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            match file.as_mut() {
+                Some(file) => work(file).map_err(|err| PyOSError::new_err(err.to_string())),
+                None => Err(PyValueError::new_err("the file is closed")),
+            }
+        })
+    }
+}
+
+#[pymethods]
+impl VfsFile {
+    #[pyo3(signature = (size=-1))]
+    fn read<'py>(&self, py: Python<'py>, size: i64) -> PyResult<Bound<'py, PyBytes>> {
+        let data = self.with(py, move |file| {
+            let mut data = Vec::new();
+            match u64::try_from(size) {
+                Ok(size) => file.take(size).read_to_end(&mut data)?,
+                Err(_) => file.read_to_end(&mut data)?,
+            };
+            Ok(data)
+        })?;
+        Ok(PyBytes::new(py, &data))
+    }
+
+    #[pyo3(signature = (offset, whence=0))]
+    fn seek(&self, py: Python<'_>, offset: i64, whence: u8) -> PyResult<u64> {
+        let to = match whence {
+            0 => SeekFrom::Start(u64::try_from(offset).map_err(|_| PyValueError::new_err("negative seek position"))?),
+            1 => SeekFrom::Current(offset),
+            2 => SeekFrom::End(offset),
+            _ => return Err(PyValueError::new_err("whence must be 0, 1 or 2")),
+        };
+        self.with(py, move |file| file.seek(to))
+    }
+
+    fn tell(&self, py: Python<'_>) -> PyResult<u64> {
+        self.with(py, |file| file.stream_position())
+    }
+
+    fn readable(&self) -> bool {
+        true
+    }
+
+    fn seekable(&self) -> bool {
+        true
+    }
+
+    fn close(&self, py: Python<'_>) {
+        py.detach(|| {
+            self.file.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).take();
+        });
+    }
+
+    fn __enter__(slf: Py<Self>) -> Py<Self> {
+        slf
+    }
+
+    #[pyo3(signature = (*_exception))]
+    fn __exit__(&self, py: Python<'_>, _exception: &Bound<'_, pyo3::types::PyTuple>) {
+        self.close(py);
+    }
+}
+
+fn location(uri: &str) -> PyResult<Location> {
+    Location::parse(uri).ok_or_else(|| PyValueError::new_err(format!("{uri:?} is not a location")))
+}
+
+fn os_error(err: VfsError) -> PyErr {
+    match err {
+        VfsError::NotFound => PyFileNotFoundError::new_err(err.to_string()),
+        VfsError::PermissionDenied => PyPermissionError::new_err(err.to_string()),
+        other => PyOSError::new_err(other.to_string()),
+    }
+}
+
+/// Opens the file at any location for reading, such as the archive a container's filesystem reads from.
+#[pyfunction]
+fn open(py: Python<'_>, uri: &str) -> PyResult<VfsFile> {
+    let location = location(uri)?;
+    let file = py.detach(|| vfs::blocking::open(&location)).map_err(os_error)?;
+    Ok(VfsFile { file: Mutex::new(Some(file)) })
+}
+
+/// What the file at any location is, as a dictionary like those a filesystem gives.
+#[pyfunction]
+fn stat<'py>(py: Python<'py>, uri: &str) -> PyResult<Bound<'py, PyDict>> {
+    let location = location(uri)?;
+    let file = py.detach(|| vfs::blocking::stat(&location)).map_err(os_error)?;
+    let result = PyDict::new(py);
+    result.set_item("name", file.name.to_string_lossy())?;
+    result.set_item("is_dir", file.is_dir())?;
+    result.set_item("size", file.size)?;
+    result.set_item("modified", file.modified)?;
+    Ok(result)
+}
+
+/// The URI of a container and the path inside it that a URI names.
+#[pyfunction]
+fn split(uri: &str) -> PyResult<(String, String)> {
+    location(uri)?
+        .split_container()
+        .map(|(outer, inner)| (outer.uri().to_owned(), inner))
+        .ok_or_else(|| PyValueError::new_err(format!("{uri:?} is not inside a container")))
+}
+
+/// Reports a change to a file of a watched folder. `kind` is `added`, `changed`, `removed`, `moved` (which needs `to`)
+/// or `unmounted`. Safe to call from any thread.
+#[pyfunction]
+#[pyo3(signature = (uri, kind, to=None))]
+fn notify(uri: &str, kind: &str, to: Option<&str>) -> PyResult<()> {
+    let subject = location(uri)?;
+    let change = match kind {
+        "added" => Change::Added(subject),
+        "changed" => Change::Changed(subject),
+        "removed" => Change::Removed(subject),
+        "unmounted" => Change::Unmounted(subject),
+        "moved" => {
+            let to = to.ok_or_else(|| PyValueError::new_err("a move needs the new location"))?;
+            Change::Moved { from: subject, to: location(to)? }
+        }
+        _ => return Err(PyValueError::new_err(format!("no kind of change named {kind:?}"))),
+    };
+    NOTIFIED.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).push(change);
+    Ok(())
+}
+
+/// The `rsimgv.vfs` module.
+pub fn module(py: Python<'_>) -> PyResult<Bound<'_, PyModule>> {
+    let module = PyModule::new(py, "rsimgv.vfs")?;
+    module.add_class::<VfsFile>()?;
+    module.add_function(wrap_pyfunction!(open, &module)?)?;
+    module.add_function(wrap_pyfunction!(stat, &module)?)?;
+    module.add_function(wrap_pyfunction!(split, &module)?)?;
+    module.add_function(wrap_pyfunction!(notify, &module)?)?;
+    Ok(module)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A filesystem of one folder holding one file, written in Python.
+    const FILESYSTEM: &std::ffi::CStr = c"
+import io
+
+class Memory:
+    def list(self, uri):
+        yield {'name': 'a.txt', 'size': 5, 'modified': 12.5}
+        yield {'name': 'sub', 'is_dir': True}
+
+    def stat(self, uri):
+        if uri.endswith('missing'):
+            raise FileNotFoundError(uri)
+        if uri.endswith('locked'):
+            raise PermissionError(uri)
+        return {'size': 5}
+
+    def open(self, uri):
+        return io.BytesIO(b'hello')
+";
+
+    fn provider() -> PythonProvider {
+        Python::attach(|py| {
+            let module = PyModule::from_code(py, FILESYSTEM, c"memory.py", c"memory_filesystem").unwrap();
+            let object = module.getattr("Memory").unwrap().call0().unwrap().unbind();
+            PythonProvider::new(py, "test.memory", 1, object).unwrap()
+        })
+    }
+
+    #[test]
+    fn a_python_filesystem_lists_reads_and_says_why_it_cannot() {
+        let provider = provider();
+        let root = Location::from_uri("memory:///").unwrap();
+        let mut listed = Vec::new();
+        provider.list(&root, &Cancel::new(), &mut |batch| listed.extend(batch)).unwrap();
+        assert_eq!(listed.len(), 2);
+        assert_eq!((listed[0].display_name.as_str(), listed[0].size, listed[0].modified), ("a.txt", 5, Some(12)));
+        assert!(listed[1].is_dir());
+
+        let file = root.join("a.txt");
+        assert_eq!(provider.stat(&file).unwrap().name, "a.txt");
+        assert_eq!(provider.stat(&root.join("missing")), Err(VfsError::NotFound));
+        assert_eq!(provider.stat(&root.join("locked")), Err(VfsError::PermissionDenied));
+
+        let mut open = provider.open(&file).unwrap();
+        open.seek(SeekFrom::Start(1)).unwrap();
+        let mut text = String::new();
+        open.read_to_string(&mut text).unwrap();
+        assert_eq!(text, "ello");
+
+        assert_eq!(provider.capabilities(), Capabilities::default());
+        assert_eq!(provider.delete(&file), Err(VfsError::Unsupported));
+        provider.retire();
+        assert!(matches!(provider.stat(&file), Err(VfsError::Unavailable(_))));
+    }
+
+    #[test]
+    fn the_lock_can_be_taken_again_by_its_holder_only() {
+        let lock = Arc::new(Reentrant::default());
+        let first = lock.lock();
+        let second = lock.lock();
+        let other = {
+            let lock = lock.clone();
+            std::thread::spawn(move || drop(lock.lock()))
+        };
+        drop(second);
+        assert!(!other.is_finished());
+        drop(first);
+        other.join().unwrap();
+    }
+}

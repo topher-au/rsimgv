@@ -12,6 +12,7 @@ use super::manifest::Manifest;
 use super::bridge;
 
 mod api;
+pub mod vfs;
 
 pub struct PythonPlugin {
     pub generation: u64,
@@ -104,6 +105,25 @@ pub fn purge(module_name: &str) {
         let _ = remove_modules(py, module_name);
         let _ = py.import("gc").and_then(|gc| gc.call_method0("collect"));
     });
+}
+
+/// The provider that serves `scheme` with what the plugin's `create_filesystem(scheme)` returns.
+pub fn create_filesystem(
+    instance: &Py<PyAny>,
+    plugin: &str,
+    generation: u64,
+    scheme: &str,
+) -> Result<vfs::PythonProvider, String> {
+    Python::attach(|py| {
+        api::with_context(plugin, generation, || {
+            let object = instance.bind(py).call_method1("create_filesystem", (scheme,))?.unbind();
+            vfs::PythonProvider::new(py, plugin, generation, object)
+        })
+        .map_err(|err: PyErr| {
+            err.print(py);
+            err.to_string()
+        })
+    })
 }
 
 pub fn deactivate(instance: &Py<PyAny>) -> Result<(), String> {

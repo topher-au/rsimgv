@@ -50,6 +50,9 @@ pub fn install(py: Python<'_>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(notify, &module)?)?;
     module.add_function(wrap_pyfunction!(request_reload, &module)?)?;
     module.add_function(wrap_pyfunction!(action_done, &module)?)?;
+    let filesystems = super::vfs::module(py)?;
+    module.add("vfs", &filesystems)?;
+    modules.set_item("rsimgv.vfs", &filesystems)?;
     modules.set_item("rsimgv", &module)?;
     Ok(())
 }

@@ -25,6 +25,7 @@ use pyo3::prelude::*;
 use crate::keybindings::actions::{self, Scope};
 use crate::settings::Settings;
 use crate::ui::Window;
+use crate::vfs;
 
 pub use manifest::Manifest;
 
@@ -52,6 +53,9 @@ struct Entry {
     error: Option<String>,
     #[cfg(feature = "python")]
     python: Option<python::PythonPlugin>,
+    /// The filesystems the running plugin serves, by scheme.
+    #[cfg(feature = "python")]
+    filesystems: Vec<(String, std::sync::Arc<python::vfs::PythonProvider>)>,
     panels: Vec<Panel>,
     modified: Option<SystemTime>,
     generation: u64,
@@ -178,6 +182,8 @@ pub fn discover(settings: &Settings) {
                 error: None,
                 #[cfg(feature = "python")]
                 python: None,
+                #[cfg(feature = "python")]
+                filesystems: Vec::new(),
                 panels: Vec::new(),
                 modified,
                 generation: 1,
@@ -186,7 +192,115 @@ pub fn discover(settings: &Settings) {
     }
 
     MANAGER.with(|manager| manager.borrow_mut().entries = found);
+    for index in 0..MANAGER.with(|manager| manager.borrow().entries.len()) {
+        offer_filesystems(index);
+    }
+    vfs::set_loader(load_filesystem);
     collect_menu_items();
+}
+
+/// Tells the virtual filesystem what the plugin at `index` provides. Its schemes are known whether or not it is
+/// enabled, so a location of a disabled plugin can say why it cannot be opened; only an enabled one offers to open
+/// files as folders or lists places in the sidebar.
+fn offer_filesystems(index: usize) {
+    let (enabled, filesystems) = MANAGER.with(|manager| {
+        let manager = manager.borrow();
+        let entry = &manager.entries[index];
+        (entry.enabled, entry.manifest.contributes.filesystems.clone())
+    });
+    for filesystem in filesystems {
+        let scheme = filesystem.scheme;
+        vfs::declare(&scheme);
+        let claim = filesystem.containers.filter(|_| enabled).map(|containers| vfs::ContainerClaim {
+            scheme: scheme.clone(),
+            extensions: containers.extensions,
+            content_types: containers.content_types,
+        });
+        let mounts = filesystem
+            .mounts
+            .into_iter()
+            .filter(|_| enabled)
+            .filter_map(|mount| {
+                let root = vfs::Location::from_uri(&mount.root)?;
+                Some(vfs::Mount { label: mount.label, root, icon: mount.icon })
+            })
+            .collect();
+        vfs::offer(&scheme, claim, mounts);
+    }
+}
+
+/// Starts the plugin that provides `scheme`, for the first location of it that is wanted.
+fn load_filesystem(scheme: &str) -> Result<(), vfs::VfsError> {
+    let provider = MANAGER.with(|manager| {
+        manager.borrow().entries.iter().enumerate().find_map(|(index, entry)| {
+            entry.manifest.contributes.filesystems.iter().any(|filesystem| filesystem.scheme == scheme).then(|| {
+                #[cfg(feature = "python")]
+                let running = entry.python.is_some();
+                #[cfg(not(feature = "python"))]
+                let running = false;
+                (index, entry.manifest.name.clone(), entry.enabled, running)
+            })
+        })
+    });
+    // A scheme no plugin names is reported by whoever asked.
+    let Some((index, name, enabled, running)) = provider else { return Ok(()) };
+    if !enabled {
+        return Err(vfs::VfsError::Unavailable(format!(
+            "{scheme}: locations are provided by the plugin {name}, which is disabled"
+        )));
+    }
+    // A plugin asking for its own scheme while it starts cannot be started again.
+    thread_local! {
+        static STARTING: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
+    }
+    if !running && !STARTING.with(|starting| starting.borrow().contains(&index)) {
+        STARTING.with(|starting| starting.borrow_mut().push(index));
+        load_entry(index);
+        STARTING.with(|starting| starting.borrow_mut().retain(|other| *other != index));
+    }
+    match MANAGER.with(|manager| manager.borrow().entries[index].error.clone()) {
+        Some(error) => Err(vfs::VfsError::Unavailable(format!("The plugin {name} failed: {error}"))),
+        None => Ok(()),
+    }
+}
+
+/// Makes the providers of the running plugin at `index` and registers them.
+#[cfg(feature = "python")]
+fn start_filesystems(index: usize) {
+    let running = MANAGER.with(|manager| {
+        let manager = manager.borrow();
+        let entry = &manager.entries[index];
+        let schemes: Vec<String> =
+            entry.manifest.contributes.filesystems.iter().map(|filesystem| filesystem.scheme.clone()).collect();
+        entry.python.as_ref().map(|plugin| {
+            (clone_py(&plugin.instance), entry.manifest.id.clone(), plugin.generation, schemes)
+        })
+    });
+    let Some((instance, id, generation, schemes)) = running else { return };
+    for scheme in schemes {
+        // The plugin is called with the manager free, since it may call back into the app.
+        match python::create_filesystem(&instance, &id, generation, &scheme) {
+            Ok(provider) => {
+                let provider = std::sync::Arc::new(provider);
+                vfs::register(&scheme, provider.clone());
+                MANAGER.with(|manager| manager.borrow_mut().entries[index].filesystems.push((scheme, provider)));
+            }
+            Err(err) => {
+                eprintln!("rsimgv: plugin {id}: filesystem {scheme}: {err}");
+                MANAGER.with(|manager| manager.borrow_mut().entries[index].error = Some(err));
+            }
+        }
+    }
+}
+
+/// Takes the providers of the plugin at `index` away, so nothing more of it is called.
+#[cfg(feature = "python")]
+fn stop_filesystems(index: usize) {
+    let filesystems = MANAGER.with(|manager| std::mem::take(&mut manager.borrow_mut().entries[index].filesystems));
+    for (scheme, provider) in filesystems {
+        provider.retire();
+        vfs::unregister(&scheme);
+    }
 }
 
 /// The plugin directories below `root`: `root` itself when it holds a manifest, and each child that does.
@@ -275,6 +389,7 @@ fn load_entry(index: usize) {
                         }
                     }
                 });
+                start_filesystems(index);
             }
             #[cfg(not(feature = "python"))]
             MANAGER.with(|manager| {
@@ -748,6 +863,7 @@ fn reload_one(id: &str) -> Result<(), String> {
     })?;
 
     unload_entry(index);
+    withdraw_filesystems(index);
 
     MANAGER.with(|manager| {
         let mut manager = manager.borrow_mut();
@@ -755,12 +871,14 @@ fn reload_one(id: &str) -> Result<(), String> {
         manager.entries[index].modified = modified_time(&dir);
         manager.entries[index].generation = manager.entries[index].generation.saturating_add(1);
     });
+    offer_filesystems(index);
     load_entry(index);
     collect_menu_items();
 
     for window in open_windows() {
         build_panels(&window);
         build_menu(&window);
+        window.refresh_locations();
     }
     Ok(())
 }
@@ -798,6 +916,7 @@ pub fn set_enabled(id: &str, enabled: bool, settings: &Settings) -> Result<(), S
         unload_entry(index);
         MANAGER.with(|manager| manager.borrow_mut().entries[index].error = None);
     }
+    offer_filesystems(index);
     collect_menu_items();
 
     for window in open_windows() {
@@ -805,8 +924,19 @@ pub fn set_enabled(id: &str, enabled: bool, settings: &Settings) -> Result<(), S
             add_panels(&window, Some(index));
         }
         build_menu(&window);
+        window.refresh_locations();
     }
     Ok(())
+}
+
+/// Takes back what the manifest of the plugin at `index` offers, before it gets another.
+fn withdraw_filesystems(index: usize) {
+    let schemes: Vec<String> = MANAGER.with(|manager| {
+        manager.borrow().entries[index].manifest.contributes.filesystems.iter().map(|f| f.scheme.clone()).collect()
+    });
+    for scheme in schemes {
+        vfs::offer(&scheme, None, Vec::new());
+    }
 }
 
 /// Stops a plugin's Python code and removes what it has put in the windows. The manifest and the actions it
@@ -823,6 +953,7 @@ fn unload_entry(index: usize) {
                 entry.python.as_ref().map(|plugin| plugin.module_name.clone()),
             )
         });
+        stop_filesystems(index);
         if let Some(instance) = instance {
             if let Err(err) = python::deactivate(&instance) {
                 eprintln!("rsimgv: plugin {id}: {err}");
@@ -887,6 +1018,7 @@ fn start_event_pump() {
             for callback in callbacks {
                 python::run_idle(callback);
             }
+            python::vfs::deliver_changes();
         }
         glib::ControlFlow::Continue
     });
