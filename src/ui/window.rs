@@ -444,7 +444,7 @@ impl Window {
                 if let Some(window) = weak.upgrade() {
                     crate::plugins::queue_event(
                         "viewer.item_changed",
-                        location_event(&path),
+                        location_event(path),
                     );
                     window.update_title();
                     window.refresh_keybinds_overlay();
@@ -716,7 +716,7 @@ impl Window {
                 Reveal::Expand => imp.tree.reveal_path(path),
                 Reveal::SelectOnly => imp.tree.reveal_path_selecting_only(path),
             }
-            crate::plugins::queue_event("folder.navigated", location_event(&path));
+            crate::plugins::queue_event("folder.navigated", location_event(path));
             return true;
         }
 
@@ -728,7 +728,7 @@ impl Window {
             Reveal::SelectOnly => imp.tree.reveal_path_selecting_only(path),
         }
         imp.updating.set(false);
-        crate::plugins::queue_event("folder.navigated", location_event(&path));
+        crate::plugins::queue_event("folder.navigated", location_event(path));
         true
     }
 
@@ -4622,17 +4622,17 @@ pub(crate) mod tests {
         window.navigate(&crate::vfs::Location::local(&root.join("alpha")));
         window.open_tab(&crate::vfs::Location::local(&root.join("gamma")));
         assert_eq!(tabs.n_pages(), 2, "a second tab is open");
-        assert_eq!(window.current_path(), (Some(root.join("gamma"))).map(crate::vfs::Location::local), "the new tab shows its folder");
+        assert_eq!(window.current_path(), Some(crate::vfs::Location::local(root.join("gamma"))), "the new tab shows its folder");
 
         tabs.set_selected_page(&first);
-        assert_eq!(window.current_path(), (Some(root.join("alpha"))).map(crate::vfs::Location::local), "the first tab shows its own folder");
-        assert_eq!(window.imp().path_bar.path(), (Some(root.join("alpha"))).map(crate::vfs::Location::local));
-        assert_eq!(window.imp().navigation.location(), (Some(root.join("alpha"))).map(crate::vfs::Location::local), "and its history");
+        assert_eq!(window.current_path(), Some(crate::vfs::Location::local(root.join("alpha"))), "the first tab shows its own folder");
+        assert_eq!(window.imp().path_bar.path(), Some(crate::vfs::Location::local(root.join("alpha"))));
+        assert_eq!(window.imp().navigation.location(), Some(crate::vfs::Location::local(root.join("alpha"))), "and its history");
 
         let second = tabs.nth_page(1);
         tabs.set_selected_page(&second);
-        assert_eq!(window.current_path(), (Some(root.join("gamma"))).map(crate::vfs::Location::local), "the second tab shows its folder again");
-        assert_eq!(window.imp().navigation.location(), (Some(root.join("gamma"))).map(crate::vfs::Location::local));
+        assert_eq!(window.current_path(), Some(crate::vfs::Location::local(root.join("gamma"))), "the second tab shows its folder again");
+        assert_eq!(window.imp().navigation.location(), Some(crate::vfs::Location::local(root.join("gamma"))));
 
         window.destroy();
         let _ = fs::remove_dir_all(&root);
@@ -4673,7 +4673,7 @@ pub(crate) mod tests {
 
         settings.reset("viewer.folder-end");
         viewer.step(true);
-        assert_eq!(window.current_path().as_ref(), (Some(&alpha)).map(crate::vfs::Location::local).as_ref(), "stopping stays in the folder");
+        assert_eq!(window.current_path().as_ref(), Some(crate::vfs::Location::local(&alpha)).as_ref(), "stopping stays in the folder");
         window.destroy();
         let _ = fs::remove_dir_all(&root);
     }
@@ -4707,7 +4707,7 @@ pub(crate) mod tests {
         assert!(window.viewer_is_open(), "the viewer is open before revealing");
         gio::prelude::ActionGroupExt::activate_action(&window, "reveal-path", Some(&alpha.join("one.png").to_string_lossy().to_variant()));
         assert!(!window.viewer_is_open(), "revealing leaves the viewer");
-        assert_eq!(window.current_path().as_ref(), (Some(&alpha)).map(crate::vfs::Location::local).as_ref(), "revealing shows the item's folder");
+        assert_eq!(window.current_path().as_ref(), Some(crate::vfs::Location::local(&alpha)).as_ref(), "revealing shows the item's folder");
         window.destroy();
         let _ = fs::remove_dir_all(&root);
     }
@@ -4817,7 +4817,7 @@ pub(crate) mod tests {
 
         window.step_playlist(true);
         wait_for("the next item", || shows(&gamma.join("one.png")));
-        assert_eq!(window.current_path().as_ref(), (Some(&alpha)).map(crate::vfs::Location::local).as_ref(), "the folder stays");
+        assert_eq!(window.current_path().as_ref(), Some(crate::vfs::Location::local(&alpha)).as_ref(), "the folder stays");
         assert_eq!(browse.selected_name().as_deref(), Some("two.png"), "the selection stays");
         assert_eq!(current(), Some(1));
 
@@ -4834,7 +4834,7 @@ pub(crate) mod tests {
         viewer.step(true);
         wait_for("the viewer's step", || shows(&gamma.join("two.png")) && current() == Some(2));
         viewer.step(true);
-        assert_eq!(window.current_path().as_ref(), (Some(&alpha)).map(crate::vfs::Location::local).as_ref(), "the end of the playlist goes to no other folder");
+        assert_eq!(window.current_path().as_ref(), Some(crate::vfs::Location::local(&alpha)).as_ref(), "the end of the playlist goes to no other folder");
         // The keys go round the ends.
         window.step_playlist(true);
         wait_for("going round the end", || shows(&alpha.join("one.png")));
@@ -5040,43 +5040,43 @@ pub(crate) mod tests {
 
         // Every widget follows one navigation.
         assert!(window.navigate(&crate::vfs::Location::local(&root.join("alpha"))));
-        assert_eq!(window.current_path(), (Some(root.join("alpha"))).map(crate::vfs::Location::local));
-        assert_eq!(imp.path_bar.path(), (Some(root.join("alpha"))).map(crate::vfs::Location::local));
-        assert_eq!(imp.navigation.location(), (Some(root.join("alpha"))).map(crate::vfs::Location::local));
+        assert_eq!(window.current_path(), Some(crate::vfs::Location::local(root.join("alpha"))));
+        assert_eq!(imp.path_bar.path(), Some(crate::vfs::Location::local(root.join("alpha"))));
+        assert_eq!(imp.navigation.location(), Some(crate::vfs::Location::local(root.join("alpha"))));
         wait_for("alpha listed in the browse view", || window.active_browse().is_some_and(|b| b.item_names() == ["beta"]));
 
         // Staying put is fine; a file is refused and changes nothing.
         assert!(window.navigate(&crate::vfs::Location::local(&root.join("alpha"))));
         assert!(!window.navigate(&crate::vfs::Location::local(&root.join("file.txt"))));
-        assert_eq!(window.current_path(), (Some(root.join("alpha"))).map(crate::vfs::Location::local));
+        assert_eq!(window.current_path(), Some(crate::vfs::Location::local(root.join("alpha"))));
 
         // A subfolder entered from the browse list.
         window.active_browse().expect("a browse view").activate(0);
-        assert_eq!(window.current_path(), (Some(root.join("alpha/beta"))).map(crate::vfs::Location::local));
+        assert_eq!(window.current_path(), Some(crate::vfs::Location::local(root.join("alpha/beta"))));
 
         // A breadcrumb click in the path bar.
         segment_button(&imp.path_bar, &root.join("alpha")).emit_clicked();
-        assert_eq!(window.current_path(), (Some(root.join("alpha"))).map(crate::vfs::Location::local));
+        assert_eq!(window.current_path(), Some(crate::vfs::Location::local(root.join("alpha"))));
 
         // The history is now: home, alpha, alpha/beta, alpha. Back twice lands on alpha; forward returns to alpha/beta.
         imp.navigation.back();
-        assert_eq!(window.current_path(), (Some(root.join("alpha/beta"))).map(crate::vfs::Location::local), "back follows the history");
+        assert_eq!(window.current_path(), Some(crate::vfs::Location::local(root.join("alpha/beta"))), "back follows the history");
         imp.navigation.back();
-        assert_eq!(window.current_path(), (Some(root.join("alpha"))).map(crate::vfs::Location::local));
+        assert_eq!(window.current_path(), Some(crate::vfs::Location::local(root.join("alpha"))));
         imp.navigation.forward();
-        assert_eq!(window.current_path(), (Some(root.join("alpha/beta"))).map(crate::vfs::Location::local));
+        assert_eq!(window.current_path(), Some(crate::vfs::Location::local(root.join("alpha/beta"))));
 
         // A typed path, then a typed path that is not a folder (the entry stays marked as an error).
         window.commit_entry(&root.join("gamma").to_string_lossy());
-        assert_eq!(window.current_path(), (Some(root.join("gamma"))).map(crate::vfs::Location::local));
+        assert_eq!(window.current_path(), Some(crate::vfs::Location::local(root.join("gamma"))));
         window.commit_entry(&root.join("missing").to_string_lossy());
         assert!(imp.location_entry.has_css_class("error"));
-        assert_eq!(window.current_path(), (Some(root.join("gamma"))).map(crate::vfs::Location::local));
+        assert_eq!(window.current_path(), Some(crate::vfs::Location::local(root.join("gamma"))));
 
         // A row selected in the tree, once the tree has listed it.
         window.navigate(&crate::vfs::Location::local(&root.join("gamma")));
         wait_for("alpha listed in the tree", || imp.tree.select_path(&crate::vfs::Location::local(&root.join("alpha"))));
-        assert_eq!(window.current_path(), (Some(root.join("alpha"))).map(crate::vfs::Location::local), "tree selection navigates");
+        assert_eq!(window.current_path(), Some(crate::vfs::Location::local(root.join("alpha"))), "tree selection navigates");
 
         // Navigating reveals and selects the folder. Other folders stay expanded unless the setting is on.
         window.navigate(&crate::vfs::Location::local(&root.join("alpha/beta")));
@@ -5088,7 +5088,7 @@ pub(crate) mod tests {
 
         // Picking a folder in the tree selects it without expanding it.
         wait_for("delta listed", || imp.tree.select_path(&crate::vfs::Location::local(&root.join("delta"))));
-        assert_eq!(window.current_path(), (Some(root.join("delta"))).map(crate::vfs::Location::local));
+        assert_eq!(window.current_path(), Some(crate::vfs::Location::local(root.join("delta"))));
         assert!(!imp.tree.is_expanded(&crate::vfs::Location::local(&root.join("delta"))), "a selected folder is not expanded");
 
         imp.tree.set_collapse_on_navigate(true);
@@ -5102,14 +5102,14 @@ pub(crate) mod tests {
         // The header's buttons show and change the tree's root, without changing the folder shown.
         assert!(imp.filesystem_root_button.is_active(), "the tree starts at the filesystem root");
         imp.filesystem_home_button.set_active(true);
-        assert_eq!(imp.tree.root_path(), (Some(glib::home_dir())).map(crate::vfs::Location::local), "the home button roots the tree at the home folder");
+        assert_eq!(imp.tree.root_path(), Some(crate::vfs::Location::local(glib::home_dir())), "the home button roots the tree at the home folder");
         assert!(!imp.filesystem_root_button.is_active());
-        assert_eq!(window.current_path(), (Some(root.join("gamma"))).map(crate::vfs::Location::local), "changing the root is not a navigation");
+        assert_eq!(window.current_path(), Some(crate::vfs::Location::local(root.join("gamma"))), "changing the root is not a navigation");
 
         // A folder outside the root returns the tree to the filesystem root.
         imp.tree.set_root_path(&crate::vfs::Location::local(&root.join("alpha"))).unwrap();
         window.navigate(&crate::vfs::Location::local(&root.join("delta")));
-        assert_eq!(imp.tree.root_path(), (Some(PathBuf::from("/"))).map(crate::vfs::Location::local));
+        assert_eq!(imp.tree.root_path(), Some(crate::vfs::Location::local(PathBuf::from("/"))));
         assert!(imp.filesystem_root_button.is_active(), "the button follows the root");
         wait_for("delta selected in the new root", || imp.tree.selected_path() == Some(crate::vfs::Location::local(root.join("delta"))));
 

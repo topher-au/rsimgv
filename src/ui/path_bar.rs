@@ -306,7 +306,7 @@ fn attach_drop(button: &gtk::Button, path: &Location) {
             let files: Vec<String> = file_list
                 .files()
                 .iter()
-                .filter_map(|file| vfs::from_gio(file))
+                .filter_map(vfs::from_gio)
                 .map(|path| path.to_stored())
                 .collect();
             bar.emit_files_dropped(&path, &files);
