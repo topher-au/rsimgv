@@ -8,12 +8,11 @@
 //! segment. Segments start at the nearest of `/`, the home directory, or a mount point, as in
 //! Nautilus, and root, home and mount segments have an icon and no separator.
 //!
-//! Left out, because this application browses local paths only: the trash, recent, starred,
-//! network, computer, burn and admin-root locations, which Nautilus gets from URI schemes. The
+//! The root of another filesystem starts a path too, and a container, such as an archive, is a segment among the
+//! folders it is in. Nautilus's special starting places (trash, recent and the like) have no segments of their own. The
 //! current-folder menu's contents are supplied by the application through `set_current_view_menu`.
 
 use std::cell::{Cell, RefCell};
-use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -24,6 +23,7 @@ use gtk::glib::prelude::{StaticType, ToVariant};
 use gtk::glib::subclass::Signal;
 use gtk::prelude::*;
 use gtk::subclass::prelude::*;
+use crate::vfs::{self, Location};
 
 /// Hover time before a drag over a segment opens it, in milliseconds (`HOVER_TIMEOUT` in nautilus-dnd.h).
 const HOVER_TIMEOUT_MS: u64 = 500;
@@ -31,6 +31,8 @@ const HOVER_TIMEOUT_MS: u64 = 500;
 const ELLIPSIZE_MINIMUM_CHARS: i32 = 7;
 const ICON_FILESYSTEM: &str = "drive-harddisk-symbolic";
 const ICON_HOME: &str = "user-home-symbolic";
+const ICON_REMOTE: &str = "folder-remote-symbolic";
+const ICON_CONTAINER: &str = "package-x-generic-symbolic";
 
 /// Where a segment asks to open. `Here` is the default, and matches a plain click.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, glib::Enum)]
@@ -54,7 +56,7 @@ enum Kind {
 }
 
 struct Segment {
-    path: PathBuf,
+    path: Location,
     kind: Kind,
     label: String,
     icon: Option<gio::Icon>,
@@ -65,20 +67,20 @@ fn icon_named(name: &str) -> gio::Icon {
 }
 
 /// The mount whose root is exactly `path`, as `nautilus_get_mounted_mount_for_root` finds it.
-fn mount_for(path: &Path) -> Option<gio::Mount> {
+fn mount_for(path: &Location) -> Option<gio::Mount> {
     gio::VolumeMonitor::get()
         .mounts()
         .into_iter()
-        .find(|mount| mount.root().path().as_deref() == Some(path))
+        .find(|mount| vfs::from_gio(&mount.root()).as_ref() == Some(path))
 }
 
 /// The kind of segment `path` starts, if it is one: `/`, the home directory, or a mount point.
-fn start_kind(path: &Path, home: &Path) -> Option<Kind> {
-    if path == Path::new("/") {
+fn start_kind(path: &Location, home: &Location) -> Option<Kind> {
+    if path == &Location::local("/") {
         Some(Kind::Root)
     } else if path == home {
         Some(Kind::Home)
-    } else if mount_for(path).is_some() {
+    } else if mount_for(path).is_some() || (!path.is_local() && path.parent().is_none()) {
         Some(Kind::Mount)
     } else {
         None
@@ -86,12 +88,16 @@ fn start_kind(path: &Path, home: &Path) -> Option<Kind> {
 }
 
 /// The segments for `path`, from the nearest starting segment down to `path` itself.
-fn segments(path: &Path) -> anyhow::Result<Vec<Segment>> {
-    anyhow::ensure!(path.is_absolute(), "{} is not an absolute path", path.display());
-    let home = glib::home_dir();
+fn segments(path: &Location) -> anyhow::Result<Vec<Segment>> {
+    anyhow::ensure!(
+        path.as_local_path().is_none_or(std::path::Path::is_absolute),
+        "{} is not an absolute path",
+        path.display()
+    );
+    let home = Location::local(glib::home_dir());
 
     // Climb from `path` to the nearest starting segment; `/` always qualifies.
-    let chain: Vec<&Path> = path.ancestors().collect();
+    let chain: Vec<Location> = path.ancestors().collect();
     let start = chain
         .iter()
         .position(|candidate| start_kind(candidate, &home).is_some())
@@ -107,7 +113,7 @@ fn segments(path: &Path) -> anyhow::Result<Vec<Segment>> {
                 Some(kind) if is_first => kind,
                 _ => Kind::Normal,
             };
-            let segment_path = candidate.to_path_buf();
+            let segment_path = candidate.clone();
             Ok(match kind {
                 Kind::Root => Segment {
                     path: segment_path,
@@ -123,18 +129,28 @@ fn segments(path: &Path) -> anyhow::Result<Vec<Segment>> {
                 },
                 Kind::Mount => {
                     let mount = mount_for(candidate);
+                    let offered = vfs::mounts().into_iter().find(|offered| offered.root == *candidate);
+                    let label = mount
+                        .as_ref()
+                        .map(|mount| mount.name().to_string())
+                        .or_else(|| offered.map(|offered| offered.label))
+                        .unwrap_or_else(|| candidate.display());
                     Segment {
                         path: segment_path,
                         kind,
-                        label: mount.as_ref().map_or_else(String::new, |m| m.name().to_string()),
-                        icon: mount.map(|m| m.symbolic_icon()),
+                        label,
+                        icon: Some(mount.map_or_else(|| icon_named(ICON_REMOTE), |mount| mount.symbolic_icon())),
                     }
                 }
                 Kind::Normal => Segment {
-                    label: candidate.file_name().unwrap_or_default().to_string_lossy().into_owned(),
+                    label: candidate.name(),
                     path: segment_path,
                     kind,
-                    icon: None,
+                    // The root of a container goes by the container's name, and is marked as what it is.
+                    icon: candidate
+                        .split_container()
+                        .is_some_and(|(_, inner)| inner.is_empty())
+                        .then(|| icon_named(ICON_CONTAINER)),
                 },
             })
         })
@@ -193,8 +209,8 @@ fn build_segment(segment: &Segment, is_current: bool) -> gtk::Box {
 }
 
 /// Left, middle, right and Ctrl-click, as the pathbar's click gesture handles them.
-fn attach_click(button: &gtk::Button, path: &Path, is_current: bool) {
-    let path = path.to_path_buf();
+fn attach_click(button: &gtk::Button, path: &Location, is_current: bool) {
+    let path = path.clone();
     let is_current_flag = is_current;
 
     // Left click without modifiers is the button's `clicked`, handled below.
@@ -242,10 +258,10 @@ fn attach_click(button: &gtk::Button, path: &Path, is_current: bool) {
 }
 
 /// Drops of files onto a segment: hovering opens it after a short delay, and a drop reports the files.
-fn attach_drop(button: &gtk::Button, path: &Path) {
+fn attach_drop(button: &gtk::Button, path: &Location) {
     let target = gtk::DropTarget::new(gdk::FileList::static_type(), gdk::DragAction::COPY);
     let hover_timer: Rc<Cell<Option<glib::SourceId>>> = Rc::new(Cell::new(None));
-    let path = path.to_path_buf();
+    let path = path.clone();
 
     target.connect_enter({
         let hover_timer = hover_timer.clone();
@@ -290,8 +306,8 @@ fn attach_drop(button: &gtk::Button, path: &Path) {
             let files: Vec<String> = file_list
                 .files()
                 .iter()
-                .filter_map(|file| file.path())
-                .map(|path| path.to_string_lossy().into_owned())
+                .filter_map(vfs::from_gio)
+                .map(|path| path.to_stored())
                 .collect();
             bar.emit_files_dropped(&path, &files);
             true
@@ -317,7 +333,7 @@ mod imp {
         pub segments: TemplateChild<gtk::Box>,
         #[template_child]
         pub current_view_menu_button: TemplateChild<gtk::MenuButton>,
-        pub(super) path: RefCell<Option<PathBuf>>,
+        pub(super) path: RefCell<Option<Location>>,
     }
 
     #[glib::object_subclass]
@@ -391,7 +407,7 @@ mod imp {
                     let (Some(bar), Some(path)) = (weak.upgrade(), parameter.and_then(|p| p.get::<String>())) else {
                         return;
                     };
-                    bar.emit_open(Path::new(&path), kind);
+                    bar.emit_open(&Location::from_stored(&path), kind);
                 });
                 actions.add_action(&action);
             }
@@ -424,7 +440,7 @@ impl PathBar {
     }
 
     /// Shows `path`. Fails if the path is not absolute.
-    pub fn set_path(&self, path: &Path) -> anyhow::Result<()> {
+    pub fn set_path(&self, path: &Location) -> anyhow::Result<()> {
         let segments = segments(path)?;
         let segment_box = &self.imp().segments;
         while let Some(child) = segment_box.first_child() {
@@ -434,11 +450,11 @@ impl PathBar {
         for (index, segment) in segments.iter().enumerate() {
             segment_box.append(&build_segment(segment, index == last));
         }
-        self.imp().path.replace(Some(path.to_path_buf()));
+        self.imp().path.replace(Some(path.clone()));
         Ok(())
     }
 
-    pub fn path(&self) -> Option<PathBuf> {
+    pub fn path(&self) -> Option<Location> {
         self.imp().path.borrow().clone()
     }
 
@@ -455,13 +471,13 @@ impl PathBar {
     /// Calls `callback(bar, path, target)` when a segment asks to open a folder.
     pub fn connect_open_location<F>(&self, callback: F) -> glib::SignalHandlerId
     where
-        F: Fn(&Self, &Path, OpenTarget) + 'static,
+        F: Fn(&Self, &Location, OpenTarget) + 'static,
     {
         self.connect_local("open-location", false, move |values| {
             let bar = values[0].get::<PathBar>().expect("bar argument");
             let path = values[1].get::<String>().expect("path argument");
             let target = values[2].get::<OpenTarget>().expect("target argument");
-            callback(&bar, Path::new(&path), target);
+            callback(&bar, &Location::from_stored(&path), target);
             None
         })
     }
@@ -478,12 +494,12 @@ impl PathBar {
     /// Calls `callback(bar, path)` when Properties is chosen from a segment's menu.
     pub fn connect_properties_requested<F>(&self, callback: F) -> glib::SignalHandlerId
     where
-        F: Fn(&Self, &Path) + 'static,
+        F: Fn(&Self, &Location) + 'static,
     {
         self.connect_local("properties-requested", false, move |values| {
             let bar = values[0].get::<PathBar>().expect("bar argument");
             let path = values[1].get::<String>().expect("path argument");
-            callback(&bar, Path::new(&path));
+            callback(&bar, &Location::from_stored(&path));
             None
         })
     }
@@ -491,32 +507,32 @@ impl PathBar {
     /// Calls `callback(bar, target, files)` when files are dropped on a segment.
     pub fn connect_files_dropped<F>(&self, callback: F) -> glib::SignalHandlerId
     where
-        F: Fn(&Self, &Path, Vec<PathBuf>) + 'static,
+        F: Fn(&Self, &Location, Vec<Location>) + 'static,
     {
         self.connect_local("files-dropped", false, move |values| {
             let bar = values[0].get::<PathBar>().expect("bar argument");
             let target = values[1].get::<String>().expect("target argument");
             let files = values[2].get::<glib::Variant>().expect("files argument");
             let files: Vec<String> = files.get().unwrap_or_default();
-            callback(&bar, Path::new(&target), files.into_iter().map(PathBuf::from).collect());
+            callback(&bar, &Location::from_stored(&target), files.into_iter().map(|text| Location::from_stored(&text)).collect());
             None
         })
     }
 
-    fn emit_open(&self, path: &Path, target: OpenTarget) {
-        let text = path.to_string_lossy().into_owned();
+    fn emit_open(&self, path: &Location, target: OpenTarget) {
+        let text = path.to_stored();
         self.emit_by_name::<()>("open-location", &[&text, &target]);
     }
 
-    fn emit_files_dropped(&self, target: &Path, files: &[String]) {
-        let text = target.to_string_lossy().into_owned();
+    fn emit_files_dropped(&self, target: &Location, files: &[String]) {
+        let text = target.to_stored();
         let files = files.to_vec().to_variant();
         self.emit_by_name::<()>("files-dropped", &[&text, &files]);
     }
 
     /// The right-click menu for a segment: open in a new window or tab, or its properties.
-    fn show_context_menu(&self, button: &gtk::Button, path: &Path, x: f64, y: f64) {
-        let text = path.to_string_lossy().into_owned();
+    fn show_context_menu(&self, button: &gtk::Button, path: &Location, x: f64, y: f64) {
+        let text = path.to_stored();
         let menu = gio::Menu::new();
         for (label, action) in [
             ("Open in New _Window", "pathbar.open-item-new-window"),
@@ -547,6 +563,7 @@ impl PathBar {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use std::path::PathBuf;
     use std::cell::RefCell;
 
     pub(crate) fn run_scenarios() {
@@ -555,30 +572,30 @@ pub(crate) mod tests {
     }
 
     fn segments_start_at_root_or_home() {
-        let outside = segments(Path::new("/tmp/a/b")).unwrap();
+        let outside = segments(&crate::vfs::Location::local("/tmp/a/b")).unwrap();
         let kinds: Vec<Kind> = outside.iter().map(|s| s.kind).collect();
         assert_eq!(kinds, [Kind::Root, Kind::Normal, Kind::Normal, Kind::Normal]);
-        assert_eq!(outside.last().unwrap().path, Path::new("/tmp/a/b"));
+        assert_eq!(outside.last().unwrap().path, std::path::PathBuf::from("/tmp/a/b"));
         assert!(outside[1..].iter().all(|s| s.icon.is_none()), "normal segments have no icon");
 
         let home = glib::home_dir();
-        let inside = segments(&home.join("projects")).unwrap();
+        let inside = segments(&crate::vfs::Location::local(&home.join("projects"))).unwrap();
         assert_eq!(inside[0].kind, Kind::Home);
         assert_eq!(inside[0].label, "Home");
         assert_eq!(inside.len(), 2, "the path starts at home, not at /");
 
-        assert!(segments(Path::new("relative/path")).is_err());
+        assert!(segments(&crate::vfs::Location::local("relative/path")).is_err());
     }
 
     fn set_path_builds_segments_and_emits_on_click() {
         let bar = PathBar::new();
-        bar.set_path(Path::new("/tmp/a/b")).unwrap();
-        assert_eq!(bar.path(), Some(PathBuf::from("/tmp/a/b")));
+        bar.set_path(&crate::vfs::Location::local("/tmp/a/b")).unwrap();
+        assert_eq!(bar.path(), Some(crate::vfs::Location::local("/tmp/a/b")));
         assert_eq!(bar.imp().segments.observe_children().n_items(), 4);
 
         let clicked = Rc::new(RefCell::new(None));
         let sink = clicked.clone();
-        bar.connect_open_location(move |_, path, target| *sink.borrow_mut() = Some((path.to_path_buf(), target)));
+        bar.connect_open_location(move |_, path, target| *sink.borrow_mut() = Some((path.as_local_path().unwrap().to_path_buf(), target)));
         let edits = Rc::new(Cell::new(0));
         let edit_count = edits.clone();
         bar.connect_edit_location(move |_| edit_count.set(edit_count.get() + 1));

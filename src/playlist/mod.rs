@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 use format::Format;
 
 use crate::settings::config_path;
+use crate::vfs::Location;
 
 /// Each path appears once, so an item is known by its path, and adding one twice changes nothing.
 ///
@@ -21,19 +22,19 @@ use crate::settings::config_path;
 /// it was, and removing an item removes it from both.
 #[derive(Debug, Clone, Default)]
 pub struct Playlist {
-    items: Vec<PathBuf>,
-    shuffled: Option<Vec<PathBuf>>,
-    members: HashSet<PathBuf>,
+    items: Vec<Location>,
+    shuffled: Option<Vec<Location>>,
+    members: HashSet<Location>,
     /// The index, in `order`, of the item last shown, which playing starts from.
     current: Option<usize>,
     /// The titles given to items, where they differ from the item's file name. An item without one is shown by that.
-    titles: HashMap<PathBuf, String>,
+    titles: HashMap<Location, String>,
     /// The durations of items, in seconds, where they have been read or were saved with the playlist.
-    durations: HashMap<PathBuf, f64>,
+    durations: HashMap<Location, f64>,
     /// The items that have been played, so the panel can mark them.
-    played: HashSet<PathBuf>,
+    played: HashSet<Location>,
     /// The file the playlist was last loaded from or saved to, which saving it again writes to.
-    source: Option<PathBuf>,
+    source: Option<Location>,
 }
 
 /// Two playlists are the same when their items, orders, current item, titles and played items are. The file a playlist
@@ -75,32 +76,32 @@ impl Shift {
 
 impl Playlist {
     /// The file the playlist was last loaded from or saved to, if it was.
-    pub fn source(&self) -> Option<&Path> {
-        self.source.as_deref()
+    pub fn source(&self) -> Option<&Location> {
+        self.source.as_ref()
     }
 
     /// Sets the file the playlist was last loaded from or saved to.
-    pub fn set_source(&mut self, source: Option<PathBuf>) {
+    pub fn set_source(&mut self, source: Option<Location>) {
         self.source = source;
     }
 
     /// The title the item at `path` is shown by: the one it was given, else its file name.
-    pub fn title(&self, path: &Path) -> String {
+    pub fn title(&self, path: &Location) -> String {
         self.titles.get(path).cloned().unwrap_or_else(|| format::default_title(path))
     }
 
     /// Gives the item at `path` the title `title`, or, if `title` is empty or is its file name, takes the title back.
-    pub fn set_title(&mut self, path: &Path, title: &str) {
+    pub fn set_title(&mut self, path: &Location, title: &str) {
         let title = title.trim();
         if title.is_empty() || title == format::default_title(path) {
             self.titles.remove(path);
         } else {
-            self.titles.insert(path.to_path_buf(), title.to_owned());
+            self.titles.insert(path.clone(), title.to_owned());
         }
     }
 
     /// Adds the entries not already there, each with the title it was given if it was given one, as `add` does.
-    pub fn add_with_titles(&mut self, entries: impl IntoIterator<Item = (PathBuf, Option<String>)>) -> usize {
+    pub fn add_with_titles(&mut self, entries: impl IntoIterator<Item = (Location, Option<String>)>) -> usize {
         let mut titled = Vec::new();
         let added = self.add(entries.into_iter().map(|(path, title)| {
             titled.push((path.clone(), title));
@@ -117,28 +118,28 @@ impl Playlist {
     /// Puts the items the shown order holds in the order `key` gives, lowest first, or highest first if `descending`.
     /// The sort is stable, so items with equal keys keep the order they were in. It changes the order shown, as moving
     /// an item does: the made order is kept while shuffling, and changed when it is not.
-    pub fn sort_shown_by<K: Ord>(&mut self, key: impl Fn(&Path) -> K, descending: bool) {
-        let current = self.current_path().map(Path::to_path_buf);
+    pub fn sort_shown_by<K: Ord>(&mut self, key: impl Fn(&Location) -> K, descending: bool) {
+        let current = self.current_path().cloned();
         let order = self.order_mut();
         if descending {
-            order.sort_by_cached_key(|path| std::cmp::Reverse(key(path.as_path())));
+            order.sort_by_cached_key(|path| std::cmp::Reverse(key(path)));
         } else {
-            order.sort_by_cached_key(|path| key(path.as_path()));
+            order.sort_by_cached_key(|path| key(path));
         }
         self.current = current.and_then(|path| self.order().iter().position(|item| *item == path));
     }
 
     /// The items in the order they were made, whether or not they are shuffled.
-    pub fn items(&self) -> &[PathBuf] {
+    pub fn items(&self) -> &[Location] {
         &self.items
     }
 
     /// The items in the order they are shown and played in: the shuffled order while shuffling, else `items`.
-    pub fn order(&self) -> &[PathBuf] {
+    pub fn order(&self) -> &[Location] {
         self.shuffled.as_deref().unwrap_or(self.items.as_slice())
     }
 
-    fn order_mut(&mut self) -> &mut Vec<PathBuf> {
+    fn order_mut(&mut self) -> &mut Vec<Location> {
         self.shuffled.as_mut().unwrap_or(&mut self.items)
     }
 
@@ -155,11 +156,11 @@ impl Playlist {
     }
 
     /// The item last shown, if there is one.
-    pub fn current_path(&self) -> Option<&Path> {
-        self.current.and_then(|current| self.order().get(current)).map(PathBuf::as_path)
+    pub fn current_path(&self) -> Option<&Location> {
+        self.current.and_then(|current| self.order().get(current))
     }
 
-    pub fn contains(&self, path: &Path) -> bool {
+    pub fn contains(&self, path: &Location) -> bool {
         self.members.contains(path)
     }
 
@@ -168,32 +169,32 @@ impl Playlist {
     }
 
     /// Marks the item `path` as played, if it is in the playlist. Returns whether that was the first time.
-    pub fn mark_played(&mut self, path: &Path) -> bool {
-        self.members.contains(path) && self.played.insert(path.to_path_buf())
+    pub fn mark_played(&mut self, path: &Location) -> bool {
+        self.members.contains(path) && self.played.insert(path.clone())
     }
 
     /// Whether the item `path` has been played.
-    pub fn is_played(&self, path: &Path) -> bool {
+    pub fn is_played(&self, path: &Location) -> bool {
         self.played.contains(path)
     }
 
     /// Keeps the duration of the item `path`, in seconds, for showing and for saving with the playlist.
-    pub fn set_duration(&mut self, path: &Path, seconds: f64) {
+    pub fn set_duration(&mut self, path: &Location, seconds: f64) {
         if self.members.contains(path) && seconds.is_finite() && seconds >= 0.0 {
-            self.durations.insert(path.to_path_buf(), seconds);
+            self.durations.insert(path.clone(), seconds);
         }
     }
 
     /// The duration of the item `path` in seconds, if it is known.
-    pub fn duration(&self, path: &Path) -> Option<f64> {
+    pub fn duration(&self, path: &Location) -> Option<f64> {
         self.durations.get(path).copied()
     }
 
     /// What the playlist's own file keeps of how it is being used, as indices into the made order: the shuffled order,
     /// which items have been played, and the item shown.
     pub(crate) fn state(&self) -> format::State {
-        let positions: HashMap<&Path, usize> = self.items.iter().enumerate().map(|(index, item)| (item.as_path(), index)).collect();
-        let shuffled = self.shuffled.as_ref().map(|order| order.iter().filter_map(|item| positions.get(item.as_path()).copied()).collect());
+        let positions: HashMap<&Location, usize> = self.items.iter().enumerate().map(|(index, item)| (item, index)).collect();
+        let shuffled = self.shuffled.as_ref().map(|order| order.iter().filter_map(|item| positions.get(item).copied()).collect());
         let played = self.items.iter().enumerate().filter(|(_, item)| self.played.contains(*item)).map(|(index, _)| index).collect();
         let current = self.current_path().and_then(|path| positions.get(path).copied());
         format::State { shuffled, made: None, played, current }
@@ -203,8 +204,8 @@ impl Playlist {
     /// the made order when it is shuffled, and which items have been played.
     pub(crate) fn export_state(&self) -> format::State {
         let shown = self.order();
-        let positions: HashMap<&Path, usize> = shown.iter().enumerate().map(|(index, item)| (item.as_path(), index)).collect();
-        let made = self.shuffled.as_ref().map(|_| self.items.iter().filter_map(|item| positions.get(item.as_path()).copied()).collect());
+        let positions: HashMap<&Location, usize> = shown.iter().enumerate().map(|(index, item)| (item, index)).collect();
+        let made = self.shuffled.as_ref().map(|_| self.items.iter().filter_map(|item| positions.get(item).copied()).collect());
         let played = shown.iter().enumerate().filter(|(_, item)| self.played.contains(*item)).map(|(index, _)| index).collect();
         format::State { shuffled: None, made, played, current: self.current }
     }
@@ -212,12 +213,12 @@ impl Playlist {
     /// Takes the shuffled order, played items and item shown a saved file holds, as indices into `saved`, the items it
     /// lists in their made order, or in their shown order when it also gives the made order. An order that does not hold
     /// each item exactly once is not used.
-    pub(crate) fn apply_state(&mut self, state: format::State, saved: &[PathBuf]) {
+    pub(crate) fn apply_state(&mut self, state: format::State, saved: &[Location]) {
         let current = state.current.and_then(|index| saved.get(index)).cloned();
         let len = self.len();
         let mut resolved = |indices: Vec<usize>| {
             let mut seen = HashSet::new();
-            let order: Vec<PathBuf> = indices.into_iter().filter_map(|index| saved.get(index).cloned()).filter(|item| seen.insert(item.clone())).collect();
+            let order: Vec<Location> = indices.into_iter().filter_map(|index| saved.get(index).cloned()).filter(|item| seen.insert(item.clone())).collect();
             (order.len() == len).then_some(order)
         };
         if len > 0 {
@@ -225,7 +226,7 @@ impl Playlist {
                 // The file lists the shown order, so the made order puts the items back as they were before shuffling.
                 // A file that lists an item twice is kept once, as it is when added.
                 let mut seen = HashSet::new();
-                let shown: Vec<PathBuf> =
+                let shown: Vec<Location> =
                     saved.iter().filter(|item| self.members.contains(*item)).filter(|item| seen.insert((*item).clone())).cloned().collect();
                 self.items = made;
                 self.members = self.items.iter().cloned().collect();
@@ -241,7 +242,7 @@ impl Playlist {
     }
 
     /// Adds the paths not already there to the end of each order. Returns how many were added.
-    pub fn add(&mut self, paths: impl IntoIterator<Item = PathBuf>) -> usize {
+    pub fn add(&mut self, paths: impl IntoIterator<Item = Location>) -> usize {
         let before = self.items.len();
         for path in paths {
             if self.members.insert(path.clone()) {
@@ -262,7 +263,7 @@ impl Playlist {
 
     /// `set_shuffled`, with the random numbers from `next`, which gives a number below the bound it is passed.
     fn set_shuffled_with(&mut self, on: bool, next: impl FnMut(usize) -> usize) {
-        let current = self.current_path().map(Path::to_path_buf);
+        let current = self.current_path().cloned();
         self.shuffled = on.then(|| {
             let shown = current.as_ref().and_then(|path| self.items.iter().position(|item| item == path));
             shuffle_order(&self.items, shown, next)
@@ -272,7 +273,7 @@ impl Playlist {
 
     /// Makes the playlist `paths`, starting again from the first.
     #[cfg(test)]
-    pub fn replace(&mut self, paths: impl IntoIterator<Item = PathBuf>) {
+    pub fn replace(&mut self, paths: impl IntoIterator<Item = Location>) {
         self.clear();
         self.add(paths);
     }
@@ -283,22 +284,22 @@ impl Playlist {
     }
 
     /// Removes `paths`, and everything under those that are folders. Returns how many items went.
-    pub fn remove_under(&mut self, paths: &[PathBuf]) -> usize {
+    pub fn remove_under(&mut self, paths: &[Location]) -> usize {
         crate::debug_log!("playlist-debug: model remove_under paths={} len={}", paths.len(), self.len());
-        let paths: HashSet<&Path> = paths.iter().map(PathBuf::as_path).collect();
-        self.retain(|item| !item.ancestors().any(|ancestor| paths.contains(ancestor)))
+        let paths: HashSet<&Location> = paths.iter().collect();
+        self.retain(|item| !item.enclosing().any(|ancestor| paths.contains(&ancestor)))
     }
 
     /// Removes the item at `index` in `order`, if there is one. Returns whether there was.
     pub fn remove_at(&mut self, index: usize) -> bool {
         crate::debug_log!("playlist-debug: model remove_at index={index} len={}", self.len());
         let Some(path) = self.order().get(index).cloned() else { return false };
-        self.retain(|item| item != path) == 1
+        self.retain(|item| *item != path) == 1
     }
 
     /// Keeps the items `keep` says to, in both orders, and returns how many went. If the current item goes, the one
     /// after it takes its place, or at the end the one before.
-    fn retain(&mut self, keep: impl Fn(&Path) -> bool) -> usize {
+    fn retain(&mut self, keep: impl Fn(&Location) -> bool) -> usize {
         let total = self.len();
         let gone_before_current = self.current.map_or(0, |current| self.order().iter().take(current).filter(|item| !keep(item)).count());
         self.items.retain(|item| keep(item));
@@ -323,7 +324,7 @@ impl Playlist {
     }
 
     /// Makes the item `path` the current one, if it is there. Returns whether that changed anything.
-    pub fn set_current_path(&mut self, path: &Path) -> bool {
+    pub fn set_current_path(&mut self, path: &Location) -> bool {
         let index = self.members.contains(path).then(|| self.order().iter().position(|item| item == path)).flatten();
         let changed = index.is_some() && index != self.current;
         if changed {
@@ -417,7 +418,7 @@ impl Playlist {
     }
 
     /// The playlist a saved file holds.
-    fn from_saved_bytes(bytes: &[u8], base: &Path) -> Self {
+    fn from_saved_bytes(bytes: &[u8], base: &Location) -> Self {
         let read = format::read(bytes, base);
         let saved = read.paths.clone();
         let mut playlist = Self::default();
@@ -434,7 +435,7 @@ impl Playlist {
 
 /// The order `items` is shuffled into, with `shown` (an index into `items`) first if there is one. `next(bound)` gives a
     /// number from 0 to `bound`, exclusive, and the rest are shuffled with it (Fisher–Yates).
-    fn shuffle_order(items: &[PathBuf], shown: Option<usize>, mut next: impl FnMut(usize) -> usize) -> Vec<PathBuf> {
+    fn shuffle_order(items: &[Location], shown: Option<usize>, mut next: impl FnMut(usize) -> usize) -> Vec<Location> {
         let mut order = items.to_vec();
         let mut rest = 0;
         if let Some(shown) = shown.filter(|shown| *shown < order.len()) {
@@ -473,13 +474,13 @@ pub fn with<R>(f: impl FnOnce(&mut Playlist) -> R) -> R {
 }
 
 /// Whether `path` is in the live playlist.
-pub fn contains(path: &Path) -> bool {
+pub fn contains(path: &Location) -> bool {
     with(|playlist| playlist.contains(path))
 }
 
 /// Whether `path` is an item the playlist can hold: a picture or a video, judged by its name. Anything else is left out,
 /// so the viewer is never asked to show it.
-pub fn is_playable(path: &Path) -> bool {
+pub fn is_playable(path: &Location) -> bool {
     path.file_name().is_some_and(|name| crate::fs::walk::is_media_name(&name.to_string_lossy()))
 }
 
@@ -500,9 +501,9 @@ pub fn load() {
     let legacy = legacy_file();
     let source = if file.exists() { file.clone() } else { legacy };
     let Ok(bytes) = std::fs::read(&source) else { return };
-    let mut loaded = Playlist::from_saved_bytes(&bytes, source.parent().unwrap_or(Path::new("/")));
+    let mut loaded = Playlist::from_saved_bytes(&bytes, &Location::local(source.parent().unwrap_or(Path::new("/"))));
     // Entries that are neither pictures nor videos are left out, as they are when they are added.
-    let other: Vec<PathBuf> = loaded.order().iter().filter(|path| !is_playable(path)).cloned().collect();
+    let other: Vec<Location> = loaded.order().iter().filter(|path| !is_playable(path)).cloned().collect();
     loaded.remove_under(&other);
     with(|playlist| *playlist = loaded);
     // The next save writes XSPF, so an older M3U playlist is moved over now rather than waiting for a change.
@@ -531,7 +532,7 @@ mod tests {
         list.set_current(3);
         assert!(list.move_items(&[1, 3], Shift::Up));
         assert_eq!(list.order(), paths(&["b", "a", "d", "c", "e"]));
-        assert_eq!(list.current_path(), Some(Path::new("/d")), "the current item is still the same one");
+        assert_eq!(list.current_path(), Some(&Location::local("/d")), "the current item is still the same one");
         // The member already at the start stays, the rest go on up behind it.
         assert!(list.move_items(&[0, 2], Shift::Up));
         assert_eq!(list.order(), paths(&["b", "d", "a", "c", "e"]));
@@ -545,8 +546,8 @@ mod tests {
         assert!(!list.move_items(&[3, 4], Shift::End));
     }
 
-    fn paths(names: &[&str]) -> Vec<PathBuf> {
-        names.iter().map(|name| PathBuf::from(format!("/{name}"))).collect()
+    fn paths(names: &[&str]) -> Vec<Location> {
+        names.iter().map(|name| Location::local(format!("/{name}"))).collect()
     }
 
     fn playlist(names: &[&str]) -> Playlist {
@@ -560,31 +561,31 @@ mod tests {
         let mut list = playlist(&["b", "a"]);
         assert_eq!(list.add(paths(&["c", "a", "c", "d"])), 2);
         assert_eq!(list.items(), paths(&["b", "a", "c", "d"]));
-        assert!(list.contains(Path::new("/c")) && !list.contains(Path::new("/z")));
+        assert!(list.contains(&crate::vfs::Location::local("/c")) && !list.contains(&crate::vfs::Location::local("/z")));
     }
 
     #[test]
     fn played_items_are_marked_until_they_leave_the_playlist() {
         let mut list = playlist(&["a", "b"]);
-        assert!(!list.is_played(Path::new("/a")));
-        assert!(list.mark_played(Path::new("/a")), "the first time marks it");
-        assert!(!list.mark_played(Path::new("/a")), "marking it again changes nothing");
-        assert!(list.is_played(Path::new("/a")) && !list.is_played(Path::new("/b")));
-        assert!(!list.mark_played(Path::new("/outside")), "only playlist items are marked");
+        assert!(!list.is_played(&crate::vfs::Location::local("/a")));
+        assert!(list.mark_played(&crate::vfs::Location::local("/a")), "the first time marks it");
+        assert!(!list.mark_played(&crate::vfs::Location::local("/a")), "marking it again changes nothing");
+        assert!(list.is_played(&crate::vfs::Location::local("/a")) && !list.is_played(&crate::vfs::Location::local("/b")));
+        assert!(!list.mark_played(&crate::vfs::Location::local("/outside")), "only playlist items are marked");
         list.remove_at(0);
-        assert!(!list.is_played(Path::new("/a")), "a removed item is forgotten");
+        assert!(!list.is_played(&crate::vfs::Location::local("/a")), "a removed item is forgotten");
         assert_eq!(list.add(paths(&["a"])), 1);
-        assert!(!list.is_played(Path::new("/a")), "and comes back unplayed");
+        assert!(!list.is_played(&crate::vfs::Location::local("/a")), "and comes back unplayed");
     }
 
     #[test]
     fn removing_a_folder_removes_what_is_under_it_and_no_more() {
         let mut list = Playlist::default();
-        list.add(["/a/one.png", "/a/sub/two.png", "/ab/three.png", "/four.png"].map(PathBuf::from));
-        assert_eq!(list.remove_under(&[PathBuf::from("/a")]), 2);
-        assert_eq!(list.items(), ["/ab/three.png", "/four.png"].map(PathBuf::from));
-        assert!(!list.contains(Path::new("/a/one.png")), "removed items are forgotten");
-        assert_eq!(list.add([PathBuf::from("/a/one.png")]), 1, "so they can come back");
+        list.add(["/a/one.png", "/a/sub/two.png", "/ab/three.png", "/four.png"].map(|text| Location::from_stored(&text)));
+        assert_eq!(list.remove_under(&[crate::vfs::Location::local("/a")]), 2);
+        assert_eq!(list.items(), ["/ab/three.png", "/four.png"].map(|text| Location::from_stored(&text)));
+        assert!(!list.contains(&crate::vfs::Location::local("/a/one.png")), "removed items are forgotten");
+        assert_eq!(list.add([Location::local("/a/one.png")]), 1, "so they can come back");
     }
 
     #[test]
@@ -645,9 +646,9 @@ mod tests {
     fn playing_resumes_where_it_was_left() {
         let mut list = playlist(&["a", "b"]);
         assert_eq!(list.resume_index(), Some(0));
-        assert!(list.set_current_path(Path::new("/b")));
-        assert!(!list.set_current_path(Path::new("/b")), "nothing changed");
-        assert!(!list.set_current_path(Path::new("/z")), "not in the playlist");
+        assert!(list.set_current_path(&crate::vfs::Location::local("/b")));
+        assert!(!list.set_current_path(&crate::vfs::Location::local("/b")), "nothing changed");
+        assert!(!list.set_current_path(&crate::vfs::Location::local("/z")), "not in the playlist");
         assert_eq!(list.resume_index(), Some(1));
         assert_eq!(Playlist::default().resume_index(), None);
     }
@@ -659,7 +660,7 @@ mod tests {
         list.replace(paths(&["c", "d", "c"]));
         assert_eq!(list.items(), paths(&["c", "d"]));
         assert_eq!(list.current(), None);
-        assert!(!list.contains(Path::new("/a")));
+        assert!(!list.contains(&crate::vfs::Location::local("/a")));
     }
 
     #[test]
@@ -669,12 +670,12 @@ mod tests {
         let text = list.to_saved_text();
         assert!(text.starts_with("<?xml"), "{text}");
         assert!(text.contains("<current>true</current>"), "{text}");
-        assert_eq!(Playlist::from_saved_bytes(text.as_bytes(), Path::new("/")), list);
+        assert_eq!(Playlist::from_saved_bytes(text.as_bytes(), &crate::vfs::Location::local("/")), list);
 
         let unstarted = playlist(&["a"]);
-        assert_eq!(Playlist::from_saved_bytes(unstarted.to_saved_text().as_bytes(), Path::new("/")), unstarted);
-        assert_eq!(Playlist::from_saved_bytes(Playlist::default().to_saved_text().as_bytes(), Path::new("/")), Playlist::default());
-        assert_eq!(Playlist::from_saved_bytes(b"#X-RSIMGV-CURRENT:9\n/a\n", Path::new("/")).current(), None, "out of range");
+        assert_eq!(Playlist::from_saved_bytes(unstarted.to_saved_text().as_bytes(), &crate::vfs::Location::local("/")), unstarted);
+        assert_eq!(Playlist::from_saved_bytes(Playlist::default().to_saved_text().as_bytes(), &crate::vfs::Location::local("/")), Playlist::default());
+        assert_eq!(Playlist::from_saved_bytes(b"#X-RSIMGV-CURRENT:9\n/a\n", &crate::vfs::Location::local("/")).current(), None, "out of range");
     }
 
     /// A deterministic source of numbers below each bound it is asked for.
@@ -694,7 +695,7 @@ mod tests {
         assert!(list.is_shuffled());
         assert_eq!(list.items(), paths(&["a", "b", "c", "d", "e"]), "the made order is untouched");
         let mut shown = list.order().to_vec();
-        assert_eq!(shown[0], PathBuf::from("/d"), "the item shown comes first");
+        assert_eq!(shown[0], Location::local("/d"), "the item shown comes first");
         shown.sort();
         assert_eq!(shown, paths(&["a", "b", "c", "d", "e"]), "every item is there once");
         assert_eq!(list.current(), Some(0), "and it is still the one shown");
@@ -726,7 +727,7 @@ mod tests {
         let mut list = playlist(&["a", "b", "c"]);
         list.set_shuffled_with(true, counting());
         assert_eq!(list.add(paths(&["d"])), 1);
-        assert_eq!(list.order().last(), Some(&PathBuf::from("/d")));
+        assert_eq!(list.order().last(), Some(&Location::local("/d")));
         let removed = list.order()[1].clone();
         assert!(list.remove_at(1));
         assert_eq!(list.len(), 3);
@@ -743,47 +744,47 @@ mod tests {
         list.set_current(0);
         assert_eq!(list.step_index(true), Some(1));
         assert_eq!(list.order()[1], order[1]);
-        assert_eq!(list.current_path(), Some(order[0].as_path()));
+        assert_eq!(list.current_path(), Some(&order[0]));
     }
 
     #[test]
     fn the_saved_file_keeps_both_orders_the_item_shown_and_the_played_items() {
         let mut list = playlist(&["a", "b", "c", "d"]);
         list.set_shuffled_with(true, counting());
-        list.set_current_path(Path::new("/c"));
-        list.mark_played(Path::new("/b"));
-        list.mark_played(Path::new("/d"));
-        list.set_duration(Path::new("/b"), 42.0);
+        list.set_current_path(&crate::vfs::Location::local("/c"));
+        list.mark_played(&crate::vfs::Location::local("/b"));
+        list.mark_played(&crate::vfs::Location::local("/d"));
+        list.set_duration(&crate::vfs::Location::local("/b"), 42.0);
         let text = list.to_saved_text();
         assert!(text.contains("<shuffle-index>"), "{text}");
         assert!(text.contains("<played>true</played>"), "{text}");
         assert!(text.contains("<current>true</current>"), "{text}");
         assert!(text.contains("<duration>42000</duration>"), "{text}");
-        let loaded = Playlist::from_saved_bytes(text.as_bytes(), Path::new("/"));
+        let loaded = Playlist::from_saved_bytes(text.as_bytes(), &crate::vfs::Location::local("/"));
         assert_eq!(loaded.items(), list.items());
         assert_eq!(loaded.order(), list.order());
-        assert_eq!(loaded.current_path(), Some(Path::new("/c")));
-        assert_eq!(loaded.duration(Path::new("/b")), Some(42.0));
+        assert_eq!(loaded.current_path(), Some(&Location::local("/c")));
+        assert_eq!(loaded.duration(&crate::vfs::Location::local("/b")), Some(42.0));
         assert_eq!(loaded, list, "the played items come back too");
     }
 
     #[test]
     fn a_played_index_that_is_not_there_is_left_out() {
         let text = "#EXTM3U\n#X-RSIMGV-PLAYED:0,9\n/a\n/b\n";
-        let loaded = Playlist::from_saved_bytes(text.as_bytes(), Path::new("/"));
-        assert!(loaded.is_played(Path::new("/a")));
-        assert!(!loaded.is_played(Path::new("/b")));
+        let loaded = Playlist::from_saved_bytes(text.as_bytes(), &crate::vfs::Location::local("/"));
+        assert!(loaded.is_played(&crate::vfs::Location::local("/a")));
+        assert!(!loaded.is_played(&crate::vfs::Location::local("/b")));
     }
 
     #[test]
     fn an_exported_playlist_keeps_both_orders_and_the_played_items() {
         let mut list = playlist(&["a", "b", "c", "d"]);
         list.set_shuffled_with(true, counting());
-        list.mark_played(Path::new("/a"));
-        list.mark_played(Path::new("/c"));
+        list.mark_played(&crate::vfs::Location::local("/a"));
+        list.mark_played(&crate::vfs::Location::local("/c"));
         let entries: Vec<format::Item> = list.order().iter().map(|item| (item.clone(), list.title(item), list.duration(item))).collect();
         let text = format::write(Format::M3u, &entries, &list.export_state());
-        let loaded = Playlist::from_saved_bytes(text.as_bytes(), Path::new("/"));
+        let loaded = Playlist::from_saved_bytes(text.as_bytes(), &crate::vfs::Location::local("/"));
         assert_eq!(loaded.items(), list.items(), "the made order is kept");
         assert_eq!(loaded.order(), list.order(), "and the shuffled order");
         assert_eq!(loaded, list, "and the played items");
@@ -792,7 +793,7 @@ mod tests {
     #[test]
     fn a_shuffled_order_that_does_not_fit_the_items_is_dropped() {
         let text = "#EXTM3U\n#X-RSIMGV-SHUFFLE:0,0,1\n/a\n/b\n/c\n";
-        let loaded = Playlist::from_saved_bytes(text.as_bytes(), Path::new("/"));
+        let loaded = Playlist::from_saved_bytes(text.as_bytes(), &crate::vfs::Location::local("/"));
         assert!(!loaded.is_shuffled());
         assert_eq!(loaded.order(), paths(&["a", "b", "c"]));
     }
@@ -816,20 +817,20 @@ mod tests {
     fn a_title_is_kept_until_it_is_cleared() {
         let mut list = Playlist::default();
         list.add(paths(&["a"]));
-        assert_eq!(list.title(Path::new("/a")), "a", "the file name until one is given");
-        list.set_title(Path::new("/a"), "  Sunset  ");
-        assert_eq!(list.title(Path::new("/a")), "Sunset");
-        list.set_title(Path::new("/a"), "   ");
-        assert_eq!(list.title(Path::new("/a")), "a", "an empty title takes the file name back");
+        assert_eq!(list.title(&crate::vfs::Location::local("/a")), "a", "the file name until one is given");
+        list.set_title(&crate::vfs::Location::local("/a"), "  Sunset  ");
+        assert_eq!(list.title(&crate::vfs::Location::local("/a")), "Sunset");
+        list.set_title(&crate::vfs::Location::local("/a"), "   ");
+        assert_eq!(list.title(&crate::vfs::Location::local("/a")), "a", "an empty title takes the file name back");
     }
 
     #[test]
     fn sorting_changes_the_order_shown_both_ways() {
         let mut list = Playlist::default();
         list.add(paths(&["c", "a", "b"]));
-        list.sort_shown_by(|path| path.to_path_buf(), false);
+        list.sort_shown_by(|path| path.clone(), false);
         assert_eq!(list.order(), paths(&["a", "b", "c"]));
-        list.sort_shown_by(|path| path.to_path_buf(), true);
+        list.sort_shown_by(|path| path.clone(), true);
         assert_eq!(list.order(), paths(&["c", "b", "a"]));
     }
 
@@ -839,7 +840,7 @@ mod tests {
         list.add(paths(&["c", "a", "b"]));
         list.set_shuffled(true);
         let made = list.items().to_vec();
-        list.sort_shown_by(|path| path.to_path_buf(), false);
+        list.sort_shown_by(|path| path.clone(), false);
         assert_eq!(list.order(), paths(&["a", "b", "c"]));
         assert_eq!(list.items(), made.as_slice());
     }
@@ -848,9 +849,9 @@ mod tests {
     fn titles_are_saved_with_the_playlist() {
         let mut list = Playlist::default();
         list.add(paths(&["a", "b"]));
-        list.set_title(Path::new("/b"), "Second");
-        let loaded = Playlist::from_saved_bytes(list.to_saved_text().as_bytes(), Path::new("/"));
-        assert_eq!(loaded.title(Path::new("/b")), "Second");
-        assert_eq!(loaded.title(Path::new("/a")), "a");
+        list.set_title(&crate::vfs::Location::local("/b"), "Second");
+        let loaded = Playlist::from_saved_bytes(list.to_saved_text().as_bytes(), &crate::vfs::Location::local("/"));
+        assert_eq!(loaded.title(&crate::vfs::Location::local("/b")), "Second");
+        assert_eq!(loaded.title(&crate::vfs::Location::local("/a")), "a");
     }
 }

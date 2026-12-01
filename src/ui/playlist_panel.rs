@@ -8,7 +8,6 @@ use crate::settings::Settings;
 
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
-use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::UNIX_EPOCH;
 
@@ -23,6 +22,7 @@ use super::playlist_toolbar::{Slot, Toolbar};
 use crate::fs::metadata::{anonymous, MediaInfo};
 use crate::playlist;
 use crate::services::scripts;
+use crate::vfs::Location;
 
 /// The columns in order: the setting that shows each, the window action that toggles it, the menu label of that action,
 /// its title, and how wide it starts, in pixels. The position column is -1 wide, which is as wide as its marker, and cannot be resized.
@@ -236,7 +236,7 @@ impl PlaylistPanel {
 
         let drop = gtk::DropTarget::new(gdk::FileList::static_type(), gdk::DragAction::COPY);
         drop.connect_drop(|target, value, _, _| {
-            let dropped: Vec<String> = drag::dropped_paths(value).iter().map(|path| path.to_string_lossy().into_owned()).collect();
+            let dropped: Vec<String> = drag::dropped_paths(value).iter().map(|path| path.to_stored()).collect();
             let Some(widget) = target.widget() else { return false };
             !dropped.is_empty() && widget.activate_action("win.playlist-add-paths", Some(&dropped.to_variant())).is_ok()
         });
@@ -276,13 +276,13 @@ impl PlaylistPanel {
         crate::debug_log!("playlist-debug: refresh start shown={}", self.shown.borrow().len());
         let state = self.view_state();
         let (items, searchable) = playlist::with(|list| {
-            let items: Vec<String> = list.order().iter().map(|path| path.to_string_lossy().into_owned()).collect();
+            let items: Vec<String> = list.order().iter().map(|path| path.to_stored()).collect();
             let searchable: HashMap<String, String> = list
                 .order()
                 .iter()
                 .map(|path| {
                     let name = path.file_name().map_or_else(String::new, |name| name.to_string_lossy().into_owned());
-                    (path.to_string_lossy().into_owned(), format!("{} {name}", list.title(path)).to_lowercase())
+                    (path.to_stored(), format!("{} {name}", list.title(path)).to_lowercase())
                 })
                 .collect();
             (items, searchable)
@@ -423,7 +423,7 @@ impl PlaylistPanel {
     pub fn refresh_current(&self) -> bool {
         let current = playlist::with(|list| list.current()).map(|index| index as u32);
         self.current.set(current);
-        let path = current.and_then(|current| playlist::with(|list| list.order().get(current as usize).map(|path| path.to_string_lossy().into_owned())));
+        let path = current.and_then(|current| playlist::with(|list| list.order().get(current as usize).map(|path| path.to_stored())));
         let moved = self.current_path.replace(path.clone()) != path;
         crate::debug_log!("playlist-debug: refresh_current current={current:?} moved={moved} rows={}", self.rows.borrow().len());
         for item in self.rows.borrow().iter().filter_map(|row| row.upgrade()) {
@@ -441,7 +441,7 @@ impl PlaylistPanel {
 
     /// Where the item at playlist position `index` is in the view, or nothing if the search leaves it out.
     fn view_position(&self, index: u32) -> Option<u32> {
-        let path = playlist::with(|list| list.order().get(index as usize).map(|path| path.to_string_lossy().into_owned()))?;
+        let path = playlist::with(|list| list.order().get(index as usize).map(|path| path.to_stored()))?;
         (0..self.filtered.n_items()).find(|row| {
             self.filtered.item(*row).and_downcast::<gtk::StringObject>().is_some_and(|item| item.string().as_str() == path)
         })
@@ -491,7 +491,13 @@ fn length_text(duration: Option<f64>) -> String {
 }
 
 /// The modification time and size of the file at `path`, which its metadata is kept against.
-pub fn stamp(path: &Path) -> Option<(i64, u64)> {
+/// A file that is not local is not asked about, since that could stall the interface: what its folder's listing said is
+/// used, if the folder is listed.
+pub fn stamp(location: &Location) -> Option<(i64, u64)> {
+    let Some(path) = location.as_local_path() else {
+        let entry = crate::fs::FileStore::shared().peek(location)?;
+        return Some((entry.modified() as i64, entry.size().max(0) as u64));
+    };
     let metadata = std::fs::metadata(path).ok()?;
     let mtime = metadata.modified().ok()?.duration_since(UNIX_EPOCH).ok()?.as_secs() as i64;
     Some((mtime, metadata.len()))
@@ -507,9 +513,9 @@ fn set_label_if_changed(label: &gtk::Label, text: &str) {
 /// Shows the length of the item at `path` in `label`. Its metadata is used if it is known. Otherwise, if `fetch`, it is
 /// read in the background and shown once it is; if not, it is read when the item is played. The label remembers the
 /// path it shows, so a reading that arrives after the row shows another item is dropped.
-fn show_length(label: &gtk::Label, path: &Path, fetch: bool) {
+fn show_length(label: &gtk::Label, path: &Location, fetch: bool) {
     crate::debug_log!("playlist-debug: show_length path={} fetch={fetch}", anonymous(path));
-    label.set_widget_name(&path.to_string_lossy());
+    label.set_widget_name(&path.to_stored());
     set_label_if_changed(&label, "");
     // Only videos have a length, so a picture shows none.
     if !is_video(path) {
@@ -528,7 +534,7 @@ fn show_length(label: &gtk::Label, path: &Path, fetch: bool) {
     }
     let shows = Rc::new({
         let weak = label.downgrade();
-        let name = path.to_string_lossy().into_owned();
+        let name = path.to_stored();
         move || weak.upgrade().is_some_and(|label| label.widget_name().as_str() == name)
     });
     // Only a length on screen is still wanted, so one scrolled away is dropped from the queue until it is back.
@@ -540,7 +546,7 @@ fn show_length(label: &gtk::Label, path: &Path, fetch: bool) {
         let shows = shows.clone();
         let weak = label.downgrade();
         let info = info.clone();
-        let path = path.to_path_buf();
+        let path = path.clone();
         move || {
             if let (true, Some(label)) = (shows(), weak.upgrade()) {
                 let duration = info.get(&path, mtime, size).and_then(|metadata| metadata.duration);
@@ -556,7 +562,7 @@ fn show_length(label: &gtk::Label, path: &Path, fetch: bool) {
 }
 
 /// Keeps a length read for a playlist item, so it is saved with the playlist.
-fn remember_duration(path: &Path, duration: Option<f64>) {
+fn remember_duration(path: &Location, duration: Option<f64>) {
     if let Some(seconds) = duration {
         crate::playlist::with(|list| list.set_duration(path, seconds));
     }
@@ -577,7 +583,7 @@ fn bring_visible_lengths_forward(lengths: &RefCell<Vec<glib::WeakRef<gtk::Label>
     crate::debug_log!("playlist-debug: visible lengths={} of {}", visible.len(), lengths.borrow().len());
     let info = MediaInfo::shared();
     for label in visible {
-        let path = PathBuf::from(label.widget_name().as_str());
+        let path = Location::from_stored(label.widget_name().as_str());
         match stamp(&path) {
             Some((mtime, size)) if info.is_pending(&path, mtime, size) => info.prioritise(&path, mtime, size),
             _ => show_length(&label, &path, fetch),
@@ -651,8 +657,8 @@ fn cell_factory(
             return;
         };
         let text = string.string();
-        crate::debug_log!("playlist-debug: bind column={index} item={}", anonymous(Path::new(text.as_str())));
-        let path = Path::new(text.as_str());
+        crate::debug_log!("playlist-debug: bind column={index} item={}", anonymous(&Location::from_stored(text.as_str())));
+        let path = &Location::from_stored(text.as_str());
         if index == 0 {
             let mut bound = bound_rows.borrow_mut();
             bound.retain(|row| row.upgrade().is_some());
@@ -669,7 +675,7 @@ fn cell_factory(
             }
             1 => {
                 set_label_if_changed(&label, &playlist::with(|list| list.title(path)));
-                label.set_tooltip_text(Some(path.to_string_lossy().as_ref()));
+                label.set_tooltip_text(Some(&path.to_stored()));
                 // An item played from the playlist is marked as such, so the list shows where it has been.
                 if playlist::with(|list| list.is_played(path)) {
                     label.add_css_class("played-item");
@@ -686,7 +692,7 @@ fn cell_factory(
                 drop(bound);
                 show_length(&label, path, bind_settings.boolean("playlist.fetch-in-background"));
             }
-            _ => set_label_if_changed(&label, &path.to_string_lossy()),
+            _ => set_label_if_changed(&label, &path.to_stored()),
         }
     });
     factory.connect_unbind(move |_, item| {
@@ -767,7 +773,10 @@ fn row_menu(settings: &Settings, position: u32, path: &str) -> gio::Menu {
     menu.append_section(None, &edit);
 
     let file = gio::Menu::new();
-    file.append_item(&item("Delete from disk…", "win.playlist-delete", path.to_variant()));
+    // A filesystem that cannot delete does not offer to.
+    if crate::vfs::capabilities(&Location::from_stored(path)).delete {
+        file.append_item(&item("Delete from disk…", "win.playlist-delete", path.to_variant()));
+    }
     file.append_item(&item("Copy path to clipboard", "win.copy-path", path.to_variant()));
     file.append_item(&item("Reveal in browser", "win.reveal-path", path.to_variant()));
     let open_with = gio::Menu::new();
@@ -893,7 +902,7 @@ fn selection_actions(selection: &gtk::MultiSelection, view: &gtk::ColumnView) ->
         }),
         ("remove-selected", |positions, _| !positions.is_empty(), |view, positions, _| {
             let paths: Vec<String> = playlist::with(|list| {
-                positions.iter().filter_map(|position| list.order().get(*position as usize)).map(|path| path.to_string_lossy().into_owned()).collect()
+                positions.iter().filter_map(|position| list.order().get(*position as usize)).map(|path| path.to_stored()).collect()
             });
             activate(view, "win.playlist-remove-paths", Some(&paths.to_variant()));
         }),
@@ -948,7 +957,7 @@ fn playlist_position(list_item: &gtk::ListItem) -> Option<u32> {
 
 /// The playlist position of the item at `path`, if it is in the playlist.
 fn path_position(path: &str) -> Option<u32> {
-    playlist::with(|list| list.order().iter().position(|item| item.as_path() == Path::new(path))).map(|index| index as u32)
+    playlist::with(|list| list.order().iter().position(|item| item.to_stored() == path)).map(|index| index as u32)
 }
 
 /// The rows of the view that are selected, in order.
@@ -973,7 +982,7 @@ fn selected_positions(selection: &gtk::MultiSelection) -> Vec<u32> {
         return Vec::new();
     }
     playlist::with(|list| {
-        list.order().iter().enumerate().filter(|(_, path)| paths.contains(path.to_string_lossy().as_ref())).map(|(index, _)| index as u32).collect()
+        list.order().iter().enumerate().filter(|(_, path)| paths.contains(&path.to_stored())).map(|(index, _)| index as u32).collect()
     })
 }
 

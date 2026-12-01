@@ -6,7 +6,7 @@ use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::{HashMap, VecDeque};
 use std::hash::{Hash, Hasher};
 use std::io::Read;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
 use std::rc::Rc;
 
@@ -17,6 +17,7 @@ use super::thumbnail::run_program;
 use crate::storage::file_settings::content_hash;
 use crate::storage::media_index::MediaIndex;
 use crate::storage::metadata_store::{MetadataStore, Stored};
+use crate::vfs::{blocking, Location};
 
 /// Files probed at the same time.
 const MAX_JOBS: usize = 3;
@@ -93,8 +94,8 @@ struct Known {
 /// How many files' metadata is kept in memory. Past this the memory is cleared, and the files are read again when asked.
 const MAX_KNOWN: usize = 20_000;
 
-/// A file to probe: its path, modification time in seconds, and size in bytes.
-type Key = (PathBuf, i64, u64);
+/// A file to probe: its location, modification time in seconds, and size in bytes.
+type Key = (Location, i64, u64);
 
 /// A request for a file's metadata. `wanted` says whether it is still needed.
 struct Waiter {
@@ -106,7 +107,7 @@ struct Inner {
     /// The database, opened the first time metadata is needed. `None` if it could not be opened, so metadata is read but
     /// not kept between runs.
     store: OnceCell<Option<Rc<dyn MetadataStore>>>,
-    known: RefCell<HashMap<PathBuf, Known>>,
+    known: RefCell<HashMap<Location, Known>>,
     waiters: RefCell<HashMap<Key, Vec<Waiter>>>,
     queue: RefCell<VecDeque<Key>>,
     running: Cell<usize>,
@@ -158,7 +159,7 @@ impl MediaInfo {
 
     /// The metadata of the file at `path`, if it is known for this modification time and size: from memory, or else from
     /// the store. Nothing is read here; a caller that gets nothing queues a read with `request`.
-    pub fn get(&self, path: &Path, mtime: i64, size: u64) -> Option<MediaMetadata> {
+    pub fn get(&self, path: &Location, mtime: i64, size: u64) -> Option<MediaMetadata> {
         {
             let known = self.inner.known.borrow();
             if let Some(known) = known.get(path).filter(|known| known.mtime == mtime && known.size == size) {
@@ -166,12 +167,12 @@ impl MediaInfo {
             }
         }
         let stored = self.store().lookup(path, mtime, size)?;
-        self.remember(path.to_path_buf(), mtime, size, stored.metadata.clone());
+        self.remember(path.clone(), mtime, size, stored.metadata.clone());
         Some(stored.metadata)
     }
 
     /// Keeps the metadata of a file in memory, clearing what is kept first if it is full.
-    fn remember(&self, path: PathBuf, mtime: i64, size: u64, metadata: MediaMetadata) {
+    fn remember(&self, path: Location, mtime: i64, size: u64, metadata: MediaMetadata) {
         let mut known = self.inner.known.borrow_mut();
         if known.len() >= MAX_KNOWN {
             known.clear();
@@ -183,7 +184,7 @@ impl MediaInfo {
     /// `on_ready` is called once it is, as long as `wanted` still says it is needed.
     pub fn request(
         &self,
-        path: &Path,
+        path: &Location,
         mtime: i64,
         size: u64,
         wanted: impl Fn() -> bool + 'static,
@@ -192,7 +193,7 @@ impl MediaInfo {
         if let Some(metadata) = self.get(path, mtime, size) {
             return Some(metadata);
         }
-        let key: Key = (path.to_path_buf(), mtime, size);
+        let key: Key = (path.clone(), mtime, size);
         crate::debug_log!("playlist-debug: metadata request {} queued={} running={}", anonymous(path), self.inner.queue.borrow().len(), self.inner.running.get());
         let waiter = Waiter {
             wanted: Rc::new(wanted),
@@ -217,13 +218,13 @@ impl MediaInfo {
     }
 
     /// Whether a request for the metadata of the file at `path` is still waiting for it.
-    pub fn is_pending(&self, path: &Path, mtime: i64, size: u64) -> bool {
-        self.inner.waiters.borrow().contains_key(&(path.to_path_buf(), mtime, size))
+    pub fn is_pending(&self, path: &Location, mtime: i64, size: u64) -> bool {
+        self.inner.waiters.borrow().contains_key(&(path.clone(), mtime, size))
     }
 
     /// Moves the file at `path` to the front of the queue, where the next read is taken from, if it is queued.
-    pub fn prioritise(&self, path: &Path, mtime: i64, size: u64) {
-        let key: Key = (path.to_path_buf(), mtime, size);
+    pub fn prioritise(&self, path: &Location, mtime: i64, size: u64) {
+        let key: Key = (path.clone(), mtime, size);
         let mut queue = self.inner.queue.borrow_mut();
         if let Some(position) = queue.iter().position(|queued| queued == &key) {
             queue.remove(position);
@@ -279,11 +280,11 @@ impl MediaInfo {
 }
 
 /// A stand-in for a file's name in logs: a hash of the path, with the extension kept.
-pub fn anonymous(path: &Path) -> String {
+pub fn anonymous(path: &Location) -> String {
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     path.hash(&mut hasher);
     match path.extension() {
-        Some(extension) => format!("{:016x}.{}", hasher.finish(), extension.to_string_lossy()),
+        Some(extension) => format!("{:016x}.{extension}", hasher.finish()),
         None => format!("{:016x}", hasher.finish()),
     }
 }
@@ -304,12 +305,14 @@ async fn run(info: MediaInfo, key: Key) {
 /// The metadata of the file in `key`, read with `ffprobe`, with its content hash if `keeps_hash`. `None` if `ffprobe`
 /// cannot be run.
 fn read(key: &Key, keeps_hash: bool) -> Option<Stored> {
-    let path = &key.0;
-    let probe = run_ffprobe(path).ok()?.unwrap_or(Value::Null);
+    let location = &key.0;
+    // `ffprobe` needs a path, so a file without one is copied to the cache.
+    let path = blocking::local_copy(location).ok()?;
+    let probe = run_ffprobe(&path).ok()?.unwrap_or(Value::Null);
     let mut metadata = MediaMetadata::from_probe(&probe);
-    size_from_header(&mut metadata, path);
-    let hash = if keeps_hash { content_hash(path).ok() } else { None };
-    let file_type = mime_type(path);
+    size_from_header(&mut metadata, &path);
+    let hash = if keeps_hash { content_hash(location).ok() } else { None };
+    let file_type = mime_type(&path);
     Some(Stored { metadata, hash, file_type: Some(file_type), probe: Some(probe) })
 }
 
@@ -342,15 +345,15 @@ fn size_from_header(metadata: &mut MediaMetadata, path: &Path) {
 struct NoStore;
 
 impl MetadataStore for NoStore {
-    fn lookup(&self, _path: &Path, _mtime: i64, _size: u64) -> Option<Stored> {
+    fn lookup(&self, _path: &Location, _mtime: i64, _size: u64) -> Option<Stored> {
         None
     }
 
-    fn record(&self, _path: &Path, _mtime: i64, _size: u64, _stored: &Stored) -> std::io::Result<()> {
+    fn record(&self, _path: &Location, _mtime: i64, _size: u64, _stored: &Stored) -> std::io::Result<()> {
         Ok(())
     }
 
-    fn forget(&self, _path: &Path) -> std::io::Result<()> {
+    fn forget(&self, _path: &Location) -> std::io::Result<()> {
         Ok(())
     }
 

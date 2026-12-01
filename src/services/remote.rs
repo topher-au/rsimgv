@@ -1,5 +1,8 @@
 //! The IPC methods, run on the GTK thread against the window. Each takes JSON parameters and returns JSON.
 //!
+//! A "path" parameter takes a local path or a URI such as sftp://host/folder; results give local files as paths and
+//! everything else as URIs.
+//!
 //!   actions.list    {}                       -> {"actions": [{"name", "label", "description", "scope", "contexts", "icon", "defaults",
 //!                                                "value", "target"}, ...]}
 //!                   value is null unless the action takes a number from actions.run: {"label", "unit", "min", "max",
@@ -101,7 +104,6 @@
 //! "tab" in tabs.files and tabs.select is a tab id, or "current" for the selected tab. "index" is a tab's
 //! position, counted from 0 in tab order.
 
-use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
 use glib::variant::ToVariant;
@@ -110,6 +112,7 @@ use gtk::prelude::*;
 use serde_json::{json, Map, Value};
 use serde_yaml_ng::{Mapping, Value as YamlValue};
 
+use crate::vfs::{self, Location, Metadata};
 use crate::fs::metadata::{MediaInfo, MediaMetadata};
 use crate::fs::thumbnail;
 use crate::settings::{app_settings, Settings};
@@ -223,7 +226,7 @@ pub fn handle(window: &Window, method: &str, params: &Value) -> Result<Value, Er
             };
             let playback = item.playback.as_ref();
             Ok(json!({
-                "directory": item.path.parent().map(|dir| dir.to_string_lossy().into_owned()),
+                "directory": item.path.parent().map(|dir| dir.to_stored()),
                 "filename": item.path.file_name().map(|name| name.to_string_lossy().into_owned()),
                 "position": playback.map(|playback| playback.position),
                 "duration": playback.and_then(|playback| playback.duration),
@@ -263,7 +266,7 @@ pub fn handle(window: &Window, method: &str, params: &Value) -> Result<Value, Er
         }
         "upscaled.path" => {
             let original = match optional_text(params, "path")? {
-                Some(path) => PathBuf::from(path),
+                Some(path) => location(path),
                 None => window
                     .viewer_item()
                     .map(|item| item.path)
@@ -291,7 +294,7 @@ pub fn handle(window: &Window, method: &str, params: &Value) -> Result<Value, Er
             }))?;
             let thumbnails = path_list_param(params)?
                 .into_iter()
-                .map(|path| match thumbnail::cached_still_png(Path::new(path), size as i32) {
+                .map(|path| match thumbnail::cached_still_png(&location(path), size as i32) {
                     Some((pixels, png)) => {
                         let picture = image_encode::transcode(&png, &options)?;
                         Ok(json!({
@@ -436,7 +439,7 @@ pub fn handle(window: &Window, method: &str, params: &Value) -> Result<Value, Er
             Ok(json!({"settings": settings}))
         }
         "window.info" => Ok(json!({
-            "current_path": window.current_path().map(|path| path.to_string_lossy().into_owned()),
+            "current_path": window.current_path().map(|path| path.to_stored()),
             "selected_file": window.selected_file(),
             "show_sidebar": window.show_sidebar(),
         })),
@@ -453,7 +456,7 @@ pub fn handle(window: &Window, method: &str, params: &Value) -> Result<Value, Er
                     json!({
                         "id": tab.id,
                         "index": tab.index,
-                        "path": tab.path.as_ref().map(|path| path.to_string_lossy()),
+                        "path": tab.path.as_ref().map(|path| path.to_stored()),
                         "active": tab.active,
                     })
                 })
@@ -466,8 +469,8 @@ pub fn handle(window: &Window, method: &str, params: &Value) -> Result<Value, Er
             Ok(json!({"id": id, "index": index}))
         }
         "tabs.open" => {
-            let path = Path::new(text_param(params, "path")?);
-            if !path.is_dir() {
+            let path = &location_param(params, "path")?;
+            if !file_facts(path).is_some_and(|(is_dir, _, _)| is_dir) {
                 return Err(Error::new("not_a_folder", format!("{} is not a folder", path.display())));
             }
             let activate = params.get("activate").and_then(Value::as_bool).unwrap_or(false);
@@ -490,7 +493,7 @@ pub fn handle(window: &Window, method: &str, params: &Value) -> Result<Value, Er
             let files = window.tab_files(id).ok_or_else(|| no_tab(id))?;
             let files: Vec<Value> = files
                 .iter()
-                .map(|file| json!({"name": file.name, "path": file.path.to_string_lossy(), "is_dir": file.is_dir}))
+                .map(|file| json!({"name": file.name, "path": file.path.to_stored(), "is_dir": file.is_dir}))
                 .collect();
             Ok(json!({"files": files}))
         }
@@ -514,16 +517,16 @@ pub fn handle(window: &Window, method: &str, params: &Value) -> Result<Value, Er
         }
         "navigate.next" | "navigate.previous" => {
             let forward = method == "navigate.next";
-            let path = window.step_folder(forward).map(|path| path.to_string_lossy().into_owned());
+            let path = window.step_folder(forward).map(|path| path.to_stored());
             Ok(json!({"path": path}))
         }
         "navigate.next_media" | "navigate.previous_media" => {
             let forward = method == "navigate.next_media";
-            let path = window.step_media_folder(forward).map(|path| path.to_string_lossy().into_owned());
+            let path = window.step_media_folder(forward).map(|path| path.to_stored());
             Ok(json!({"path": path}))
         }
         "navigate.to" => {
-            let path = Path::new(text_param(params, "path")?);
+            let path = &location_param(params, "path")?;
             if window.navigate(path) {
                 Ok(json!({}))
             } else {
@@ -537,7 +540,7 @@ pub fn handle(window: &Window, method: &str, params: &Value) -> Result<Value, Er
                     let listed = window.tab_files(id).ok_or_else(|| no_tab(id))?;
                     listed.into_iter().map(|file| (file.name, file.path)).collect()
                 }
-                Some(_) => folder_entries(Path::new(text_param(params, "path")?))?,
+                Some(_) => folder_entries(&location_param(params, "path")?)?,
             };
             let mut map = serde_json::Map::new();
             for (name, path) in files {
@@ -558,7 +561,7 @@ pub fn handle(window: &Window, method: &str, params: &Value) -> Result<Value, Er
             "index": window.selected_position(),
         })),
         "files.marked" => {
-            let paths: Vec<String> = window.marked_paths().iter().map(|path| path.to_string_lossy().into_owned()).collect();
+            let paths: Vec<String> = window.marked_paths().iter().map(|path| path.to_stored()).collect();
             Ok(json!({"paths": paths}))
         }
         "files.search" => search_files(window, params),
@@ -568,7 +571,7 @@ pub fn handle(window: &Window, method: &str, params: &Value) -> Result<Value, Er
                 .iter()
                 .map(|path| {
                     json!({
-                        "path": path.to_string_lossy(),
+                        "path": path.to_stored(),
                         "title": playlist.title(path),
                         "played": playlist.is_played(path),
                         "duration": playlist.duration(path),
@@ -593,7 +596,7 @@ pub fn handle(window: &Window, method: &str, params: &Value) -> Result<Value, Er
             }
         }
         "bookmarks.add" => {
-            let path = Path::new(text_param(params, "path")?);
+            let path = &location_param(params, "path")?;
             let name = match params.get("name") {
                 None | Some(Value::Null) => None,
                 Some(_) => Some(text_param(params, "name")?.to_owned()),
@@ -604,7 +607,7 @@ pub fn handle(window: &Window, method: &str, params: &Value) -> Result<Value, Er
         "bookmarks.list" => {
             let bookmarks = bookmarks::with(|list| {
                 list.iter()
-                    .map(|bookmark| json!({"name": bookmark.name, "path": bookmark.path.to_string_lossy()}))
+                    .map(|bookmark| json!({"name": bookmark.name, "path": bookmark.path.to_stored()}))
                     .collect::<Vec<Value>>()
             });
             Ok(json!({"bookmarks": bookmarks}))
@@ -654,7 +657,7 @@ pub fn handle(window: &Window, method: &str, params: &Value) -> Result<Value, Er
             }
         }
         "bookmarks.remove" => {
-            let path = Path::new(text_param(params, "path")?);
+            let path = &location_param(params, "path")?;
             window.remove_bookmark(path);
             Ok(json!({}))
         }
@@ -696,8 +699,9 @@ pub fn handle(window: &Window, method: &str, params: &Value) -> Result<Value, Er
 }
 
 /// The MIME type of a file, guessed from its name.
-fn mime_type(path: &Path) -> Option<String> {
-    let (content_type, _) = gio::content_type_guess(Some(path), None::<&[u8]>);
+fn mime_type(location: &Location) -> Option<String> {
+    let name = location.name();
+    let (content_type, _) = gio::content_type_guess(Some(std::path::Path::new(&name)), None::<&[u8]>);
     gio::content_type_get_mime_type(&content_type).map(|mime| mime.to_string())
 }
 
@@ -715,19 +719,17 @@ fn path_list_param(params: &Value) -> Result<Vec<&str>, Error> {
 /// What the file system and the app say about the file at `path`. A picture or video whose metadata is not read yet is
 /// queued to be read, so its "media" is null and "media_pending" is true until a later request finds it.
 fn file_metadata(path: &str) -> Value {
-    let file = Path::new(path);
-    let Ok(metadata) = std::fs::metadata(file) else {
+    let file = location(path);
+    let Some((is_dir, size, modified)) = file_facts(&file) else {
         return json!({"path": path, "error": "no_such_file"});
     };
-    let is_dir = metadata.is_dir();
-    let modified = metadata.modified().ok().and_then(|time| time.duration_since(UNIX_EPOCH).ok());
-    let mime = mime_type(file);
+    let mime = mime_type(&file);
     let mut info = json!({
         "path": path,
         "name": file.file_name().map(|name| name.to_string_lossy().into_owned()),
         "is_dir": is_dir,
-        "size": (!is_dir).then(|| metadata.len()),
-        "modified": modified.map(|since| since.as_secs_f64()),
+        "size": (!is_dir).then_some(size),
+        "modified": modified,
         "mime_type": mime,
         "media": null,
         "media_pending": false,
@@ -735,12 +737,12 @@ fn file_metadata(path: &str) -> Value {
     let picture_or_video = mime.as_deref().is_some_and(|mime| mime.starts_with("image/") || mime.starts_with("video/"));
     if !is_dir && picture_or_video {
         // The playlist keys its metadata by the modification time in whole seconds, and the size.
-        let mtime = modified.map_or(0, |since| since.as_secs() as i64);
+        let mtime = modified.map_or(0, |seconds| seconds as i64);
         let media_info = MediaInfo::shared();
-        match media_info.get(file, mtime, metadata.len()) {
+        match media_info.get(&file, mtime, size) {
             Some(read) => info["media"] = media_json(&read),
             None => {
-                media_info.request(file, mtime, metadata.len(), || true, || {});
+                media_info.request(&file, mtime, size, || true, || {});
                 info["media_pending"] = json!(true);
             }
         }
@@ -762,7 +764,7 @@ fn media_json(media: &MediaMetadata) -> Value {
 
 /// The state saved for the file at `path`. Reading it hashes the file, so it follows the file by content.
 fn file_state(path: &str) -> Result<FileSettings, Error> {
-    FileSettings::for_path(Path::new(path))
+    FileSettings::for_file(&location(path))
         .map_err(|err| Error::new("file_error", format!("could not read the state of {path}: {err}")))
 }
 
@@ -1013,29 +1015,56 @@ fn count_param(params: &Value, key: &str) -> Result<u32, Error> {
     }
 }
 
-/// The name and path of each item in a folder on disk, sorted by name, hidden items included.
-fn folder_entries(folder: &Path) -> Result<Vec<(String, PathBuf)>, Error> {
-    let read = std::fs::read_dir(folder)
+/// The location a request's parameter names: a path, or a URI.
+fn location_param(params: &Value, key: &str) -> Result<Location, Error> {
+    Ok(location(text_param(params, key)?))
+}
+
+/// The location `text` names, with the provider of its scheme made ready, since what follows may use it straight away.
+fn location(text: &str) -> Location {
+    let location = Location::from_stored(text);
+    // A scheme nothing provides is reported by whatever reads the location.
+    let _ = vfs::provider_for(&location);
+    location
+}
+
+/// Everything listed in `folder`, as each file's metadata.
+fn listing(folder: &Location) -> Result<Vec<Metadata>, vfs::VfsError> {
+    let provider = vfs::provider_for(folder)?;
+    let mut files = Vec::new();
+    provider.list(folder, &vfs::Cancel::new(), &mut |batch| files.extend(batch))?;
+    Ok(files)
+}
+
+/// The name and location of each item in a folder, sorted by name, hidden items included.
+fn folder_entries(folder: &Location) -> Result<Vec<(String, Location)>, Error> {
+    let files = listing(folder)
         .map_err(|err| Error::new("not_a_folder", format!("cannot list {}: {err}", folder.display())))?;
-    let mut entries: Vec<(String, PathBuf)> = read
-        .flatten()
-        .map(|entry| (entry.file_name().to_string_lossy().into_owned(), entry.path()))
-        .collect();
+    let mut entries: Vec<(String, Location)> =
+        files.into_iter().map(|file| (file.name.to_string_lossy().into_owned(), folder.join(file.name))).collect();
     entries.sort();
     Ok(entries)
 }
 
+/// Whether a file is a folder, its size, and when it was last modified, in seconds since the Unix epoch.
+fn file_facts(location: &Location) -> Option<(bool, u64, Option<f64>)> {
+    if let Some(path) = location.as_local_path() {
+        let metadata = std::fs::metadata(path).ok()?;
+        let modified = metadata.modified().ok().and_then(|time| time.duration_since(UNIX_EPOCH).ok());
+        return Some((metadata.is_dir(), metadata.len(), modified.map(|since| since.as_secs_f64())));
+    }
+    let file = vfs::provider_for(location).ok()?.stat(location).ok()?;
+    Some((file.is_dir(), file.size, file.modified.map(|seconds| seconds as f64)))
+}
+
 /// What the IPC says about one item: its path, whether it is a folder, its size in bytes for a file, and when it
 /// was last modified, in seconds since the Unix epoch.
-fn file_info(path: &Path) -> Value {
-    let metadata = std::fs::metadata(path).ok();
-    let is_dir = metadata.as_ref().is_some_and(|metadata| metadata.is_dir());
-    let size = metadata.as_ref().filter(|metadata| !metadata.is_dir()).map(|metadata| metadata.len());
-    let modified = metadata
-        .and_then(|metadata| metadata.modified().ok())
-        .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
-        .map(|since| since.as_secs_f64());
-    json!({"path": path.to_string_lossy(), "is_dir": is_dir, "size": size, "modified": modified})
+fn file_info(location: &Location) -> Value {
+    let facts = file_facts(location);
+    let is_dir = facts.is_some_and(|(is_dir, _, _)| is_dir);
+    let size = facts.filter(|(is_dir, _, _)| !is_dir).map(|(_, size, _)| size);
+    let modified = facts.and_then(|(_, _, modified)| modified);
+    json!({"path": location.to_stored(), "is_dir": is_dir, "size": size, "modified": modified})
 }
 
 /// The most items a search looks at, because it runs on the window's thread.
@@ -1070,10 +1099,10 @@ fn search_files(window: &Window, params: &Value) -> Result<Value, Error> {
             as usize,
     };
     let root = match optional_text(params, "path")? {
-        Some(path) => PathBuf::from(path),
+        Some(path) => location(path),
         None => window.current_path().ok_or_else(|| Error::new("no_folder", "no folder is shown"))?,
     };
-    if !root.is_dir() {
+    if !file_facts(&root).is_some_and(|(is_dir, _, _)| is_dir) {
         return Err(Error::new("not_a_folder", format!("{} is not a folder", root.display())));
     }
 
@@ -1082,12 +1111,12 @@ fn search_files(window: &Window, params: &Value) -> Result<Value, Error> {
     let mut pending = 0usize;
     let mut scanned = 0usize;
     let mut truncated = false;
-    let mut matches: Vec<PathBuf> = Vec::new();
+    let mut matches: Vec<Location> = Vec::new();
     let mut folders = vec![root.clone()];
     'walk: while let Some(folder) = folders.pop() {
-        let Ok(read) = std::fs::read_dir(&folder) else { continue };
-        for entry in read.flatten() {
-            let name = entry.file_name().to_string_lossy().into_owned();
+        let Ok(files) = listing(&folder) else { continue };
+        for file in files {
+            let name = file.name.to_string_lossy().into_owned();
             if name.starts_with('.') {
                 continue;
             }
@@ -1096,23 +1125,23 @@ fn search_files(window: &Window, params: &Value) -> Result<Value, Error> {
                 truncated = true;
                 break 'walk;
             }
-            let path = entry.path();
-            let Ok(metadata) = std::fs::metadata(&path) else { continue };
-            if metadata.is_dir() && recursive {
+            let path = folder.join(&file.name);
+            let is_dir = file.is_dir();
+            if is_dir && recursive {
                 folders.push(path.clone());
             }
-            let modified = metadata.modified().ok().and_then(|time| time.duration_since(UNIX_EPOCH).ok()).map_or(0, |since| since.as_secs() as i64);
+            let modified = file.modified.unwrap_or_default();
             let mime = mime_type(&path).unwrap_or_default();
             let mut facts = Facts {
                 name,
                 content_type: mime.clone(),
-                size: if metadata.is_dir() { 0 } else { metadata.len() },
+                size: if is_dir { 0 } else { file.size },
                 modified,
                 ..Facts::default()
             };
             let picture_or_video = mime.starts_with("image/") || mime.starts_with("video/");
-            if needs_metadata && !metadata.is_dir() && picture_or_video {
-                match media_info.get(&path, modified, metadata.len()) {
+            if needs_metadata && !is_dir && picture_or_video {
+                match media_info.get(&path, modified, file.size) {
                     Some(read) => {
                         facts.width = read.width;
                         facts.height = read.height;
@@ -1120,7 +1149,7 @@ fn search_files(window: &Window, params: &Value) -> Result<Value, Error> {
                         facts.duration = read.duration;
                     }
                     None => {
-                        media_info.request(&path, modified, metadata.len(), || true, || {});
+                        media_info.request(&path, modified, file.size, || true, || {});
                         pending += 1;
                     }
                 }
@@ -1142,7 +1171,7 @@ fn search_files(window: &Window, params: &Value) -> Result<Value, Error> {
         })
         .collect();
     Ok(json!({
-        "path": root.to_string_lossy(),
+        "path": root.to_stored(),
         "total": total,
         "files": files,
         "truncated": truncated,

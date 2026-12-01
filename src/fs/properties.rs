@@ -4,17 +4,11 @@
 //! and written, and a row that mixes files that differ shows no choice until one is made.
 
 use std::os::unix::fs::MetadataExt;
-use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use gtk::{gio, glib};
 
-use gio::prelude::*;
-
-/// The attributes the dialog reads of a file.
-const ATTRIBUTES: &str = "standard::display-name,standard::type,standard::size,standard::content-type,\
-standard::is-symlink,standard::symlink-target,time::modified,time::access,time::created,unix::mode,unix::uid,\
-unix::gid,owner::user,owner::group";
+use crate::vfs::{blocking, Location};
 
 /// How many names a selection of several files lists, before it is only counted.
 pub const MAX_LISTED_NAMES: usize = 5;
@@ -22,7 +16,7 @@ pub const MAX_LISTED_NAMES: usize = 5;
 /// What is known of one file at one moment.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct FileFacts {
-    pub path: PathBuf,
+    pub location: Location,
     pub name: String,
     pub is_dir: bool,
     pub is_symlink: bool,
@@ -37,42 +31,36 @@ pub struct FileFacts {
     pub mode: Option<u32>,
     pub owner: Option<String>,
     pub group: Option<String>,
-    /// Whether the user may change the file's permissions: they own it, or are root.
+    pub group_id: Option<u32>,
+    /// Whether the user may change the file's permissions: its provider can, and they own it or are root.
     pub can_set_permissions: bool,
 }
 
 impl FileFacts {
-    /// Reads the facts of the file at `path`. This reads the disk, so it runs on a worker thread.
-    pub fn query(path: &Path) -> Result<Self, String> {
-        let info = gio::File::for_path(path)
-            .query_info(ATTRIBUTES, gio::FileQueryInfoFlags::NOFOLLOW_SYMLINKS, gio::Cancellable::NONE)
-            .map_err(|err| err.to_string())?;
-        let seconds = |attribute: &str| info.has_attribute(attribute).then(|| info.attribute_uint64(attribute) as i64);
-        let owner = info.attribute_string("owner::user").map(|owner| owner.to_string());
-        let is_symlink = info.is_symlink();
-        // A link is described by what it points at, as Nautilus does, except for the link itself.
-        let target = if is_symlink { std::fs::metadata(path).ok() } else { None };
-        let is_dir = match &target {
-            Some(target) => target.is_dir(),
-            None => info.file_type() == gio::FileType::Directory,
-        };
+    /// Reads the facts of the file at `location`. This reads the disk, so it runs on a worker thread.
+    pub fn query(location: &Location) -> Result<Self, String> {
+        let provider = blocking::provider_for(location).map_err(|err| err.to_string())?;
+        let file = provider.details(location).map_err(|err| err.to_string())?;
         let me = glib::user_name().to_string_lossy().into_owned();
+        let owned = file.owner.as_deref() == Some(me.as_str()) || me == "root";
         Ok(Self {
-            path: path.to_path_buf(),
-            name: info.display_name().to_string(),
-            is_dir,
-            is_symlink,
-            link_target: is_symlink.then(|| info.symlink_target()).flatten().map(|target| target.to_string_lossy().into_owned()),
-            content_type: info.content_type().map(|kind| kind.to_string()),
-            size: info.size().max(0) as u64,
-            modified: seconds("time::modified"),
-            accessed: seconds("time::access"),
-            created: seconds("time::created"),
-            mode: info.has_attribute("unix::mode").then(|| info.attribute_uint32("unix::mode") & 0o7777),
-            // A link has the permissions of nothing it can change, and the target is another file.
-            can_set_permissions: !is_symlink && (owner.as_deref() == Some(me.as_str()) || me == "root"),
-            owner,
-            group: info.attribute_string("owner::group").map(|group| group.to_string()),
+            location: location.clone(),
+            is_dir: file.is_dir(),
+            is_symlink: file.is_symlink,
+            link_target: file.symlink_target,
+            content_type: file.content_type,
+            size: file.size,
+            modified: file.modified,
+            accessed: file.accessed,
+            created: file.created,
+            mode: file.mode,
+            // A link has the permissions of nothing it can change, and the target is another file. A file of no owner
+            // is one whose filesystem does not say, and leaves it to the filesystem to refuse.
+            can_set_permissions: !file.is_symlink && provider.capabilities().set_mode && (owned || file.owner.is_none()),
+            owner: file.owner,
+            group: file.group,
+            group_id: file.group_id,
+            name: file.display_name,
         })
     }
 }
@@ -145,53 +133,54 @@ pub struct Counts {
     pub unreadable: bool,
 }
 
-/// The paths in `paths` that are not inside another of them, since the contents of a folder in the selection are
-/// counted with it.
-fn outermost(paths: &[PathBuf]) -> Vec<&PathBuf> {
-    paths
+/// The locations in `locations` that are not inside another of them, since the contents of a folder in the selection
+/// are counted with it.
+fn outermost(locations: &[Location]) -> Vec<&Location> {
+    locations
         .iter()
-        .filter(|path| !paths.iter().any(|other| other != *path && path.starts_with(other) && other.is_dir()))
+        .filter(|location| {
+            !locations.iter().any(|other| {
+                other != *location && location.starts_with(other) && blocking::stat(other).is_ok_and(|file| file.is_dir())
+            })
+        })
         .collect()
 }
 
-/// Counts what `paths` hold: a file counts for itself, a folder for everything under it. Links are counted and not
+/// Counts what `locations` hold: a file counts for itself, a folder for everything under it. Links are counted and not
 /// followed, so a link back up the tree cannot make the count endless. `progress` is told the count as it grows, and
 /// the count stops early if `cancel` is set. This reads the disk, so it runs on a worker thread.
-pub fn count_contents(paths: &[PathBuf], cancel: &AtomicBool, progress: &mut dyn FnMut(&Counts)) -> Counts {
+pub fn count_contents(locations: &[Location], cancel: &AtomicBool, progress: &mut dyn FnMut(&Counts)) -> Counts {
     const REPORT_EVERY: u64 = 200;
     let mut counts = Counts::default();
     let mut since_report = 0;
-    let mut stack: Vec<PathBuf> = Vec::new();
-    for path in outermost(paths) {
-        let Ok(meta) = std::fs::symlink_metadata(path) else {
+    let mut stack: Vec<Location> = Vec::new();
+    for location in outermost(locations) {
+        let Ok(file) = blocking::details(location) else {
             counts.unreadable = true;
             continue;
         };
-        if !meta.is_dir() {
+        if file.is_symlink || !file.is_dir() {
             counts.items += 1;
-            counts.size += meta.len();
+            counts.size += file.size;
             continue;
         }
-        stack.push(path.clone());
+        stack.push(location.clone());
         while let Some(folder) = stack.pop() {
             if cancel.load(Ordering::Relaxed) {
                 return counts;
             }
-            let Ok(entries) = std::fs::read_dir(&folder) else {
+            let Ok((files, complete)) = blocking::provider_for(&folder).and_then(|provider| provider.usage(&folder)) else {
                 counts.unreadable = true;
                 continue;
             };
-            for entry in entries {
-                let Ok(entry) = entry else {
-                    counts.unreadable = true;
-                    continue;
-                };
+            counts.unreadable |= !complete;
+            for file in files {
                 counts.items += 1;
                 since_report += 1;
-                match entry.file_type() {
-                    Ok(kind) if kind.is_dir() => stack.push(entry.path()),
-                    Ok(_) => counts.size += entry.metadata().map_or(0, |meta| meta.len()),
-                    Err(_) => counts.unreadable = true,
+                if file.is_dir {
+                    stack.push(folder.join(&file.name));
+                } else {
+                    counts.size += file.size;
                 }
                 if since_report >= REPORT_EVERY {
                     since_report = 0;
@@ -403,40 +392,37 @@ impl std::ops::BitAnd for Access {
 
 /// The new mode of each of `files` of `kind` once `who` is given `access`. Files that already have the mode, or whose
 /// permissions the user cannot change, are left out.
-pub fn modes_for_access(files: &[FileFacts], kind: Kind, who: Who, access: Access) -> Vec<(PathBuf, u32)> {
+pub fn modes_for_access(files: &[FileFacts], kind: Kind, who: Who, access: Access) -> Vec<(Location, u32)> {
     let mask = access_mask(kind == Kind::Folders);
     changed_modes(files, kind, |mode| access.applied(mode, who, mask))
 }
 
 /// The new mode of each of `files` once their execute bits are all set or all cleared.
-pub fn modes_for_executable(files: &[FileFacts], on: bool) -> Vec<(PathBuf, u32)> {
+pub fn modes_for_executable(files: &[FileFacts], on: bool) -> Vec<(Location, u32)> {
     changed_modes(files, Kind::Files, |mode| if on { mode | 0o111 } else { mode & !0o111 })
 }
 
-fn changed_modes(files: &[FileFacts], kind: Kind, change: impl Fn(u32) -> u32) -> Vec<(PathBuf, u32)> {
+fn changed_modes(files: &[FileFacts], kind: Kind, change: impl Fn(u32) -> u32) -> Vec<(Location, u32)> {
     files
         .iter()
         .filter(|file| kind.matches(file) && file.can_set_permissions)
         .filter_map(|file| {
             let mode = file.mode?;
             let new = change(mode);
-            (new != mode).then(|| (file.path.clone(), new))
+            (new != mode).then(|| (file.location.clone(), new))
         })
         .collect()
 }
 
-/// Sets the permission bits of the file at `path` to `mode`. This writes the disk, so it runs on a worker thread.
-pub fn set_mode(path: &Path, mode: u32) -> Result<(), String> {
-    gio::File::for_path(path)
-        .set_attribute_uint32("unix::mode", mode, gio::FileQueryInfoFlags::NONE, gio::Cancellable::NONE)
-        .map_err(|err| err.to_string())
+/// Sets the permission bits of the file at `location` to `mode`. This writes the disk, so it runs on a worker thread.
+pub fn set_mode(location: &Location, mode: u32) -> Result<(), String> {
+    blocking::set_mode(location, mode).map_err(|err| err.to_string())
 }
 
-/// The bytes free on the filesystem the file at `path` is on, if that is known. This reads the disk, so it runs on a
-/// worker thread.
-pub fn free_space(path: &Path) -> Option<u64> {
-    let info = gio::File::for_path(path).query_filesystem_info("filesystem::free", gio::Cancellable::NONE).ok()?;
-    info.has_attribute("filesystem::free").then(|| info.attribute_uint64("filesystem::free"))
+/// The bytes free on the filesystem the file at `location` is on, if that is known. This reads the disk, so it runs on
+/// a worker thread.
+pub fn free_space(location: &Location) -> Option<u64> {
+    blocking::free_space(location)
 }
 
 /// The class of the user among a file's: the owner if they own it, else the group if it is the group they run in,
@@ -447,8 +433,7 @@ pub fn class_of(file: &FileFacts) -> Who {
         return Who::Owner;
     }
     let group = std::fs::metadata("/proc/self").ok().map(|meta| meta.gid());
-    let file_group = file.path.symlink_metadata().ok().map(|meta| meta.gid());
-    if group.is_some() && group == file_group {
+    if group.is_some() && group == file.group_id {
         Who::Group
     } else {
         Who::Others
@@ -461,7 +446,7 @@ mod tests {
 
     fn file(name: &str, is_dir: bool, mode: u32) -> FileFacts {
         FileFacts {
-            path: PathBuf::from("/d").join(name),
+            location: Location::local("/d").join(name),
             name: name.to_owned(),
             is_dir,
             mode: Some(mode),
@@ -527,18 +512,18 @@ mod tests {
         let cancel = AtomicBool::new(false);
 
         // a holds b, one.txt, b/two.txt and loop, which is a link: counted, not followed.
-        let folder = count_contents(&[root.join("a")], &cancel, &mut |_| {});
+        let folder = count_contents(&[crate::vfs::Location::local(root.join("a"))], &cancel, &mut |_| {});
         assert_eq!(folder.items, 4);
         assert_eq!(folder.size - root.join("a/loop").symlink_metadata().unwrap().len(), 8);
         assert!(!folder.unreadable);
 
         // The file in the folder selected with it is not counted again, and a loose file counts for one.
-        let both = count_contents(&[root.join("a"), root.join("a/one.txt"), root.join("loose.txt")], &cancel, &mut |_| {});
+        let both = count_contents(&[crate::vfs::Location::local(root.join("a")), crate::vfs::Location::local(root.join("a/one.txt")), crate::vfs::Location::local(root.join("loose.txt"))], &cancel, &mut |_| {});
         assert_eq!(both.items, folder.items + 1);
         assert_eq!(both.size, folder.size + 2);
 
         cancel.store(true, Ordering::Relaxed);
-        assert_eq!(count_contents(&[root.join("a")], &cancel, &mut |_| {}).items, 0, "a cancelled count stops");
+        assert_eq!(count_contents(&[crate::vfs::Location::local(root.join("a"))], &cancel, &mut |_| {}).items, 0, "a cancelled count stops");
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -593,16 +578,16 @@ mod tests {
         let files = [file("a", false, 0o600), file("b", false, 0o660), file("d", true, 0o700), locked];
 
         // Group gets read and write on files: b already has it, locked cannot be changed, folders are not files.
-        assert_eq!(modes_for_access(&files, Kind::Files, Who::Group, Access::READ_WRITE), [(PathBuf::from("/d/a"), 0o660)]);
+        assert_eq!(modes_for_access(&files, Kind::Files, Who::Group, Access::READ_WRITE), [(Location::local("/d/a"), 0o660)]);
         // Others get to read and enter folders; files are left alone.
-        assert_eq!(modes_for_access(&files, Kind::Folders, Who::Others, Access::READ_EXEC), [(PathBuf::from("/d/d"), 0o705)]);
+        assert_eq!(modes_for_access(&files, Kind::Folders, Who::Others, Access::READ_EXEC), [(Location::local("/d/d"), 0o705)]);
         assert_eq!(
             modes_for_executable(&files, true),
-            [(PathBuf::from("/d/a"), 0o711), (PathBuf::from("/d/b"), 0o771)],
+            [(Location::local("/d/a"), 0o711), (Location::local("/d/b"), 0o771)],
             "executable sets all three bits, on files only"
         );
         assert!(modes_for_executable(&[file("x", false, 0o755)], true).is_empty());
-        assert_eq!(modes_for_executable(&[file("x", false, 0o755)], false), [(PathBuf::from("/d/x"), 0o644)]);
+        assert_eq!(modes_for_executable(&[file("x", false, 0o755)], false), [(Location::local("/d/x"), 0o644)]);
     }
 
     #[test]
@@ -614,20 +599,20 @@ mod tests {
         std::fs::write(&path, b"hello").unwrap();
         std::os::unix::fs::symlink(&path, dir.join("link.txt")).unwrap();
 
-        let facts = FileFacts::query(&path).unwrap();
+        let facts = FileFacts::query(&crate::vfs::Location::local(&path)).unwrap();
         assert_eq!((facts.name.as_str(), facts.size, facts.is_dir, facts.is_symlink), ("note.txt", 5, false, false));
         assert_eq!(facts.content_type.as_deref(), Some("text/plain"));
         assert!(facts.modified.is_some() && facts.mode.is_some());
         assert!(facts.can_set_permissions, "the user owns what they just made");
         assert_eq!(class_of(&facts), Who::Owner);
 
-        set_mode(&path, 0o640).unwrap();
-        assert_eq!(FileFacts::query(&path).unwrap().mode, Some(0o640));
+        set_mode(&crate::vfs::Location::local(&path), 0o640).unwrap();
+        assert_eq!(FileFacts::query(&crate::vfs::Location::local(&path)).unwrap().mode, Some(0o640));
 
-        let link = FileFacts::query(&dir.join("link.txt")).unwrap();
+        let link = FileFacts::query(&crate::vfs::Location::local(&dir.join("link.txt"))).unwrap();
         assert!(link.is_symlink && !link.is_dir);
         assert_eq!(link.link_target.as_deref(), Some(path.to_string_lossy().as_ref()));
-        assert!(FileFacts::query(&dir.join("missing")).is_err());
+        assert!(FileFacts::query(&crate::vfs::Location::local(&dir.join("missing"))).is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -1,7 +1,6 @@
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
-use std::path::{Path, PathBuf};
 
 use adw::subclass::prelude::*;
 use gio::prelude::StaticType;
@@ -31,6 +30,7 @@ use super::playlist_panel::{stamp, PlaylistPanel, SortColumn};
 use crate::media::zoom::ZOOM_STEP;
 use crate::media::orientation::Orientation;
 use crate::fs::metadata::MediaInfo;
+use crate::vfs::{self, Location};
 
 /// Where the viewer last played from, which the toggle viewer action returns to.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -69,6 +69,13 @@ mod imp {
         pub bookmarks_expander: TemplateChild<gtk::Expander>,
         #[template_child]
         pub bookmarks_list: TemplateChild<gtk::ListBox>,
+        #[template_child]
+        pub locations_expander: TemplateChild<gtk::Expander>,
+        /// The mounted volumes and the places plugins offer.
+        #[template_child]
+        pub locations_list: TemplateChild<gtk::ListBox>,
+        /// Where each row of `locations_list` goes, in their order.
+        pub(super) locations: RefCell<Vec<Location>>,
         #[template_child]
         pub playlist_split: TemplateChild<OverlaySplitView>,
         /// The sidebar on the end side that holds a plugin's chat, outside the playlist's.
@@ -132,7 +139,7 @@ mod imp {
         pub(super) active_tab: Cell<Option<u64>>,
         pub(super) next_tab: Cell<u64>,
         /// The folder the window shows. Every navigation goes through `Window::navigate`.
-        pub(super) current_path: RefCell<Option<PathBuf>>,
+        pub(super) current_path: RefCell<Option<Location>>,
         /// Set while the window pushes a path into its widgets, so the signals that come back are ignored.
         pub(super) updating: Cell<bool>,
         /// Whether the viewer is showing, in place of the browse view.
@@ -296,7 +303,7 @@ impl Window {
         show_state(split.show_sidebar());
         split.connect_show_sidebar_changed(move |_, shown| show_state(shown));
 
-        if let Err(err) = tree.set_root_path(Path::new("/")) {
+        if let Err(err) = tree.set_root_path(&Location::local("/")) {
             eprintln!("rsimgv: {err:#}");
         }
 
@@ -369,6 +376,7 @@ impl Window {
         let _ = window.imp().key_handler.set(keys);
         window.connect_sources();
         window.refresh_bookmarks();
+        window.watch_locations();
         let panel = PlaylistPanel::new(settings);
         let _ = window.imp().playlist_panel.set(panel);
         window.setup_playlist_splits(settings);
@@ -438,7 +446,7 @@ impl Window {
                 if let Some(window) = weak.upgrade() {
                     crate::plugins::queue_event(
                         "viewer.item_changed",
-                        serde_json::json!({"path": path.to_string_lossy()}),
+                        location_event(path),
                     );
                     window.update_title();
                     window.refresh_keybinds_overlay();
@@ -568,13 +576,13 @@ impl Window {
         if settings.string("start.location") != "last" {
             return;
         }
-        let file = PathBuf::from(settings.string("start.last-file").as_str());
-        let Some(file_folder) = file.parent().map(Path::to_path_buf) else { return };
-        if self.current_path().as_deref() != Some(file_folder.as_path()) {
+        let file = Location::from_stored(&settings.string("start.last-file"));
+        let Some(file_folder) = file.parent() else { return };
+        if self.current_path().as_ref() != Some(&file_folder) {
             return;
         }
         if let Some(view) = self.active_browse() {
-            let file = file.to_string_lossy().into_owned();
+            let file = file.to_stored();
             view.set_pending(&file_folder, move |view: &BrowseView| {
                 view.select_named(&file);
             });
@@ -582,7 +590,7 @@ impl Window {
     }
 
     /// The folder the window shows, or `None` before the first navigation.
-    pub fn current_path(&self) -> Option<PathBuf> {
+    pub fn current_path(&self) -> Option<Location> {
         self.imp().current_path.borrow().clone()
     }
 
@@ -658,44 +666,46 @@ impl Window {
 
     /// Records `folder`, the one the browser has open, as the last folder, for the window to open at when `start.location`
     /// is `last`. The last file stays only if it is in that folder, as it is the last one played there.
-    fn remember_directory(&self, folder: &Path) {
+    fn remember_directory(&self, folder: &Location) {
         let Some(settings) = self.imp().settings.get() else { return };
         if settings.string("start.location") != "last" {
             return;
         }
-        let _ = settings.set_string("start.last-directory", &folder.to_string_lossy());
-        let file = PathBuf::from(settings.string("start.last-file").as_str());
-        if file.parent() != Some(folder) {
+        let _ = settings.set_string("start.last-directory", &folder.to_stored());
+        let file = Location::from_stored(&settings.string("start.last-file"));
+        if file.parent().as_ref() != Some(folder) {
             let _ = settings.set_string("start.last-file", "");
         }
     }
 
     /// Records `file` as the last file played, if it is in the folder the browser has open, which is the only one the last
     /// file is kept for.
-    fn remember_file(&self, file: &Path) {
+    fn remember_file(&self, file: &Location) {
         let Some(settings) = self.imp().settings.get() else { return };
-        if settings.string("start.location") != "last" || file.parent() != self.current_path().as_deref() {
+        if settings.string("start.location") != "last" || file.parent() != self.current_path() {
             return;
         }
-        let _ = settings.set_string("start.last-file", &file.to_string_lossy());
+        let _ = settings.set_string("start.last-file", &file.to_stored());
     }
 
     /// Makes `path` the window's folder. This is the only way the folder changes: it records the
     /// visit in the history and sets the path on the path bar, the tree, the browse list and its
     /// label. Returns `false`, changing nothing, if `path` is not a directory.
-    pub fn navigate(&self, path: &Path) -> bool {
+    pub fn navigate(&self, path: &Location) -> bool {
         self.navigate_with(path, Reveal::Expand)
     }
 
-    fn navigate_with(&self, path: &Path, reveal: Reveal) -> bool {
+    fn navigate_with(&self, path: &Location, reveal: Reveal) -> bool {
         let imp = self.imp();
         if imp.updating.get() {
             return false;
         }
-        if imp.current_path.borrow().as_deref() == Some(path) {
+        if imp.current_path.borrow().as_ref() == Some(path) {
             return true;
         }
-        if !path.is_dir() {
+        // A remote place nothing is known of yet is taken to be a folder, and its listing says if it is not.
+        let known = crate::fs::known_dir(path);
+        if known == Some(false) || (known.is_none() && path.is_local()) {
             eprintln!("rsimgv: {} is not a folder", path.display());
             return false;
         }
@@ -708,7 +718,7 @@ impl Window {
                 Reveal::Expand => imp.tree.reveal_path(path),
                 Reveal::SelectOnly => imp.tree.reveal_path_selecting_only(path),
             }
-            crate::plugins::queue_event("folder.navigated", serde_json::json!({"path": path.to_string_lossy()}));
+            crate::plugins::queue_event("folder.navigated", location_event(path));
             return true;
         }
 
@@ -720,7 +730,7 @@ impl Window {
             Reveal::SelectOnly => imp.tree.reveal_path_selecting_only(path),
         }
         imp.updating.set(false);
-        crate::plugins::queue_event("folder.navigated", serde_json::json!({"path": path.to_string_lossy()}));
+        crate::plugins::queue_event("folder.navigated", location_event(path));
         true
     }
 
@@ -734,14 +744,14 @@ impl Window {
                 let (Some(window), Some(path)) = (weak.upgrade(), parameter.and_then(|p| p.get::<String>())) else {
                     return;
                 };
-                let path = PathBuf::from(path);
+                let path = Location::from_stored(&path);
                 match name {
                     "open-path" => {
                         window.navigate(&path);
                     }
-                    "open-in-new-tab" if path.is_dir() => window.open_background_tab(&path),
+                    "open-in-new-tab" if crate::fs::known_dir(&path) != Some(false) => window.open_background_tab(&path),
                     "open-in-new-window" => window.open_in_new_window(&path),
-                    "copy-path" => window.clipboard().set_text(&path.to_string_lossy()),
+                    "copy-path" => window.clipboard().set_text(&path.to_stored()),
                     "show-properties" => window.show_properties(vec![path]),
                     "rename-bookmark" => window.ask_bookmark_name("Rename Bookmark", path),
                     "remove-bookmark" => window.remove_bookmark(&path),
@@ -758,7 +768,7 @@ impl Window {
                 let (Some(window), Some(paths)) = (weak.upgrade(), parameter.and_then(|p| p.get::<Vec<String>>())) else {
                     return;
                 };
-                window.show_properties(paths.into_iter().map(PathBuf::from).collect());
+                window.show_properties(paths.into_iter().map(|text| Location::from_stored(&text)).collect());
             }
         });
         self.add_action(&action);
@@ -789,7 +799,7 @@ impl Window {
                     }
                     "tab-copy-path" => {
                         if let Some(path) = path {
-                            window.clipboard().set_text(&path.to_string_lossy());
+                            window.clipboard().set_text(&path.to_stored());
                         }
                     }
                     "tab-close-others" => {
@@ -817,7 +827,7 @@ impl Window {
     }
 
     /// The folder a tab shows: the current one for the active tab, the saved one otherwise.
-    fn tab_path(&self, id: u64) -> Option<PathBuf> {
+    fn tab_path(&self, id: u64) -> Option<Location> {
         let imp = self.imp();
         if imp.active_tab.get() == Some(id) {
             self.current_path()
@@ -827,7 +837,7 @@ impl Window {
     }
 
     /// Shows a context menu for a folder or file at (`x`, `y`) within `parent`. Folders can be opened in a tab or a window.
-    fn show_context_menu(&self, parent: &gtk::Widget, path: &Path, is_dir: bool, x: f64, y: f64) {
+    fn show_context_menu(&self, parent: &gtk::Widget, path: &Location, is_dir: bool, x: f64, y: f64) {
         let item = |label: &str, action: &str| path_menu_item(label, action, path);
         let menu = gio::Menu::new();
         if is_dir {
@@ -852,7 +862,7 @@ impl Window {
 
     /// Shows a context menu for the bookmark of `path`, for a press at (`x`, `y`) within its row. The menu belongs
     /// to the list rather than the row, because removing the bookmark rebuilds the rows.
-    fn show_bookmark_menu(&self, row: &gtk::Widget, path: &Path, x: f64, y: f64) {
+    fn show_bookmark_menu(&self, row: &gtk::Widget, path: &Location, x: f64, y: f64) {
         let list = &self.imp().bookmarks_list;
         let point = gtk::graphene::Point::new(x as f32, y as f32);
         let (x, y) = row.compute_point(&**list, &point).map_or((x, y), |p| (f64::from(p.x()), f64::from(p.y())));
@@ -875,14 +885,14 @@ impl Window {
     }
 
     /// The items a context menu on `path` acts on, as text: every marked item if it is one of them, else `path` alone.
-    fn context_targets(&self, path: &Path) -> Vec<String> {
+    fn context_targets(&self, path: &Location) -> Vec<String> {
         let marked = self.active_browse().map(|browse| browse.marked_paths()).unwrap_or_default();
-        let paths = if marked.iter().any(|item| item == path) { marked } else { vec![path.to_path_buf()] };
-        paths.iter().map(|path| path.to_string_lossy().into_owned()).collect()
+        let paths = if marked.iter().any(|item| item == path) { marked } else { vec![path.clone()] };
+        paths.iter().map(|path| path.to_stored()).collect()
     }
 
     /// Opens a second window at `path`.
-    fn open_in_new_window(&self, path: &Path) {
+    fn open_in_new_window(&self, path: &Location) {
         let Some(app) = self.application().and_downcast::<adw::Application>() else { return };
         let Some(settings) = self.imp().settings.get() else { return };
         let window = Window::new(&app, settings);
@@ -891,23 +901,23 @@ impl Window {
     }
 
     /// Shows the properties of `paths` in a dialog, over this window.
-    fn show_properties(&self, paths: Vec<PathBuf>) {
+    fn show_properties(&self, paths: Vec<Location>) {
         if paths.is_empty() {
             return;
         }
         let weak = self.downgrade();
         super::properties::present(self, paths, self.current_path(), move |path| {
             // A link's target may be a file, in which case the folder it is in is the place to go.
-            let folder = if path.is_dir() { Some(path) } else { path.parent() };
+            let folder = if crate::fs::known_dir(path) == Some(false) { path.parent() } else { Some(path.clone()) };
             if let (Some(window), Some(folder)) = (weak.upgrade(), folder) {
-                window.navigate(folder);
+                window.navigate(&folder);
             }
         });
     }
 
     /// What the properties action is for: the marked items, or else the one under the cursor, or else, with nothing
     /// in the folder to point at, the folder itself.
-    fn properties_targets(&self) -> Vec<PathBuf> {
+    fn properties_targets(&self) -> Vec<Location> {
         let Some(browse) = self.active_browse() else { return Vec::new() };
         let marked = browse.marked_paths();
         if !marked.is_empty() {
@@ -921,9 +931,9 @@ impl Window {
     }
 
     /// Roots the tree at `root`, and shows the folder in it if it lies under `root`. The folder itself does not change.
-    fn set_tree_root(&self, root: &Path) {
+    fn set_tree_root(&self, root: &Location) {
         let imp = self.imp();
-        if imp.tree.root_path().as_deref() == Some(root) {
+        if imp.tree.root_path().as_ref() == Some(root) {
             return;
         }
         if let Err(err) = imp.tree.set_root_path(root) {
@@ -940,26 +950,29 @@ impl Window {
     fn sync_tree_root_buttons(&self) {
         let imp = self.imp();
         let root = imp.tree.root_path();
-        imp.filesystem_root_button.set_active(root.as_deref() == Some(Path::new("/")));
-        imp.filesystem_home_button.set_active(root.as_deref() == Some(glib::home_dir().as_path()));
+        imp.filesystem_root_button.set_active(root.as_ref() == Some(&Location::local("/")));
+        imp.filesystem_home_button.set_active(root == Some(Location::local(glib::home_dir())));
     }
 
     /// Shows `path` in the path bar, the browse view, and the tab's title. It does not change the
     /// history or the tree; navigation and tab switching do that.
-    fn show_path(&self, path: &Path) {
+    fn show_path(&self, path: &Location) {
         let imp = self.imp();
-        let previous = imp.current_path.replace(Some(path.to_path_buf()));
-        if previous.as_deref() != Some(path) && self.viewer_is_open() && !imp.playlist_playing.get() {
+        let previous = imp.current_path.replace(Some(path.clone()));
+        if previous.as_ref() != Some(path) && self.viewer_is_open() && !imp.playlist_playing.get() {
             self.announce_folder(path);
+        }
+        if previous.as_ref() != Some(path) {
+            self.mount_shown(path);
         }
         if let Err(err) = imp.path_bar.set_path(path) {
             eprintln!("rsimgv: {err:#}");
         }
         if let Some(browse) = self.active_browse() {
-            if browse.path().as_deref() != Some(path) {
+            if browse.path().as_ref() != Some(path) {
                 // Once the folder lists, the item selected the last time this location was shown is selected again,
                 // or else, going up to a parent, the item that leads to the folder shown before.
-                let selected = imp.navigation.selected().or_else(|| previous.as_deref().and_then(|previous| child_toward(path, previous)));
+                let selected = imp.navigation.selected().or_else(|| previous.as_ref().and_then(|previous| child_toward(path, previous)));
                 // A step to another folder with media has arranged which item to select, which the item remembered
                 // for the folder does not replace.
                 if let (Some(name), false) = (selected, browse.has_pending_for(path)) {
@@ -979,7 +992,11 @@ impl Window {
 
     /// Shows `path` in the viewer, which steps through the pictures and videos `view` lists. A file the
     /// view does not list (one that is not a picture or video) is not shown.
-    fn open_viewer(&self, view: &BrowseView, path: &Path) {
+    fn open_viewer(&self, view: &BrowseView, path: &Location) {
+        if let Some(inside) = crate::fs::container_of(path) {
+            self.navigate(&inside);
+            return;
+        }
         let paths = view.media_paths();
         let Some(index) = paths.iter().position(|listed| listed == path) else { return };
         self.remember_file(path);
@@ -988,7 +1005,7 @@ impl Window {
 
     /// Shows the item at `index` of `paths` in the viewer, which steps through them. They are the playlist if `playlist`
     /// is set, and otherwise the items of the folder shown.
-    fn show_in_viewer(&self, paths: Vec<PathBuf>, index: usize, playlist: bool) {
+    fn show_in_viewer(&self, paths: Vec<Location>, index: usize, playlist: bool) {
         let imp = self.imp();
         imp.playlist_playing.set(playlist);
         imp.last_playback.set(if playlist { PlaybackSource::Playlist } else { PlaybackSource::Selection });
@@ -1017,7 +1034,7 @@ impl Window {
         }
         self.update_title();
         if let Some(item) = self.viewer_item() {
-            crate::plugins::queue_event("viewer.opened", serde_json::json!({"path": item.path.to_string_lossy()}));
+            crate::plugins::queue_event("viewer.opened", location_event(&item.path));
         }
     }
 
@@ -1041,7 +1058,7 @@ impl Window {
 
     /// Reads the length of the playlist item `path` when it is played, if the playlist does not read lengths in the
     /// background. The panel then shows it once it is read.
-    fn read_length_when_played(&self, path: &Path) {
+    fn read_length_when_played(&self, path: &Location) {
         let Some(settings) = self.imp().settings.get() else { return };
         if settings.boolean("playlist.fetch-in-background") {
             return;
@@ -1049,7 +1066,7 @@ impl Window {
         let Some((mtime, size)) = stamp(path) else { return };
         let weak = self.downgrade();
         let info = MediaInfo::shared();
-        let path = path.to_path_buf();
+        let path = path.clone();
         let ready_path = path.clone();
         info.clone().request(&path, mtime, size, || true, move || {
             if let Some(window) = weak.upgrade() {
@@ -1083,9 +1100,9 @@ impl Window {
             return;
         }
         if imp.last_playback.get() == PlaybackSource::Playlist {
-            let (order, current) = playlist::with(|list| (list.order().to_vec(), list.current_path().map(Path::to_path_buf)));
+            let (order, current) = playlist::with(|list| (list.order().to_vec(), list.current_path().cloned()));
             if !order.is_empty() {
-                if current.is_some_and(|current| imp.viewer.resident_path().as_deref() == Some(current.as_path())) {
+                if current.is_some_and(|current| imp.viewer.resident_path().as_ref() == Some(&current)) {
                     imp.playlist_playing.set(true);
                     self.apply_folder_end();
                     imp.viewer.update_paths(order);
@@ -1107,7 +1124,7 @@ impl Window {
         if !browse.media_paths().iter().any(|listed| *listed == path) {
             return;
         }
-        if imp.viewer.resident_path().as_deref() == Some(path.as_path()) {
+        if imp.viewer.resident_path().as_ref() == Some(&path) {
             imp.viewer.update_paths(browse.media_paths());
             self.show_viewer_page();
             imp.viewer.resume();
@@ -1695,7 +1712,7 @@ impl Window {
             let weak = weak.clone();
             action.connect_activate(move |_, parameter| {
                 let (Some(window), Some(paths)) = (weak.upgrade(), parameter.and_then(|p| p.get::<Vec<String>>())) else { return };
-                let paths: Vec<PathBuf> = paths.into_iter().map(PathBuf::from).collect();
+                let paths: Vec<Location> = paths.into_iter().map(|text| Location::from_stored(&text)).collect();
                 match name {
                     "playlist-add-paths" => window.add_to_playlist_later(paths, false),
                     _ => window.remove_from_playlist(&paths),
@@ -1763,21 +1780,21 @@ impl Window {
         let weak_delete = weak.clone();
         delete.connect_activate(move |_, parameter| {
             let (Some(window), Some(path)) = (weak_delete.upgrade(), parameter.and_then(|p| p.get::<String>())) else { return };
-            window.confirm_delete_from_disk(PathBuf::from(path));
+            window.confirm_delete_from_disk(Location::from_stored(&path));
         });
         self.add_action(&delete);
         let reveal = gio::SimpleAction::new("reveal-path", Some(glib::VariantTy::STRING));
         let weak_reveal = weak.clone();
         reveal.connect_activate(move |_, parameter| {
             let (Some(window), Some(path)) = (weak_reveal.upgrade(), parameter.and_then(|p| p.get::<String>())) else { return };
-            window.reveal_path(Path::new(&path));
+            window.reveal_path(&Location::from_stored(&path));
         });
         self.add_action(&reveal);
         let open_with = gio::SimpleAction::new("playlist-open-with", Some(&<(String, String)>::static_variant_type()));
         let weak_open = weak.clone();
         open_with.connect_activate(move |_, parameter| {
             let (Some(window), Some((script, path))) = (weak_open.upgrade(), parameter.and_then(|p| p.get::<(String, String)>())) else { return };
-            window.run_script_on(&script, Some(PathBuf::from(path)));
+            window.run_script_on(&script, Some(Location::from_stored(&path)));
         });
         self.add_action(&open_with);
         // The items at the positions given move together, one place `up` or `down`, or to the `start` or the `end`.
@@ -1808,7 +1825,7 @@ impl Window {
 
     /// The items a key adds to or removes from the playlist: the one the viewer shows or, while browsing, the marked
     /// ones or else the one under the cursor.
-    fn playlist_targets(&self) -> Vec<PathBuf> {
+    fn playlist_targets(&self) -> Vec<Location> {
         if !self.viewer_is_open() {
             let marked = self.active_browse().map(|browse| browse.marked_paths()).unwrap_or_default();
             if !marked.is_empty() {
@@ -1833,7 +1850,7 @@ impl Window {
     /// Adds the pictures and videos among `targets` to the playlist, and those in and under the ones that are folders.
     /// With `toggle`, if they are all in it already, they are removed instead. The folders are read on a worker thread,
     /// so a large one does not freeze the window.
-    fn add_to_playlist_later(&self, targets: Vec<PathBuf>, toggle: bool) {
+    fn add_to_playlist_later(&self, targets: Vec<Location>, toggle: bool) {
         let show_hidden = self.show_hidden();
         let weak = self.downgrade();
         glib::spawn_future_local(async move {
@@ -1843,7 +1860,7 @@ impl Window {
         });
     }
 
-    fn add_to_playlist(&self, files: &[PathBuf], toggle: bool) {
+    fn add_to_playlist(&self, files: &[Location], toggle: bool) {
         if files.is_empty() {
             self.announce_playlist("There are no pictures or videos to add");
             return;
@@ -1863,7 +1880,7 @@ impl Window {
     }
 
     /// Removes `paths` from the playlist, and whatever is under those that are folders.
-    fn remove_from_playlist(&self, paths: &[PathBuf]) {
+    fn remove_from_playlist(&self, paths: &[Location]) {
         let removed = playlist::with(|list| list.remove_under(paths));
         crate::debug_log!("playlist-debug: window remove_from_playlist paths={} removed={removed}", paths.len());
         if removed == 0 {
@@ -1904,7 +1921,7 @@ impl Window {
 
     /// Reads the durations the playlist does not have yet, so saving it writes every length that is known.
     fn cache_playlist_durations(&self) {
-        let missing: Vec<PathBuf> = playlist::with(|list| {
+        let missing: Vec<Location> = playlist::with(|list| {
             list.order().iter().filter(|path| list.duration(path).is_none()).cloned().collect()
         });
         let info = MediaInfo::shared();
@@ -2014,7 +2031,7 @@ impl Window {
 
     /// Notes that the viewer shows the playlist's item `path`, by any way it got there, marks it as played, and says
     /// so if it is not there. The file is looked for on a worker thread, as it may be on a slow disk.
-    fn playlist_item_shown(&self, path: &Path) {
+    fn playlist_item_shown(&self, path: &Location) {
         let played = playlist::with(|list| list.mark_played(path));
         if playlist::with(|list| list.set_current_path(path)) {
             self.playlist_position_changed();
@@ -2030,11 +2047,11 @@ impl Window {
                 }
             }
         }
-        let path = path.to_path_buf();
+        let path = path.clone();
         let weak = self.downgrade();
         glib::spawn_future_local(async move {
-            let name = path.file_name().map_or_else(|| path.display().to_string(), |name| name.to_string_lossy().into_owned());
-            let exists = gio::spawn_blocking(move || path.exists()).await.unwrap_or(true);
+            let name = path.name();
+            let exists = !matches!(vfs::stat(&path).await, Err(vfs::VfsError::NotFound));
             if let (false, Some(window)) = (exists, weak.upgrade()) {
                 window.notify_error(&format!("{name} is not there any more"));
             }
@@ -2226,7 +2243,7 @@ impl Window {
         let weak = self.downgrade();
         dialog.open_multiple(Some(self), None::<&gio::Cancellable>, move |result| {
             let Some(files) = result.ok() else { return };
-            let paths: Vec<PathBuf> = files.iter::<gio::File>().flatten().filter_map(|file| file.path()).collect();
+            let paths: Vec<Location> = files.iter::<gio::File>().flatten().filter_map(|file| vfs::from_gio(&file)).collect();
             if let Some(window) = weak.upgrade() {
                 window.add_to_playlist_later(paths, false);
             }
@@ -2238,7 +2255,7 @@ impl Window {
         let dialog = gtk::FileDialog::builder().title("Add Folder to Playlist").build();
         let weak = self.downgrade();
         dialog.select_folder(Some(self), None::<&gio::Cancellable>, move |result| {
-            let Some(path) = result.ok().and_then(|folder| folder.path()) else { return };
+            let Some(path) = result.ok().and_then(|folder| vfs::from_gio(&folder)) else { return };
             if let Some(window) = weak.upgrade() {
                 window.add_to_playlist_later(vec![path], false);
             }
@@ -2255,7 +2272,7 @@ impl Window {
 
     /// Saves the playlist to the file it was loaded from or saved to, or asks for a file if it has none.
     fn save_playlist_current(&self) {
-        match playlist::with(|list| list.source().map(Path::to_path_buf)) {
+        match playlist::with(|list| list.source().cloned()) {
             Some(path) => self.write_playlist_file(path),
             None => self.choose_playlist_to_save(),
         }
@@ -2266,7 +2283,7 @@ impl Window {
         let entry = gtk::Entry::new();
         entry.set_placeholder_text(Some("https://example.com/playlist.m3u8"));
         entry.set_activates_default(true);
-        let dialog = adw::AlertDialog::new(Some("Load Playlist from URL"), Some("Only pictures and videos on this computer are kept."));
+        let dialog = adw::AlertDialog::new(Some("Load Playlist from URL"), Some("Only pictures and videos the app can open are kept."));
         adw::prelude::AlertDialogExt::add_response(&dialog, "cancel", "Cancel");
         adw::prelude::AlertDialogExt::add_response(&dialog, "load", "Load");
         adw::prelude::AlertDialogExt::set_default_response(&dialog, Some("load"));
@@ -2294,7 +2311,7 @@ impl Window {
             let read = gio::spawn_blocking(move || {
                 gio::File::for_uri(&fetch)
                     .load_contents(None::<&gio::Cancellable>)
-                    .map(|(bytes, _)| playlist_from_bytes(&bytes, Path::new("/")))
+                    .map(|(bytes, _)| playlist_from_bytes(&bytes, &Location::local("/")))
             })
             .await;
             let Some(window) = weak.upgrade() else { return };
@@ -2311,7 +2328,7 @@ impl Window {
         let dialog = gtk::FileDialog::builder().title("Load Playlist").filters(&playlist_file_filters()).build();
         let weak = self.downgrade();
         dialog.open(Some(self), None::<&gio::Cancellable>, move |result| {
-            let Some(path) = result.ok().and_then(|file| file.path()) else { return };
+            let Some(path) = result.ok().and_then(|file| vfs::from_gio(&file)) else { return };
             if let Some(window) = weak.upgrade() {
                 window.load_playlist_file(path);
             }
@@ -2320,10 +2337,10 @@ impl Window {
 
     /// Reads the playlist file `path` on a worker thread, then takes what it holds into the playlist, asking first
     /// whether to replace what is there.
-    fn load_playlist_file(&self, path: PathBuf) {
+    fn load_playlist_file(&self, path: Location) {
         let weak = self.downgrade();
         glib::spawn_future_local(async move {
-            let name = path.file_name().map_or_else(|| path.display().to_string(), |name| name.to_string_lossy().into_owned());
+            let name = path.name();
             let source = path.clone();
             let read = gio::spawn_blocking(move || read_playlist_file(&path)).await;
             let Some(window) = weak.upgrade() else { return };
@@ -2344,7 +2361,7 @@ impl Window {
 
     /// Offers a playlist that was read. It becomes the playlist if the playlist is empty; otherwise the user is asked whether
     /// it replaces the playlist or is added to its end. `source` is the file it was read from, if any.
-    fn offer_loaded_playlist(&self, name: &str, loaded: format::Parsed, source: Option<PathBuf>) {
+    fn offer_loaded_playlist(&self, name: &str, loaded: format::Parsed, source: Option<Location>) {
         if loaded.paths.is_empty() {
             self.report_playlist_problem(&format!("{name} has no pictures or videos on this computer"));
         } else if playlist::with(|list| list.is_empty()) {
@@ -2355,7 +2372,7 @@ impl Window {
     }
 
     /// Asks whether the file called `name` replaces the playlist or is added to its end.
-    fn confirm_replace_playlist(&self, name: &str, loaded: format::Parsed, source: Option<PathBuf>) {
+    fn confirm_replace_playlist(&self, name: &str, loaded: format::Parsed, source: Option<Location>) {
         let dialog = adw::AlertDialog::new(Some("Load Playlist"), Some(&format!("The playlist already has items. Replace them with {name}, or add it to the end?")));
         adw::prelude::AlertDialogExt::add_response(&dialog, "cancel", "Cancel");
         adw::prelude::AlertDialogExt::add_response(&dialog, "add", "Add to End");
@@ -2377,7 +2394,7 @@ impl Window {
     }
 
     /// Makes the playlist what was loaded, or adds it to the end, and says how that went.
-    fn take_loaded_playlist(&self, loaded: format::Parsed, replace: bool, source: Option<PathBuf>) {
+    fn take_loaded_playlist(&self, loaded: format::Parsed, replace: bool, source: Option<Location>) {
         let format::Parsed { paths, titles, durations, skipped, state } = loaded;
         let saved = paths.clone();
         let entries = paths.into_iter().zip(titles);
@@ -2417,7 +2434,7 @@ impl Window {
         let dialog = gtk::FileDialog::builder().title("Save Playlist").initial_name("playlist.xspf").filters(&playlist_file_filters()).build();
         let weak = self.downgrade();
         dialog.save(Some(self), None::<&gio::Cancellable>, move |result| {
-            let Some(path) = result.ok().and_then(|file| file.path()) else { return };
+            let Some(path) = result.ok().and_then(|file| vfs::from_gio(&file)) else { return };
             if let Some(window) = weak.upgrade() {
                 window.write_playlist_file(path);
             }
@@ -2425,13 +2442,18 @@ impl Window {
     }
 
     /// Writes the playlist to `path`, in the format its extension names. A name without one becomes an XSPF file.
-    fn write_playlist_file(&self, path: PathBuf) {
+    fn write_playlist_file(&self, path: Location) {
+        if !path.is_local() {
+            self.report_playlist_problem("A playlist can only be saved to a file on this computer");
+            return;
+        }
         let (path, file_format) = match Format::from_path(&path) {
             Some(file_format) => (path, file_format),
             None => {
-                let mut name = path.into_os_string();
+                let mut name = path.file_name().unwrap_or_default();
                 name.push(".xspf");
-                (PathBuf::from(name), Format::Xspf)
+                let folder = path.parent().unwrap_or_else(|| path.clone());
+                (folder.join(name), Format::Xspf)
             }
         };
         self.cache_playlist_durations();
@@ -2446,9 +2468,13 @@ impl Window {
         let text = format::write(file_format, &entries, &state);
         let weak = self.downgrade();
         glib::spawn_future_local(async move {
-            let name = path.file_name().map_or_else(|| path.display().to_string(), |name| name.to_string_lossy().into_owned());
+            let name = path.name();
             let saved = path.clone();
-            let written = gio::spawn_blocking(move || crate::storage::atomic_file::write(&path, text.as_bytes())).await;
+            let written = gio::spawn_blocking(move || {
+                let file = path.as_local_path().ok_or(std::io::ErrorKind::Unsupported)?;
+                crate::storage::atomic_file::write(file, text.as_bytes())
+            })
+            .await;
             let Some(window) = weak.upgrade() else { return };
             match written {
                 Ok(Ok(())) => {
@@ -2467,13 +2493,13 @@ impl Window {
         match column {
             SortColumn::Name => {
                 playlist::with(|list| {
-                    let keys: HashMap<PathBuf, String> = list.order().iter().map(|path| (path.clone(), list.title(path).to_lowercase())).collect();
+                    let keys: HashMap<Location, String> = list.order().iter().map(|path| (path.clone(), list.title(path).to_lowercase())).collect();
                     list.sort_shown_by(|path| keys[path].clone(), descending);
                 });
                 self.playlist_changed();
             }
             SortColumn::Filename => {
-                playlist::with(|list| list.sort_shown_by(|path| path.to_string_lossy().to_lowercase(), descending));
+                playlist::with(|list| list.sort_shown_by(|path| path.display().to_lowercase(), descending));
                 self.playlist_changed();
             }
             SortColumn::Length => self.sort_playlist_by_length(descending),
@@ -2491,7 +2517,7 @@ impl Window {
             Rc::new(move || {
                 let Some(window) = weak.upgrade() else { return };
                 playlist::with(|list| {
-                    let keys: HashMap<PathBuf, i64> = list.order().iter().map(|path| (path.clone(), duration_millis(&info, path))).collect();
+                    let keys: HashMap<Location, i64> = list.order().iter().map(|path| (path.clone(), duration_millis(&info, path))).collect();
                     list.sort_shown_by(|path| keys[path], descending);
                 });
                 window.playlist_changed();
@@ -2549,8 +2575,8 @@ impl Window {
 
     /// Asks whether the file at `path` is deleted from the disk. It is deleted for good, not moved to the trash, and then
     /// it is taken out of the playlist.
-    fn confirm_delete_from_disk(&self, path: PathBuf) {
-        let name = path.file_name().map_or_else(|| path.display().to_string(), |name| name.to_string_lossy().into_owned());
+    fn confirm_delete_from_disk(&self, path: Location) {
+        let name = path.name();
         let dialog = adw::AlertDialog::new(Some("Delete from Disk?"), Some(&format!("{name} will be deleted for good. This cannot be undone.")));
         adw::prelude::AlertDialogExt::add_response(&dialog, "cancel", "Cancel");
         adw::prelude::AlertDialogExt::add_response(&dialog, "delete", "Delete");
@@ -2569,17 +2595,33 @@ impl Window {
         adw::prelude::AdwDialogExt::present(&dialog, Some(self));
     }
 
-    /// Deletes the file at `path` from the disk, and takes it out of the playlist, if it could be deleted.
-    fn delete_from_disk(&self, path: &Path, name: &str) {
-        if let Err(err) = std::fs::remove_file(path) {
+    /// Deletes the file at `path` from the disk, and takes it out of the playlist, if it could be deleted. A file that
+    /// is not local is deleted on a worker thread.
+    fn delete_from_disk(&self, path: &Location, name: &str) {
+        if path.is_local() {
+            let deleted = vfs::blocking::provider_for(path).and_then(|provider| provider.delete(path));
+            self.finish_delete(path, name, deleted);
+            return;
+        }
+        let (weak, path, name) = (self.downgrade(), path.clone(), name.to_owned());
+        glib::spawn_future_local(async move {
+            let deleted = vfs::delete(&path).await;
+            if let Some(window) = weak.upgrade() {
+                window.finish_delete(&path, &name, deleted);
+            }
+        });
+    }
+
+    fn finish_delete(&self, path: &Location, name: &str, deleted: Result<(), vfs::VfsError>) {
+        if let Err(err) = deleted {
             self.notify_error(&format!("Could not delete {name}: {err}"));
             return;
         }
-        self.remove_from_playlist(&[path.to_path_buf()]);
+        self.remove_from_playlist(std::slice::from_ref(path));
     }
 
     /// Shows the file or folder at `path` in the browse view, with it selected in its folder, leaving the viewer if it is shown.
-    fn reveal_path(&self, path: &Path) {
+    fn reveal_path(&self, path: &Location) {
         if self.viewer_is_open() {
             self.close_viewer();
         }
@@ -2760,7 +2802,7 @@ impl Window {
 
     /// Asks for a name for the bookmark of `path`, then saves it. The name offered is the bookmark's own, or else the
     /// folder's.
-    fn ask_bookmark_name(&self, heading: &str, path: PathBuf) {
+    fn ask_bookmark_name(&self, heading: &str, path: Location) {
         let dialog = adw::AlertDialog::new(Some(heading), Some(&path.display().to_string()));
         adw::prelude::AlertDialogExt::add_response(&dialog, "cancel", "Cancel");
         adw::prelude::AlertDialogExt::add_response(&dialog, "save", "Save");
@@ -2806,6 +2848,125 @@ impl Window {
             list.append(&self.bookmark_row(&bookmark));
         }
         self.sync_bookmark_selection();
+    }
+
+    /// Lists the places to browse in the sidebar, and keeps the list as volumes are mounted and unmounted.
+    fn watch_locations(&self) {
+        self.imp().locations_list.connect_row_activated({
+            let weak = self.downgrade();
+            move |_, row| {
+                let Some(window) = weak.upgrade() else { return };
+                let location = window.imp().locations.borrow().get(row.index() as usize).cloned();
+                if let Some(location) = location {
+                    window.go_to(&location);
+                }
+            }
+        });
+        let volumes = gio::VolumeMonitor::get();
+        let refresh = |window: &glib::WeakRef<Window>| {
+            if let Some(window) = window.upgrade() {
+                window.refresh_locations();
+            }
+        };
+        let weak = self.downgrade();
+        volumes.connect_mount_added(move |_, _| refresh(&weak));
+        let weak = self.downgrade();
+        volumes.connect_mount_changed(move |_, _| refresh(&weak));
+        let weak = self.downgrade();
+        volumes.connect_mount_removed(move |_, _| refresh(&weak));
+        self.refresh_locations();
+    }
+
+    /// Shows the mounted volumes and the places plugins offer in the sidebar. The section is hidden when there are none.
+    pub fn refresh_locations(&self) {
+        let imp = self.imp();
+        let offered = vfs::mounts()
+            .into_iter()
+            .map(|mount| (mount.label, mount.icon.unwrap_or_else(|| "folder-remote-symbolic".to_owned()), mount.root));
+        let mounted = gio::VolumeMonitor::get().mounts().into_iter().filter(|mount| !mount.is_shadowed()).filter_map(|mount| {
+            let location = vfs::from_gio(&mount.root())?;
+            Some((mount.name().to_string(), mount.symbolic_icon(), location))
+        });
+
+        let list = &imp.locations_list;
+        list.remove_all();
+        let mut locations = Vec::new();
+        let rows = mounted
+            .map(|(name, icon, location)| (name, gtk::Image::from_gicon(&icon), location))
+            .chain(offered.map(|(name, icon, location)| (name, gtk::Image::from_icon_name(&icon), location)));
+        for (name, icon, location) in rows {
+            let content = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+            content.append(&icon);
+            let label = gtk::Label::new(Some(&name));
+            label.set_xalign(0.0);
+            label.set_ellipsize(gtk::pango::EllipsizeMode::End);
+            content.append(&label);
+            let row = gtk::ListBoxRow::new();
+            row.set_child(Some(&content));
+            row.set_tooltip_text(Some(&location.display()));
+            list.append(&row);
+            locations.push(location);
+        }
+        imp.locations_expander.set_visible(!locations.is_empty());
+        imp.locations.replace(locations);
+    }
+
+    /// What `location` is, mounting the place it is on first if that has to be done.
+    async fn stat_mounting(&self, location: &Location) -> Result<vfs::Metadata, vfs::VfsError> {
+        match vfs::stat(location).await {
+            Err(vfs::VfsError::NotMounted) => {
+                vfs::mount(location, Some(self.upcast_ref()))
+                    .await
+                    // A prompt the user dismissed has already said so.
+                    .map_err(|err| match err.kind::<gio::IOErrorEnum>() {
+                        Some(gio::IOErrorEnum::FailedHandled) => vfs::VfsError::Cancelled,
+                        _ => vfs::VfsError::from(err),
+                    })?;
+                vfs::stat(location).await
+            }
+            other => other,
+        }
+    }
+
+    /// Reports that `location` could not be opened, unless that was the user's own doing.
+    fn report_unopened(&self, location: &Location, err: &vfs::VfsError) {
+        if *err != vfs::VfsError::Cancelled {
+            self.notify_error(&format!("Could not open {}: {err}", location.display()));
+        }
+    }
+
+    /// Opens a place picked from the sidebar: a local folder at once, and anything else once it has been looked at,
+    /// and mounted if need be.
+    fn go_to(&self, location: &Location) {
+        if location.is_local() {
+            self.navigate(location);
+        } else {
+            self.open_location(location, Destination::CurrentTab, false);
+        }
+    }
+
+    /// Mounts the place the folder shown is on, if it is not mounted, and lists the folder once it is. This covers the
+    /// ways to a folder that do not look at it first, such as the history and the tabs of an earlier visit.
+    fn mount_shown(&self, location: &Location) {
+        if location.is_local() {
+            return;
+        }
+        let (weak, location) = (self.downgrade(), location.clone());
+        glib::spawn_future_local(async move {
+            if !matches!(vfs::stat(&location).await, Err(vfs::VfsError::NotMounted)) {
+                return;
+            }
+            let Some(window) = weak.upgrade() else { return };
+            match window.stat_mounting(&location).await {
+                Ok(_) => {
+                    if let Some(browse) = window.active_browse().filter(|browse| browse.path().as_ref() == Some(&location)) {
+                        browse.set_path(&location);
+                        window.imp().tree.reveal_path(&location);
+                    }
+                }
+                Err(err) => window.report_unopened(&location, &err),
+            }
+        });
     }
 
     /// Highlights the bookmark of the folder shown, if it has one.
@@ -2869,7 +3030,7 @@ impl Window {
         let weak = self.downgrade();
         let path = bookmark.path.clone();
         middle.connect_pressed(move |_, _, _, _| {
-            if let Some(window) = weak.upgrade().filter(|_| path.is_dir()) {
+            if let Some(window) = weak.upgrade().filter(|_| crate::fs::known_dir(&path) != Some(false)) {
                 window.open_background_tab(&path);
             }
         });
@@ -2908,19 +3069,49 @@ impl Window {
         row
     }
 
+    /// Opens `location` as `open_path` does, asking its provider what it is first if it is not local. Returns `false`
+    /// if it is a local path with nothing there; anything else is reported once the answer comes.
+    pub fn open_location(&self, location: &Location, destination: Destination, select_item: bool) -> bool {
+        if location.is_local() {
+            return self.open_path(location, destination, select_item);
+        }
+        let (weak, location) = (self.downgrade(), location.clone());
+        glib::spawn_future_local(async move {
+            let Some(window) = weak.upgrade() else { return };
+            match window.stat_mounting(&location).await {
+                Ok(file) => {
+                    window.open_known(&location, file.is_dir(), destination, select_item);
+                }
+                Err(err) => window.report_unopened(&location, &err),
+            }
+        });
+        true
+    }
+
     /// Opens `path` from the command line, as `destination` says. A folder is shown in its tab, or navigated
     /// to. A file is shown with its folder, and selected there, and a picture or video also opens in the viewer
-    /// when its tab is the one shown. With `select_item`, `path` is never opened: its containing folder is shown
-    /// with `path` selected, whether `path` is a file or a folder. Returns `false`, opening nothing, if `path`
-    /// is neither.
-    pub fn open_path(&self, path: &Path, destination: Destination, select_item: bool) -> bool {
-        if !path.is_dir() && !path.is_file() {
-            return false;
+    /// when its tab is the one shown. A file that opens as a folder is shown as one. With `select_item`, `path` is
+    /// never opened: its containing folder is shown with `path` selected, whether `path` is a file or a folder.
+    /// Returns `false`, opening nothing, if `path` is neither.
+    pub fn open_path(&self, path: &Location, destination: Destination, select_item: bool) -> bool {
+        match crate::fs::known_dir(path) {
+            Some(is_dir) => self.open_known(path, is_dir, destination, select_item),
+            None if path.is_local() => false,
+            None => self.open_location(path, destination, select_item),
         }
+    }
+
+    /// `open_path`, for a file or folder already known to be there.
+    fn open_known(&self, path: &Location, is_dir: bool, destination: Destination, select_item: bool) -> bool {
+        let inside = (!is_dir && !select_item).then(|| crate::fs::container_of(path)).flatten();
+        let (path, is_dir) = match &inside {
+            Some(inside) => (inside, true),
+            None => (path, is_dir),
+        };
         let (folder, file, open) = if select_item {
             (path.parent(), Some(path), false)
-        } else if path.is_dir() {
-            (Some(path), None, false)
+        } else if is_dir {
+            (Some(path.clone()), None, false)
         } else {
             (path.parent(), Some(path), true)
         };
@@ -2932,7 +3123,7 @@ impl Window {
         };
         let open = open && activate;
         if !current {
-            let id = self.open_tab_at(folder, activate);
+            let id = self.open_tab_at(&folder, activate);
             if let Some(file) = file {
                 let Some(browse) = self.page_for_tab(id).and_then(|page| page.child().downcast::<BrowseView>().ok())
                 else {
@@ -2942,14 +3133,14 @@ impl Window {
             }
             return true;
         }
-        let Some(file) = file else { return self.navigate(folder) };
+        let Some(file) = file else { return self.navigate(&folder) };
         let Some(browse) = self.active_browse() else { return false };
-        if self.current_path().as_deref() == Some(folder) {
+        if self.current_path().as_ref() == Some(&folder) {
             self.show_file_in(&browse, file, open);
             return true;
         }
         self.show_file_once_listed(&browse, file, open);
-        if self.navigate(folder) {
+        if self.navigate(&folder) {
             return true;
         }
         browse.clear_pending();
@@ -2965,11 +3156,11 @@ impl Window {
 
     /// Shows the file `path` in `browse` once its folder has listed: in the viewer if `open` is set and it is a
     /// picture or video, and otherwise selected.
-    fn show_file_once_listed(&self, browse: &BrowseView, path: &Path, open: bool) {
-        let file = path.to_path_buf();
+    fn show_file_once_listed(&self, browse: &BrowseView, path: &Location, open: bool) {
+        let file = path.clone();
         let weak = self.downgrade();
-        let folder = path.parent().unwrap_or(path);
-        browse.set_pending(folder, move |view| {
+        let folder = path.parent().unwrap_or_else(|| path.clone());
+        browse.set_pending(&folder, move |view| {
             if let Some(window) = weak.upgrade() {
                 window.show_file_in(view, &file, open);
             }
@@ -2978,24 +3169,24 @@ impl Window {
 
     /// Shows a file dropped on the viewer: in the viewer, in the active tab's folder. A file in another folder
     /// first browses to its folder, and is shown once that has listed.
-    fn open_dropped_file(&self, path: &Path) {
+    fn open_dropped_file(&self, path: &Location) {
         let Some(browse) = self.active_browse() else { return };
         let Some(folder) = path.parent() else { return };
-        if browse.path().as_deref() == Some(folder) {
+        if browse.path().as_ref() == Some(&folder) {
             self.open_viewer(&browse, path);
         } else {
-            self.navigate(folder);
+            self.navigate(&folder);
             self.show_file_once_listed(&browse, path, true);
         }
     }
 
     /// Shows the file `path` in `browse`: in the viewer if `open` is set and it is a picture or video, and
     /// otherwise selected.
-    fn show_file_in(&self, browse: &BrowseView, path: &Path, open: bool) {
+    fn show_file_in(&self, browse: &BrowseView, path: &Location, open: bool) {
         if open && browse.media_paths().iter().any(|listed| listed == path) {
             self.open_viewer(browse, path);
         } else {
-            browse.select_named(&path.to_string_lossy());
+            browse.select_named(&path.to_stored());
         }
     }
 
@@ -3004,7 +3195,7 @@ impl Window {
         let dialog = gtk::FileDialog::builder().title("Open Folder").build();
         let weak = self.downgrade();
         dialog.select_folder(Some(self), None::<&gio::Cancellable>, move |result| {
-            let Some(path) = result.ok().and_then(|folder| folder.path()) else { return };
+            let Some(path) = result.ok().and_then(|folder| vfs::from_gio(&folder)) else { return };
             if let Some(window) = weak.upgrade() {
                 window.navigate(&path);
             }
@@ -3249,7 +3440,7 @@ impl Window {
     }
 
     /// Tells over the window that the viewer changed to `folder`, naming it.
-    fn announce_folder(&self, folder: &Path) {
+    fn announce_folder(&self, folder: &Location) {
         let name = folder.file_name().map_or_else(|| folder.display().to_string(), |name| name.to_string_lossy().into_owned());
         self.messages().show(Message::notification(format!("Changed to \"{name}\"")));
     }
@@ -3260,7 +3451,7 @@ impl Window {
     }
 
     /// The item a script is run on: the one the viewer shows, or while browsing, the one under the cursor.
-    fn script_target(&self) -> Option<PathBuf> {
+    fn script_target(&self) -> Option<Location> {
         if let Some(item) = self.viewer_item() {
             return Some(item.path);
         }
@@ -3275,7 +3466,7 @@ impl Window {
     }
 
     /// Runs the script called `name` on `target`, the item it runs on if it uses one. Otherwise as `run_script`.
-    pub fn run_script_on(&self, name: &str, target: Option<PathBuf>) {
+    pub fn run_script_on(&self, name: &str, target: Option<Location>) {
         let Some(settings) = self.imp().settings.get() else { return };
         let Some(script) = crate::services::scripts::find_script(settings, name) else {
             self.report_script_problem(&format!("There is no script called {name}"));
@@ -3285,7 +3476,26 @@ impl Window {
             self.report_script_problem(&format!("{name} needs an item to run on, and none is selected"));
             return;
         }
-        let mut child = match script.spawn(target.as_deref().filter(|_| script.uses_file())) {
+        match target.filter(|_| script.uses_file()) {
+            // A script is given a path, so a file without one is copied to the cache first.
+            Some(target) if !target.is_local() => {
+                let (weak, name) = (self.downgrade(), name.to_owned());
+                glib::spawn_future_local(async move {
+                    let copy = vfs::local_copy(&target, &vfs::Cancel::new()).await;
+                    let Some(window) = weak.upgrade() else { return };
+                    match copy {
+                        Ok(path) => window.start_script(&name, script, Some(&path)),
+                        Err(err) => window.report_script_problem(&format!("Could not run {name}: {err}")),
+                    }
+                });
+            }
+            target => self.start_script(name, script, target.as_ref().and_then(Location::as_local_path)),
+        }
+    }
+
+    /// Starts `script`, called `name`, on the file at `target`, and follows it if it is one that waits.
+    fn start_script(&self, name: &str, script: crate::services::scripts::Script, target: Option<&std::path::Path>) {
+        let mut child = match script.spawn(target) {
             Ok(child) => child,
             Err(err) => {
                 self.report_script_problem(&format!("Could not run {name}: {err}"));
@@ -3343,7 +3553,7 @@ impl Window {
     /// Browsing, the folder's first picture or video is selected going forward, and its last going back. In the
     /// viewer, the first picture or video is shown either way. Returns the folder moved to, or `None` when there is no
     /// such folder, in which case the window stays where it is.
-    pub fn step_media_folder(&self, forward: bool) -> Option<PathBuf> {
+    pub fn step_media_folder(&self, forward: bool) -> Option<Location> {
         let current = self.current_path()?;
         let target = walk_folder(&current, self.media_filter(), forward, true)?;
         self.show_media_folder(target, forward, false)
@@ -3351,7 +3561,7 @@ impl Window {
 
     /// Shows the next folder, or the previous one, in depth-first order of the folder tree. Returns the folder shown,
     /// or `None` when there is no such folder, in which case the window stays where it is.
-    pub fn step_folder(&self, forward: bool) -> Option<PathBuf> {
+    pub fn step_folder(&self, forward: bool) -> Option<Location> {
         let current = self.current_path()?;
         let target = walk_folder(&current, self.media_filter(), forward, false)?;
         self.navigate(&target).then_some(target)
@@ -3405,7 +3615,7 @@ impl Window {
     /// Opens the folder `target` that a media-folder step found: in the viewer its first picture or video is shown, or
     /// its last with `viewer_last`, and while browsing its first or last is selected, once the folder has listed.
     /// Returns the folder moved to, or `None` when the window could not move there.
-    fn show_media_folder(&self, target: PathBuf, forward: bool, viewer_last: bool) -> Option<PathBuf> {
+    fn show_media_folder(&self, target: Location, forward: bool, viewer_last: bool) -> Option<Location> {
         // The arrangement waits for the folder to list, so it is set before the folder is shown.
         let viewer = self.viewer_is_open();
         let last = !forward && !viewer;
@@ -3436,7 +3646,7 @@ impl Window {
 
     /// Moves to the folder above the one shown.
     fn go_up(&self) {
-        if let Some(parent) = self.current_path().and_then(|path| path.parent().map(Path::to_path_buf)) {
+        if let Some(parent) = self.current_path().and_then(|path| path.parent()) {
             self.navigate(&parent);
         }
     }
@@ -3488,7 +3698,7 @@ impl Window {
     }
 
     /// The items marked in the selected tab's browse view.
-    pub fn marked_paths(&self) -> Vec<PathBuf> {
+    pub fn marked_paths(&self) -> Vec<Location> {
         self.active_browse().map(|browse| browse.marked_paths()).unwrap_or_default()
     }
 
@@ -3521,7 +3731,7 @@ impl Window {
     pub fn go_up_levels(&self, levels: u32) -> usize {
         let mut climbed = 0;
         for _ in 0..levels {
-            let Some(parent) = self.current_path().and_then(|path| path.parent().map(Path::to_path_buf)) else {
+            let Some(parent) = self.current_path().and_then(|path| path.parent()) else {
                 break;
             };
             if !self.navigate(&parent) {
@@ -3548,15 +3758,15 @@ impl Window {
     }
 
     /// Bookmarks `path`, under `name` or its own name, and saves the bookmarks.
-    pub fn add_bookmark(&self, path: &Path, name: Option<String>) {
+    pub fn add_bookmark(&self, path: &Location, name: Option<String>) {
         let name = name.unwrap_or_else(|| bookmarks::default_name(path));
-        bookmarks::with(|list| bookmarks::add(list, path.to_path_buf(), name));
+        bookmarks::with(|list| bookmarks::add(list, path.clone(), name));
         self.bookmarks_changed();
     }
 
     /// Removes the bookmark for `path`, if there is one, and saves the bookmarks.
-    pub fn remove_bookmark(&self, path: &Path) {
-        bookmarks::with(|list| list.retain(|bookmark| bookmark.path != path));
+    pub fn remove_bookmark(&self, path: &Location) {
+        bookmarks::with(|list| list.retain(|bookmark| bookmark.path != *path));
         self.bookmarks_changed();
     }
 
@@ -3570,7 +3780,7 @@ impl Window {
     }
 
     /// Opens `path` in a new tab, switching to it if `activate` is set, and returns the new tab's id.
-    pub fn open_tab_at(&self, path: &Path, activate: bool) -> u64 {
+    pub fn open_tab_at(&self, path: &Location, activate: bool) -> u64 {
         self.add_tab(path, activate)
     }
 
@@ -3601,24 +3811,24 @@ impl Window {
     }
 
     /// Opens a new tab at `path` and switches to it.
-    pub fn open_tab(&self, path: &Path) {
+    pub fn open_tab(&self, path: &Location) {
         self.add_tab(path, true);
     }
 
     /// Opens a new tab at `path` behind the current one, leaving the current tab selected.
-    pub fn open_background_tab(&self, path: &Path) {
+    pub fn open_background_tab(&self, path: &Location) {
         self.add_tab(path, false);
     }
 
-    fn add_tab(&self, path: &Path, select: bool) -> u64 {
+    fn add_tab(&self, path: &Location, select: bool) -> u64 {
         let imp = self.imp();
         let id = imp.next_tab.get();
         imp.next_tab.set(id + 1);
         imp.tabs.borrow_mut().insert(
             id,
             TabState {
-                path: Some(path.to_path_buf()),
-                history: vec![path.to_path_buf()],
+                path: Some(path.clone()),
+                history: vec![path.clone()],
                 selections: vec![None],
                 index: 0,
                 tree: TreeSnapshot::revealing(path),
@@ -3698,7 +3908,7 @@ impl Window {
                 let Some(window) = weak.upgrade() else { return };
                 let path = bookmarks::with(|list| list.get(row.index() as usize).map(|bookmark| bookmark.path.clone()));
                 if let Some(path) = path {
-                    window.navigate(&path);
+                    window.go_to(&path);
                 }
                 // A folder that could not be opened, or the one already shown, leaves the highlight as it was.
                 window.sync_bookmark_selection();
@@ -3706,8 +3916,8 @@ impl Window {
         });
         // The header's buttons pick the tree's root, and show which one it has.
         for (button, root) in [
-            (&*imp.filesystem_root_button, PathBuf::from("/")),
-            (&*imp.filesystem_home_button, glib::home_dir()),
+            (&*imp.filesystem_root_button, Location::local("/")),
+            (&*imp.filesystem_home_button, Location::local(glib::home_dir())),
         ] {
             let weak = weak.clone();
             button.connect_toggled(move |button| {
@@ -3734,7 +3944,7 @@ impl Window {
                     window.playlist_item_shown(path);
                 } else if let Some(view) = window.active_browse() {
                     window.remember_file(path);
-                    view.select_named(&path.to_string_lossy());
+                    view.select_named(&path.to_stored());
                 }
             }
         });
@@ -3788,7 +3998,7 @@ impl Window {
             let weak = weak.clone();
             move |_, path| {
                 if let Some(window) = weak.upgrade() {
-                    window.show_properties(vec![path.to_path_buf()]);
+                    window.show_properties(vec![path.clone()]);
                 }
             }
         });
@@ -3883,7 +4093,7 @@ impl Window {
             let weak = weak.clone();
             move |tree, node, x, y| {
                 if let Some(window) = weak.upgrade() {
-                    window.show_context_menu(tree.upcast_ref(), node.path(), node.is_dir(), x, y);
+                    window.show_context_menu(tree.upcast_ref(), node.location(), node.is_dir(), x, y);
                 }
             }
         });
@@ -4041,7 +4251,7 @@ impl Window {
                     }
                     crate::plugins::queue_event(
                         "selection.changed",
-                        serde_json::json!({"path": view.path().map(|path| path.to_string_lossy().into_owned()), "selected": name}),
+                        serde_json::json!({"path": view.path().map(|path| path.to_stored()), "selected": name}),
                     );
                 }
             }
@@ -4081,7 +4291,7 @@ impl Window {
     fn edit_location(&self) {
         let imp = self.imp();
         let entry = &*imp.location_entry;
-        let text = self.current_path().map(|path| path.to_string_lossy().into_owned()).unwrap_or_default();
+        let text = self.current_path().map(|path| path.to_stored()).unwrap_or_default();
         entry.set_text(&text);
         entry.remove_css_class("error");
         imp.title_stack.set_visible_child(entry);
@@ -4091,8 +4301,35 @@ impl Window {
 
     /// Navigates to what was typed. The entry stays open, marked as an error, if it is not a folder.
     fn commit_entry(&self, text: &str) {
-        let expanded = expand_home(text.trim());
-        if self.navigate(Path::new(&expanded)) {
+        let location = Location::from_stored(&expand_home(text.trim()));
+        if location.is_local() {
+            let folder = crate::fs::container_of(&location).unwrap_or(location);
+            self.finish_entry(self.navigate(&folder));
+            return;
+        }
+        let (weak, typed) = (self.downgrade(), text.to_owned());
+        glib::spawn_future_local(async move {
+            let Some(window) = weak.upgrade() else { return };
+            let found = window.stat_mounting(&location).await;
+            // The answer is only wanted while what was typed is still there to be answered.
+            if window.imp().location_entry.text() != typed {
+                return;
+            }
+            let opened = match found {
+                Ok(file) if file.is_dir() => window.navigate(&location),
+                Ok(_) => window.open_known(&location, false, Destination::CurrentTab, false),
+                Err(err) => {
+                    window.report_unopened(&location, &err);
+                    false
+                }
+            };
+            window.finish_entry(opened);
+        });
+    }
+
+    /// Closes the location entry if what was typed was opened, and marks it as an error otherwise.
+    fn finish_entry(&self, opened: bool) {
+        if opened {
             self.show_path_bar();
         } else {
             self.imp().location_entry.add_css_class("error");
@@ -4215,7 +4452,7 @@ const ITEM_SIZE_MAX: i32 = 2048;
 pub struct TabInfo {
     pub id: u64,
     pub index: usize,
-    pub path: Option<PathBuf>,
+    pub path: Option<Location>,
     pub active: bool,
 }
 
@@ -4280,14 +4517,15 @@ fn add_show_directories_action(window: &Window, settings: &Settings) {
 
 /// The folder a new window opens at, from the `start.location` setting. Falls back to the home folder
 /// when the chosen folder is unset or no longer exists.
-fn start_location(settings: &Settings) -> PathBuf {
+fn start_location(settings: &Settings) -> Location {
     let path = match settings.string("start.location").as_str() {
-        "last" => PathBuf::from(settings.string("start.last-directory").as_str()),
-        "root" => PathBuf::from("/"),
-        "specific" => PathBuf::from(settings.string("start.directory").as_str()),
-        _ => glib::home_dir(),
+        "last" => Location::from_stored(&settings.string("start.last-directory")),
+        "root" => Location::local("/"),
+        "specific" => Location::from_stored(&settings.string("start.directory")),
+        _ => Location::local(glib::home_dir()),
     };
-    if path.is_dir() { path } else { glib::home_dir() }
+    // A remote place is not waited on here: its listing says if it cannot be read.
+    if !path.is_local() || crate::fs::known_dir(&path) == Some(true) { path } else { Location::local(glib::home_dir()) }
 }
 
 /// Saves whether the window is maximized and, if it is not, its size. A maximized window is as big as
@@ -4295,8 +4533,8 @@ fn start_location(settings: &Settings) -> PathBuf {
 fn save_window_state(window: &Window, settings: &Settings) {
     if settings.string("start.location") == "last" {
         if let Some(path) = window.current_path() {
-            let _ = settings.set_string("start.last-directory", &path.to_string_lossy());
-            let file = window.selected_file().map(|name| path.join(name).to_string_lossy().into_owned());
+            let _ = settings.set_string("start.last-directory", &path.to_stored());
+            let file = window.selected_file().map(|name| path.join(name).to_stored());
             let _ = settings.set_string("start.last-file", file.as_deref().unwrap_or(""));
         }
     }
@@ -4342,9 +4580,9 @@ const WINDOW_SAVE_DELAY_MS: u64 = 400;
 /// Saves the window state once it has stopped changing for `WINDOW_SAVE_DELAY_MS`. A new change
 /// restarts the wait.
 /// The name of the item in `parent` that leads to `folder`, if `folder` is inside `parent`.
-fn child_toward(parent: &Path, folder: &Path) -> Option<String> {
-    let rest = folder.strip_prefix(parent).ok()?;
-    rest.components().next()?.as_os_str().to_str().map(str::to_owned)
+fn child_toward(parent: &Location, folder: &Location) -> Option<String> {
+    let child = folder.enclosing().find(|at| at.parent().as_ref() == Some(parent))?;
+    child.file_name()?.to_str().map(str::to_owned)
 }
 
 fn schedule_window_save(window: &Window, settings: &Settings, pending: &Rc<Cell<Option<glib::SourceId>>>) {
@@ -4366,8 +4604,8 @@ fn schedule_window_save(window: &Window, settings: &Settings, pending: &Rc<Cell<
 /// The state a tab keeps while it is not the active one.
 #[derive(Clone, Default)]
 struct TabState {
-    path: Option<PathBuf>,
-    history: Vec<PathBuf>,
+    path: Option<Location>,
+    history: Vec<Location>,
     selections: Vec<Option<String>>,
     index: usize,
     tree: TreeSnapshot,
@@ -4385,16 +4623,15 @@ fn tab_id(page: &adw::TabPage) -> Option<u64> {
 }
 
 /// Titles a tab page with its folder's name and icon, and its tooltip with the folder's full path.
-fn label_page(page: &adw::TabPage, path: &Path) {
+fn label_page(page: &adw::TabPage, path: &Location) {
     page.set_title(&folder_name(path));
     page.set_icon(Some(&gio::ThemedIcon::new("folder-symbolic")));
-    page.set_tooltip(&path.to_string_lossy());
+    page.set_tooltip(&path.to_stored());
 }
 
 /// The name shown for a folder in a tab title.
-fn folder_name(path: &Path) -> String {
-    path.file_name()
-        .map_or_else(|| "/".to_owned(), |name| name.to_string_lossy().into_owned())
+fn folder_name(path: &Location) -> String {
+    path.file_name().map_or_else(|| path.display(), |name| name.to_string_lossy().into_owned())
 }
 
 /// How much of the tree a navigation reveals.
@@ -4417,6 +4654,7 @@ fn expand_home(text: &str) -> String {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use std::path::{Path, PathBuf};
     use std::fs;
 
     /// Pumps the main context until `cond` holds, failing after five seconds.
@@ -4458,10 +4696,10 @@ pub(crate) mod tests {
         let folder = root.join("docs").to_string_lossy().into_owned().to_variant();
         gtk::prelude::WidgetExt::activate_action(&window, "win.open-in-new-tab", Some(&folder)).expect("open in a new tab");
         assert_eq!(tabs.n_pages(), before + 1, "a folder opens in a new tab");
-        assert_ne!(window.current_path(), Some(root.join("docs")), "a background tab leaves the current folder alone");
+        assert_ne!(window.current_path(), Some(crate::vfs::Location::local(root.join("docs"))), "a background tab leaves the current folder alone");
 
         gtk::prelude::WidgetExt::activate_action(&window, "win.open-path", Some(&root.to_string_lossy().into_owned().to_variant())).expect("open folder");
-        assert_eq!(window.current_path(), Some(root.clone()), "open navigates to the folder");
+        assert_eq!(window.current_path(), Some(crate::vfs::Location::local(&root)), "open navigates to the folder");
 
         window.destroy();
         let _ = fs::remove_dir_all(&root);
@@ -4478,7 +4716,7 @@ pub(crate) mod tests {
 
         let window = Window::new(app, settings);
         window.present();
-        assert!(window.navigate(&root));
+        assert!(window.navigate(&crate::vfs::Location::local(&root)));
         let browse = window.active_browse().expect("a browse view");
         wait_for("the folder listed", || browse.item_count() == 3);
         let open_dialog = || adw::prelude::AdwApplicationWindowExt::visible_dialog(&window);
@@ -4514,20 +4752,20 @@ pub(crate) mod tests {
         let window = Window::new(app, settings);
         let tabs = window.imp().tab_view.clone();
         let first = tabs.nth_page(0);
-        window.navigate(&root.join("alpha"));
-        window.open_tab(&root.join("gamma"));
+        window.navigate(&crate::vfs::Location::local(&root.join("alpha")));
+        window.open_tab(&crate::vfs::Location::local(&root.join("gamma")));
         assert_eq!(tabs.n_pages(), 2, "a second tab is open");
-        assert_eq!(window.current_path(), Some(root.join("gamma")), "the new tab shows its folder");
+        assert_eq!(window.current_path(), Some(crate::vfs::Location::local(root.join("gamma"))), "the new tab shows its folder");
 
         tabs.set_selected_page(&first);
-        assert_eq!(window.current_path(), Some(root.join("alpha")), "the first tab shows its own folder");
-        assert_eq!(window.imp().path_bar.path(), Some(root.join("alpha")));
-        assert_eq!(window.imp().navigation.location(), Some(root.join("alpha")), "and its history");
+        assert_eq!(window.current_path(), Some(crate::vfs::Location::local(root.join("alpha"))), "the first tab shows its own folder");
+        assert_eq!(window.imp().path_bar.path(), Some(crate::vfs::Location::local(root.join("alpha"))));
+        assert_eq!(window.imp().navigation.location(), Some(crate::vfs::Location::local(root.join("alpha"))), "and its history");
 
         let second = tabs.nth_page(1);
         tabs.set_selected_page(&second);
-        assert_eq!(window.current_path(), Some(root.join("gamma")), "the second tab shows its folder again");
-        assert_eq!(window.imp().navigation.location(), Some(root.join("gamma")));
+        assert_eq!(window.current_path(), Some(crate::vfs::Location::local(root.join("gamma"))), "the second tab shows its folder again");
+        assert_eq!(window.imp().navigation.location(), Some(crate::vfs::Location::local(root.join("gamma"))));
 
         window.destroy();
         let _ = fs::remove_dir_all(&root);
@@ -4549,26 +4787,26 @@ pub(crate) mod tests {
 
         settings.set_string("viewer.folder-end", "next-folder").unwrap();
         let window = Window::new(app, settings);
-        window.navigate(&alpha);
+        window.navigate(&crate::vfs::Location::local(&alpha));
         let browse = window.active_browse().unwrap();
         wait_for("the first folder to list", || browse.media_paths().len() == 2);
-        window.open_viewer(&browse, &alpha.join("two.png"));
+        window.open_viewer(&browse, &crate::vfs::Location::local(&alpha.join("two.png")));
         let viewer = window.imp().viewer.clone();
 
         viewer.step(true);
         wait_for("the next folder's first item", || {
-            window.current_path().as_ref() == Some(&gamma) && viewer.shown_item().map(|item| item.path) == Some(gamma.join("one.png"))
+            window.current_path().as_ref() == Some(&crate::vfs::Location::local(&gamma)) && viewer.shown_item().map(|item| item.path) == Some(crate::vfs::Location::local(gamma.join("one.png")))
         });
         assert!(window.viewer_is_open(), "the viewer stays open");
 
         viewer.step(false);
         wait_for("the previous folder's last item", || {
-            window.current_path().as_ref() == Some(&alpha) && viewer.shown_item().map(|item| item.path) == Some(alpha.join("two.png"))
+            window.current_path().as_ref() == Some(&crate::vfs::Location::local(&alpha)) && viewer.shown_item().map(|item| item.path) == Some(crate::vfs::Location::local(alpha.join("two.png")))
         });
 
         settings.reset("viewer.folder-end");
         viewer.step(true);
-        assert_eq!(window.current_path().as_ref(), Some(&alpha), "stopping stays in the folder");
+        assert_eq!(window.current_path().as_ref(), Some(crate::vfs::Location::local(&alpha)).as_ref(), "stopping stays in the folder");
         window.destroy();
         let _ = fs::remove_dir_all(&root);
     }
@@ -4595,14 +4833,14 @@ pub(crate) mod tests {
             assert_eq!(panel.column_shown(index as u32), before, "the toggle changes the column back for {key}");
         }
 
-        window.navigate(&gamma);
+        window.navigate(&crate::vfs::Location::local(&gamma));
         let browse = window.active_browse().unwrap();
         wait_for("the folder to list", || browse.media_paths().len() == 1);
-        window.open_viewer(&browse, &gamma.join("one.png"));
+        window.open_viewer(&browse, &crate::vfs::Location::local(&gamma.join("one.png")));
         assert!(window.viewer_is_open(), "the viewer is open before revealing");
         gio::prelude::ActionGroupExt::activate_action(&window, "reveal-path", Some(&alpha.join("one.png").to_string_lossy().to_variant()));
         assert!(!window.viewer_is_open(), "revealing leaves the viewer");
-        assert_eq!(window.current_path().as_ref(), Some(&alpha), "revealing shows the item's folder");
+        assert_eq!(window.current_path().as_ref(), Some(crate::vfs::Location::local(&alpha)).as_ref(), "revealing shows the item's folder");
         window.destroy();
         let _ = fs::remove_dir_all(&root);
     }
@@ -4619,10 +4857,10 @@ pub(crate) mod tests {
         }
 
         let window = Window::new(app, settings);
-        window.navigate(&alpha);
+        window.navigate(&crate::vfs::Location::local(&alpha));
         let browse = window.active_browse().unwrap();
         let viewer = window.imp().viewer.clone();
-        let shows = |path: &Path| viewer.shown_item().is_some_and(|item| item.path == path);
+        let shows = |path: &Path| viewer.shown_item().is_some_and(|item| item.path.as_local_path() == Some(path));
         let loads = Rc::new(Cell::new(0));
         viewer.connect_item_changed({
             let loads = loads.clone();
@@ -4672,10 +4910,10 @@ pub(crate) mod tests {
         let window = Window::new(app, settings);
         let panel = window.imp().playlist_panel.get().unwrap();
         let viewer = window.imp().viewer.clone();
-        window.navigate(&alpha);
+        window.navigate(&crate::vfs::Location::local(&alpha));
         let browse = window.active_browse().unwrap();
         wait_for("the folder to list", || browse.media_paths().len() == 2);
-        let shows = |path: &Path| viewer.shown_item().is_some_and(|item| item.path == path);
+        let shows = |path: &Path| viewer.shown_item().is_some_and(|item| item.path.as_local_path() == Some(path));
         let len = || playlist::with(|list| list.len());
         let current = || playlist::with(|list| list.current());
 
@@ -4686,33 +4924,33 @@ pub(crate) mod tests {
         browse.select_named("one.png");
         window.toggle_in_playlist();
         wait_for("the item to be added", || len() == 1);
-        assert!(playlist::contains(&alpha.join("one.png")));
+        assert!(playlist::contains(&crate::vfs::Location::local(&alpha.join("one.png"))));
         assert_eq!(panel.row_count(), 1);
         window.toggle_in_playlist();
         assert_eq!(len(), 0, "the key takes it off again");
         assert_eq!(panel.row_count(), 0);
-        window.add_to_playlist_later(vec![alpha.join("notes.txt")], false);
-        window.add_to_playlist_later(vec![alpha.join("one.png"), gamma.clone()], false);
+        window.add_to_playlist_later(vec![crate::vfs::Location::local(alpha.join("notes.txt"))], false);
+        window.add_to_playlist_later(vec![crate::vfs::Location::local(alpha.join("one.png")), crate::vfs::Location::local(gamma.clone())], false);
         wait_for("the item and the folder to be added", || len() == 3);
         assert_eq!(playlist::with(|list| list.order().to_vec()), [alpha.join("one.png"), gamma.join("one.png"), gamma.join("two.png")]);
-        window.add_to_playlist_later(vec![gamma.clone()], true);
+        window.add_to_playlist_later(vec![crate::vfs::Location::local(gamma.clone())], true);
         wait_for("the folder to be taken off", || len() == 1);
-        window.add_to_playlist_later(vec![gamma.clone()], false);
+        window.add_to_playlist_later(vec![crate::vfs::Location::local(gamma.clone())], false);
         wait_for("the folder to be added again", || len() == 3);
         assert_eq!(panel.row_count(), 3);
 
         // Playing shows the playlist, and the browse view stays as it was.
         browse.select_named("two.png");
-        assert!(!playlist::with(|list| list.is_played(&alpha.join("one.png"))), "nothing played yet");
+        assert!(!playlist::with(|list| list.is_played(&crate::vfs::Location::local(&alpha.join("one.png")))), "nothing played yet");
         window.play_playlist();
         assert!(window.viewer_is_open() && window.imp().playlist_playing.get());
         wait_for("the first item", || shows(&alpha.join("one.png")));
-        assert!(playlist::with(|list| list.is_played(&alpha.join("one.png"))), "the item shown is marked played");
+        assert!(playlist::with(|list| list.is_played(&crate::vfs::Location::local(&alpha.join("one.png")))), "the item shown is marked played");
         assert_eq!(browse.selected_name().as_deref(), Some("two.png"), "the selection stays");
 
         window.step_playlist(true);
         wait_for("the next item", || shows(&gamma.join("one.png")));
-        assert_eq!(window.current_path().as_ref(), Some(&alpha), "the folder stays");
+        assert_eq!(window.current_path().as_ref(), Some(crate::vfs::Location::local(&alpha)).as_ref(), "the folder stays");
         assert_eq!(browse.selected_name().as_deref(), Some("two.png"), "the selection stays");
         assert_eq!(current(), Some(1));
 
@@ -4729,7 +4967,7 @@ pub(crate) mod tests {
         viewer.step(true);
         wait_for("the viewer's step", || shows(&gamma.join("two.png")) && current() == Some(2));
         viewer.step(true);
-        assert_eq!(window.current_path().as_ref(), Some(&alpha), "the end of the playlist goes to no other folder");
+        assert_eq!(window.current_path().as_ref(), Some(crate::vfs::Location::local(&alpha)).as_ref(), "the end of the playlist goes to no other folder");
         // The keys go round the ends.
         window.step_playlist(true);
         wait_for("going round the end", || shows(&alpha.join("one.png")));
@@ -4745,7 +4983,7 @@ pub(crate) mod tests {
         wait_for("the playlist's next item", || shows(&gamma.join("one.png")));
 
         // Taking the item shown off the playlist shows the next one.
-        window.remove_from_playlist(&[gamma.join("one.png")]);
+        window.remove_from_playlist(&[crate::vfs::Location::local(gamma.join("one.png"))]);
         wait_for("the item after it", || shows(&gamma.join("two.png")));
         assert_eq!(len(), 2);
 
@@ -4759,7 +4997,7 @@ pub(crate) mod tests {
         wait_for("the playlist after closing", || shows(&gamma.join("two.png")));
         assert!(window.viewer_is_open() && window.imp().playlist_playing.get());
         window.close_viewer();
-        window.open_viewer(&browse, &alpha.join("two.png"));
+        window.open_viewer(&browse, &crate::vfs::Location::local(&alpha.join("two.png")));
         assert!(!window.imp().playlist_playing.get());
         wait_for("the folder's item", || shows(&alpha.join("two.png")));
         // A key jumps from there to the playlist, where it was left, and the folder's item goes.
@@ -4776,12 +5014,12 @@ pub(crate) mod tests {
         // The files in each format hold the playlist, and loading one brings it back.
         for name in ["list.m3u8", "list.m3u", "list.pls", "list.xspf"] {
             let file = root.join(name);
-            window.write_playlist_file(file.clone());
+            window.write_playlist_file(crate::vfs::Location::local(file.clone()));
             wait_for("the file to be written", || file.exists());
-            let read = read_playlist_file(&file).unwrap();
+            let read = read_playlist_file(&crate::vfs::Location::local(&file)).unwrap();
             assert_eq!(read.paths, [gamma.join("two.png"), alpha.join("one.png")], "{name}");
         }
-        window.write_playlist_file(root.join("bare"));
+        window.write_playlist_file(crate::vfs::Location::local(root.join("bare")));
         wait_for("a name with no extension to become XSPF", || root.join("bare.xspf").exists());
 
         // Saved as it changes, and read back when the app starts.
@@ -4795,12 +5033,12 @@ pub(crate) mod tests {
         assert!(!window.viewer_is_open());
         assert!(!window.imp().playlist_playing.get());
 
-        window.load_playlist_file(root.join("list.xspf"));
+        window.load_playlist_file(crate::vfs::Location::local(root.join("list.xspf")));
         wait_for("the file to load", || len() == 2);
         assert_eq!(panel.row_count(), 2);
         fs::write(root.join("web.m3u"), "https://example.com/a.mp4\n/somewhere/song.mp3\n/somewhere/clip.mp4\n").unwrap();
-        let read = read_playlist_file(&root.join("web.m3u")).unwrap();
-        assert_eq!((read.paths, read.skipped), (vec![PathBuf::from("/somewhere/clip.mp4")], 2));
+        let read = read_playlist_file(&crate::vfs::Location::local(&root.join("web.m3u"))).unwrap();
+        assert_eq!((read.paths, read.skipped), (vec![crate::vfs::Location::local("/somewhere/clip.mp4")], 2));
 
         playlist::with(|list| list.clear());
         window.playlist_changed();
@@ -4820,7 +5058,7 @@ pub(crate) mod tests {
         let (alpha, gamma) = (root.join("alpha"), root.join("gamma"));
 
         let window = Window::new(app, settings);
-        window.navigate(&alpha);
+        window.navigate(&crate::vfs::Location::local(&alpha));
         let browse = window.active_browse().unwrap();
         let menu_state = |key: &str| window.lookup_action(key).unwrap().state().unwrap().get::<String>().unwrap();
         assert_eq!(browse.sort_by(), "name", "a folder starts with the default");
@@ -4831,19 +5069,19 @@ pub(crate) mod tests {
         assert_eq!(menu_state("sort-by"), "size", "and the menu shows it");
         assert_eq!(settings.string("browse.sort.by"), "name", "the default stays as it was");
 
-        window.navigate(&gamma);
+        window.navigate(&crate::vfs::Location::local(&gamma));
         assert_eq!(browse.sort_by(), "name", "another folder uses the default");
         assert_eq!(menu_state("sort-by"), "name");
-        window.navigate(&alpha);
+        window.navigate(&crate::vfs::Location::local(&alpha));
         assert_eq!(browse.sort_by(), "size", "coming back brings the folder's own sort");
 
         settings.set_string("browse.sort.by", "type").unwrap();
         assert_eq!(browse.sort_by(), "size", "a remembered sort outranks the default");
-        window.navigate(&gamma);
+        window.navigate(&crate::vfs::Location::local(&gamma));
         assert_eq!(browse.sort_by(), "type", "a folder without one follows the default");
 
         settings.set_boolean("browse.sort.remember-per-folder", false).unwrap();
-        window.navigate(&alpha);
+        window.navigate(&crate::vfs::Location::local(&alpha));
         assert_eq!(browse.sort_by(), "type", "with remembering off, every folder uses the default");
         window.choose_sort("browse.sort.order", "descending");
         assert_eq!(settings.string("browse.sort.order"), "descending", "and the menu changes the default");
@@ -4934,79 +5172,79 @@ pub(crate) mod tests {
         let imp = window.imp();
 
         // Every widget follows one navigation.
-        assert!(window.navigate(&root.join("alpha")));
-        assert_eq!(window.current_path(), Some(root.join("alpha")));
-        assert_eq!(imp.path_bar.path(), Some(root.join("alpha")));
-        assert_eq!(imp.navigation.location(), Some(root.join("alpha")));
+        assert!(window.navigate(&crate::vfs::Location::local(&root.join("alpha"))));
+        assert_eq!(window.current_path(), Some(crate::vfs::Location::local(root.join("alpha"))));
+        assert_eq!(imp.path_bar.path(), Some(crate::vfs::Location::local(root.join("alpha"))));
+        assert_eq!(imp.navigation.location(), Some(crate::vfs::Location::local(root.join("alpha"))));
         wait_for("alpha listed in the browse view", || window.active_browse().is_some_and(|b| b.item_names() == ["beta"]));
 
         // Staying put is fine; a file is refused and changes nothing.
-        assert!(window.navigate(&root.join("alpha")));
-        assert!(!window.navigate(&root.join("file.txt")));
-        assert_eq!(window.current_path(), Some(root.join("alpha")));
+        assert!(window.navigate(&crate::vfs::Location::local(&root.join("alpha"))));
+        assert!(!window.navigate(&crate::vfs::Location::local(&root.join("file.txt"))));
+        assert_eq!(window.current_path(), Some(crate::vfs::Location::local(root.join("alpha"))));
 
         // A subfolder entered from the browse list.
         window.active_browse().expect("a browse view").activate(0);
-        assert_eq!(window.current_path(), Some(root.join("alpha/beta")));
+        assert_eq!(window.current_path(), Some(crate::vfs::Location::local(root.join("alpha/beta"))));
 
         // A breadcrumb click in the path bar.
         segment_button(&imp.path_bar, &root.join("alpha")).emit_clicked();
-        assert_eq!(window.current_path(), Some(root.join("alpha")));
+        assert_eq!(window.current_path(), Some(crate::vfs::Location::local(root.join("alpha"))));
 
         // The history is now: home, alpha, alpha/beta, alpha. Back twice lands on alpha; forward returns to alpha/beta.
         imp.navigation.back();
-        assert_eq!(window.current_path(), Some(root.join("alpha/beta")), "back follows the history");
+        assert_eq!(window.current_path(), Some(crate::vfs::Location::local(root.join("alpha/beta"))), "back follows the history");
         imp.navigation.back();
-        assert_eq!(window.current_path(), Some(root.join("alpha")));
+        assert_eq!(window.current_path(), Some(crate::vfs::Location::local(root.join("alpha"))));
         imp.navigation.forward();
-        assert_eq!(window.current_path(), Some(root.join("alpha/beta")));
+        assert_eq!(window.current_path(), Some(crate::vfs::Location::local(root.join("alpha/beta"))));
 
         // A typed path, then a typed path that is not a folder (the entry stays marked as an error).
         window.commit_entry(&root.join("gamma").to_string_lossy());
-        assert_eq!(window.current_path(), Some(root.join("gamma")));
+        assert_eq!(window.current_path(), Some(crate::vfs::Location::local(root.join("gamma"))));
         window.commit_entry(&root.join("missing").to_string_lossy());
         assert!(imp.location_entry.has_css_class("error"));
-        assert_eq!(window.current_path(), Some(root.join("gamma")));
+        assert_eq!(window.current_path(), Some(crate::vfs::Location::local(root.join("gamma"))));
 
         // A row selected in the tree, once the tree has listed it.
-        window.navigate(&root.join("gamma"));
-        wait_for("alpha listed in the tree", || imp.tree.select_path(&root.join("alpha")));
-        assert_eq!(window.current_path(), Some(root.join("alpha")), "tree selection navigates");
+        window.navigate(&crate::vfs::Location::local(&root.join("gamma")));
+        wait_for("alpha listed in the tree", || imp.tree.select_path(&crate::vfs::Location::local(&root.join("alpha"))));
+        assert_eq!(window.current_path(), Some(crate::vfs::Location::local(root.join("alpha"))), "tree selection navigates");
 
         // Navigating reveals and selects the folder. Other folders stay expanded unless the setting is on.
-        window.navigate(&root.join("alpha/beta"));
-        wait_for("beta selected", || imp.tree.selected_path() == Some(root.join("alpha/beta")));
-        assert!(imp.tree.is_expanded(&root.join("alpha")), "the path to the folder is expanded");
-        window.navigate(&root.join("gamma"));
-        wait_for("gamma selected", || imp.tree.selected_path() == Some(root.join("gamma")));
-        assert!(imp.tree.is_expanded(&root.join("alpha")), "other folders stay expanded by default");
+        window.navigate(&crate::vfs::Location::local(&root.join("alpha/beta")));
+        wait_for("beta selected", || imp.tree.selected_path() == Some(crate::vfs::Location::local(root.join("alpha/beta"))));
+        assert!(imp.tree.is_expanded(&crate::vfs::Location::local(&root.join("alpha"))), "the path to the folder is expanded");
+        window.navigate(&crate::vfs::Location::local(&root.join("gamma")));
+        wait_for("gamma selected", || imp.tree.selected_path() == Some(crate::vfs::Location::local(root.join("gamma"))));
+        assert!(imp.tree.is_expanded(&crate::vfs::Location::local(&root.join("alpha"))), "other folders stay expanded by default");
 
         // Picking a folder in the tree selects it without expanding it.
-        wait_for("delta listed", || imp.tree.select_path(&root.join("delta")));
-        assert_eq!(window.current_path(), Some(root.join("delta")));
-        assert!(!imp.tree.is_expanded(&root.join("delta")), "a selected folder is not expanded");
+        wait_for("delta listed", || imp.tree.select_path(&crate::vfs::Location::local(&root.join("delta"))));
+        assert_eq!(window.current_path(), Some(crate::vfs::Location::local(root.join("delta"))));
+        assert!(!imp.tree.is_expanded(&crate::vfs::Location::local(&root.join("delta"))), "a selected folder is not expanded");
 
         imp.tree.set_collapse_on_navigate(true);
-        window.navigate(&root.join("alpha/beta"));
-        wait_for("beta selected again", || imp.tree.selected_path() == Some(root.join("alpha/beta")));
-        window.navigate(&root.join("gamma"));
-        wait_for("gamma selected again", || imp.tree.selected_path() == Some(root.join("gamma")));
-        assert!(!imp.tree.is_expanded(&root.join("alpha")), "collapse-on-navigate closes other folders");
+        window.navigate(&crate::vfs::Location::local(&root.join("alpha/beta")));
+        wait_for("beta selected again", || imp.tree.selected_path() == Some(crate::vfs::Location::local(root.join("alpha/beta"))));
+        window.navigate(&crate::vfs::Location::local(&root.join("gamma")));
+        wait_for("gamma selected again", || imp.tree.selected_path() == Some(crate::vfs::Location::local(root.join("gamma"))));
+        assert!(!imp.tree.is_expanded(&crate::vfs::Location::local(&root.join("alpha"))), "collapse-on-navigate closes other folders");
         imp.tree.set_collapse_on_navigate(false);
 
         // The header's buttons show and change the tree's root, without changing the folder shown.
         assert!(imp.filesystem_root_button.is_active(), "the tree starts at the filesystem root");
         imp.filesystem_home_button.set_active(true);
-        assert_eq!(imp.tree.root_path(), Some(glib::home_dir()), "the home button roots the tree at the home folder");
+        assert_eq!(imp.tree.root_path(), Some(crate::vfs::Location::local(glib::home_dir())), "the home button roots the tree at the home folder");
         assert!(!imp.filesystem_root_button.is_active());
-        assert_eq!(window.current_path(), Some(root.join("gamma")), "changing the root is not a navigation");
+        assert_eq!(window.current_path(), Some(crate::vfs::Location::local(root.join("gamma"))), "changing the root is not a navigation");
 
         // A folder outside the root returns the tree to the filesystem root.
-        imp.tree.set_root_path(&root.join("alpha")).unwrap();
-        window.navigate(&root.join("delta"));
-        assert_eq!(imp.tree.root_path(), Some(PathBuf::from("/")));
+        imp.tree.set_root_path(&crate::vfs::Location::local(&root.join("alpha"))).unwrap();
+        window.navigate(&crate::vfs::Location::local(&root.join("delta")));
+        assert_eq!(imp.tree.root_path(), Some(crate::vfs::Location::local(PathBuf::from("/"))));
         assert!(imp.filesystem_root_button.is_active(), "the button follows the root");
-        wait_for("delta selected in the new root", || imp.tree.selected_path() == Some(root.join("delta")));
+        wait_for("delta selected in the new root", || imp.tree.selected_path() == Some(crate::vfs::Location::local(root.join("delta"))));
 
         let _ = fs::remove_dir_all(&root);
     }
@@ -5037,8 +5275,13 @@ const LIST_PAGE: i32 = 10;
 
 /// Adds an action named `name` to `map` that runs `run` on the window, if the window still exists.
 /// A menu item that runs `action` on `path`.
-fn path_menu_item(label: &str, action: &str, path: &Path) -> gio::MenuItem {
-    menus::targeted(label, action, &path.to_string_lossy().into_owned().to_variant())
+fn path_menu_item(label: &str, action: &str, path: &Location) -> gio::MenuItem {
+    menus::targeted(label, action, &path.to_stored().to_variant())
+}
+
+/// What a plugin event says of a location: its URI, and its path if it is local.
+fn location_event(location: &Location) -> serde_json::Value {
+    serde_json::json!({"path": location.as_local_path().map(|path| path.to_string_lossy()), "uri": location.uri()})
 }
 
 /// Pops up `menu` at (`x`, `y`) within `parent`.
@@ -5057,11 +5300,13 @@ fn popup_menu(parent: &gtk::Widget, menu: &gio::Menu, x: f64, y: f64) {
 }
 
 /// The icon of a bookmark: the tree's own for the home folder and `/`, and a folder for anything else.
-fn bookmark_icon(path: &Path) -> &'static str {
-    if path == glib::home_dir().as_path() {
+fn bookmark_icon(path: &Location) -> &'static str {
+    if *path == Location::local(glib::home_dir()) {
         "user-home-symbolic"
-    } else if path == Path::new("/") {
+    } else if *path == Location::local("/") {
         "drive-harddisk-symbolic"
+    } else if !path.is_local() {
+        "folder-remote-symbolic"
     } else {
         "folder-symbolic"
     }
@@ -5107,12 +5352,12 @@ fn bound_action(map: &impl IsA<gio::ActionMap>, window: &glib::WeakRef<Window>, 
 /// file gets the one that applies to it, and a folder or several items, which may be partly in the playlist, get both.
 /// The duration of the file at `path` in milliseconds, from its metadata if that is known, or -1 if it is not. Items of
 /// unknown length sort first.
-fn duration_millis(info: &MediaInfo, path: &Path) -> i64 {
+fn duration_millis(info: &MediaInfo, path: &Location) -> i64 {
     let metadata = stamp(path).and_then(|(mtime, size)| info.get(path, mtime, size));
     metadata.and_then(|metadata| metadata.duration).map_or(-1, |seconds| (seconds * 1000.0).round() as i64)
 }
 
-fn playlist_menu_items(path: &Path, is_dir: bool, targets: usize) -> Vec<(&'static str, &'static str)> {
+fn playlist_menu_items(path: &Location, is_dir: bool, targets: usize) -> Vec<(&'static str, &'static str)> {
     let add = ("Add to Playlist", "win.playlist-add-paths");
     let remove = ("Remove from Playlist", "win.playlist-remove-paths");
     if is_dir || targets > 1 {
@@ -5128,10 +5373,10 @@ fn playlist_menu_items(path: &Path, is_dir: bool, targets: usize) -> Vec<(&'stat
 
 /// The pictures and videos among `targets`, and those in and under the ones that are folders. This reads the disk, so
 /// it runs on a worker thread.
-fn media_among(targets: &[PathBuf], show_hidden: bool) -> Vec<PathBuf> {
+fn media_among(targets: &[Location], show_hidden: bool) -> Vec<Location> {
     let mut found = Vec::new();
     for target in targets {
-        if target.is_dir() {
+        if vfs::blocking::stat(target).is_ok_and(|file| file.is_dir()) {
             found.extend(crate::fs::walk::media_files(target, show_hidden));
         } else if target.file_name().is_some_and(|name| crate::fs::walk::is_media_name(&name.to_string_lossy())) {
             found.push(target.clone());
@@ -5141,9 +5386,9 @@ fn media_among(targets: &[PathBuf], show_hidden: bool) -> Vec<PathBuf> {
 }
 
 /// How a message names what a playlist change was to: the file if there was one, or how many.
-fn count_text(paths: &[PathBuf], count: usize) -> String {
+fn count_text(paths: &[Location], count: usize) -> String {
     match paths {
-        [path] if count == 1 => format!("“{}”", path.file_name().map_or_else(|| path.display().to_string(), |name| name.to_string_lossy().into_owned())),
+        [path] if count == 1 => format!("“{}”", path.name()),
         _ if count == 1 => "1 item".to_owned(),
         _ => format!("{count} items"),
     }
@@ -5151,9 +5396,9 @@ fn count_text(paths: &[PathBuf], count: usize) -> String {
 
 /// Reads the playlist file at `path`. Entries that are not pictures or videos, by their names, count as skipped: audio
 /// is common in these files and the viewer has nothing to show for it.
-fn read_playlist_file(path: &Path) -> std::io::Result<format::Parsed> {
-    let bytes = std::fs::read(path)?;
-    Ok(playlist_from_bytes(&bytes, path.parent().unwrap_or(Path::new("/"))))
+fn read_playlist_file(path: &Location) -> Result<format::Parsed, vfs::VfsError> {
+    let bytes = vfs::blocking::read(path)?;
+    Ok(playlist_from_bytes(&bytes, &path.parent().unwrap_or_else(|| path.clone())))
 }
 
 /// Shows the playlist window's header as `style` says: `full`, `compact` (shorter, with a smaller title), or `none`, which hides it.
@@ -5170,7 +5415,7 @@ fn apply_playlist_header_style(header: &adw::HeaderBar, style: &str) {
 /// The pictures and videos a playlist's text lists, with how many entries it had that are not those left out. Relative
 /// entries are found from `base`. The indices the file keeps for its orders, played items and item shown are moved with
 /// the items that are kept.
-fn playlist_from_bytes(bytes: &[u8], base: &Path) -> format::Parsed {
+fn playlist_from_bytes(bytes: &[u8], base: &Location) -> format::Parsed {
     let format::Parsed { paths, titles, durations, skipped, mut state } = format::read(bytes, base);
     let listed = paths.len();
     let mut kept_paths = Vec::with_capacity(listed);
@@ -5225,9 +5470,9 @@ fn playlist_file_filters() -> gio::ListStore {
 /// The folder a step moves to from `current`, in depth-first order of the folder tree: the next or previous folder,
 /// or with `media` the next or previous one that holds media the filter accepts. This reads the disk, so it runs on a
 /// worker thread.
-fn walk_folder(current: &Path, filter: crate::fs::walk::MediaFilter, forward: bool, media: bool) -> Option<PathBuf> {
-    let children = |folder: &Path| crate::fs::walk::child_directories(folder, filter.show_hidden);
-    let has_media = |folder: &Path| crate::fs::walk::has_media(folder, filter);
+fn walk_folder(current: &Location, filter: crate::fs::walk::MediaFilter, forward: bool, media: bool) -> Option<Location> {
+    let children = |folder: &Location| crate::fs::walk::child_directories(folder, filter.show_hidden);
+    let has_media = |folder: &Location| crate::fs::walk::has_media(folder, filter);
     match (forward, media) {
         (true, false) => crate::fs::walk::next_folder(current, &children),
         (false, false) => crate::fs::walk::previous_folder(current, &children),

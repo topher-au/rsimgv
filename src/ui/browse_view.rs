@@ -7,7 +7,6 @@
 
 use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::{HashMap, VecDeque};
-use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use gtk::glib::prelude::StaticType;
@@ -25,11 +24,12 @@ use super::thumbnail_paint::{picture_paintable, ScatteredThumbnail, MAX_PHOTOS, 
 use super::video_preview::VideoPreview;
 use crate::fs::metadata::{MediaInfo, MediaMetadata};
 use crate::fs::{natural_cmp, FileEntry, FileStore, ListingChange, Reading, Watching};
+use crate::vfs::{self, Location};
 
 /// A file or folder in a browse view, as the IPC reports it.
 pub struct ListedFile {
     pub name: String,
-    pub path: PathBuf,
+    pub path: Location,
     pub is_dir: bool,
 }
 
@@ -165,11 +165,11 @@ impl InfoField {
             }),
             InfoField::Audio => metadata?.audio_codec.clone(),
             InfoField::Views => {
-                let (views, _) = watch_totals(entry.path())?;
+                let (views, _) = watch_totals(entry.location())?;
                 (views > 0).then(|| format!("{views} view{}", if views == 1 { "" } else { "s" }))
             }
             InfoField::Watched => {
-                let (_, seconds) = watch_totals(entry.path())?;
+                let (_, seconds) = watch_totals(entry.location())?;
                 (seconds >= 0.5).then(|| format!("{} watched", format_duration(seconds)))
             }
         }
@@ -178,7 +178,7 @@ impl InfoField {
 
 /// The views and watched time recorded for the file at `path`, looked up by the path the browse view lists it at. The
 /// history is keyed by content hash, but reading each file in a folder to find its hash would be far too slow here.
-fn watch_totals(path: &Path) -> Option<(u64, f64)> {
+fn watch_totals(path: &Location) -> Option<(u64, f64)> {
     WatchHistory::shared()?.totals_at(path).ok().flatten()
 }
 
@@ -221,7 +221,7 @@ fn tooltip_content(entry: &FileEntry, metadata: Option<&MediaMetadata>) -> gtk::
         kind_label.set_xalign(0.0);
         body.append(&kind_label);
     }
-    let path = gtk::Label::new(Some(&entry.path().to_string_lossy()));
+    let path = gtk::Label::new(Some(&entry.location().display()));
     path.add_css_class("tooltip-path");
     path.set_xalign(0.0);
     path.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
@@ -298,22 +298,22 @@ fn runs(descending: &[u32]) -> Vec<(u32, u32)> {
 }
 
 /// Where in `store` the entries at `wanted` are.
-fn positions_of(store: &gio::ListStore, wanted: &std::collections::HashSet<&Path>) -> HashMap<PathBuf, u32> {
+fn positions_of(store: &gio::ListStore, wanted: &std::collections::HashSet<&Location>) -> HashMap<Location, u32> {
     (0..store.n_items())
         .filter_map(|position| {
             let entry = store.item(position).and_downcast::<FileEntry>()?;
-            wanted.contains(entry.path()).then(|| (entry.path().to_path_buf(), position))
+            wanted.contains(entry.location()).then(|| (entry.location().clone(), position))
         })
         .collect()
 }
 
 /// Puts `entries` in `store`: in place of the item for the same path, or after the others if there is none.
 fn put_entries(store: &gio::ListStore, entries: &[FileEntry]) {
-    let wanted = entries.iter().map(|entry| entry.path()).collect();
+    let wanted = entries.iter().map(|entry| entry.location()).collect();
     let known = positions_of(store, &wanted);
     let mut new = Vec::new();
     for entry in entries {
-        match known.get(entry.path()) {
+        match known.get(entry.location()) {
             Some(&position) => store.splice(position, 1, std::slice::from_ref(entry)),
             None => new.push(entry.clone()),
         }
@@ -330,7 +330,7 @@ fn apply_to_items(store: &gio::ListStore, change: &ListingChange) -> bool {
             !entries.is_empty()
         }
         ListingChange::Removed(paths) => {
-            let wanted = paths.iter().map(PathBuf::as_path).collect();
+            let wanted = paths.iter().collect();
             let mut positions: Vec<u32> = positions_of(store, &wanted).into_values().collect();
             positions.sort_unstable_by(|a, b| b.cmp(a));
             for (first, count) in runs(&positions) {
@@ -341,7 +341,7 @@ fn apply_to_items(store: &gio::ListStore, change: &ListingChange) -> bool {
         ListingChange::Moved(moves) => {
             // One at a time, since a later move can start from where an earlier one ended.
             for (old, new) in moves {
-                let known = positions_of(store, &std::iter::once(old.as_path()).collect());
+                let known = positions_of(store, &std::iter::once(old).collect());
                 match known.get(old) {
                     Some(&position) => store.splice(position, 1, std::slice::from_ref(new)),
                     None => put_entries(store, std::slice::from_ref(new)),
@@ -359,16 +359,16 @@ fn entry_in(view: &BrowseView, cell: &gtk::Box) -> Option<FileEntry> {
 }
 
 /// Whether `cell` currently shows the item at `path`.
-fn shows(view: &BrowseView, cell: &gtk::Box, path: &Path) -> bool {
-    entry_in(view, cell).is_some_and(|entry| entry.path() == path)
+fn shows(view: &BrowseView, cell: &gtk::Box, path: &Location) -> bool {
+    entry_in(view, cell).is_some_and(|entry| entry.location() == path)
 }
 
 /// Whether a request for the item at `path` is still wanted: its cell still shows it.
 /// Whether a request for the item at `path` is still wanted: its cell still shows it, from the same bind. A cell
 /// rebound to the same item, with a new size or layout, is a new bind, so an older request for it is no longer wanted.
-fn wanted_for(view: &BrowseView, cell: &gtk::Box, path: &Path) -> impl Fn() -> bool + 'static {
+fn wanted_for(view: &BrowseView, cell: &gtk::Box, path: &Location) -> impl Fn() -> bool + 'static {
     let generation = bind_generation(view, cell);
-    let (view, cell, path) = (view.downgrade(), cell.downgrade(), path.to_path_buf());
+    let (view, cell, path) = (view.downgrade(), cell.downgrade(), path.clone());
     move || match (view.upgrade(), cell.upgrade()) {
         (Some(view), Some(cell)) => shows(&view, &cell, &path) && bind_generation(&view, &cell) == generation,
         _ => false,
@@ -383,7 +383,7 @@ fn bind_generation(view: &BrowseView, cell: &gtk::Box) -> u64 {
 
 /// Whether a thumbnail requested at item size `size` for the item at `path` is still wanted: as `wanted_for`, the items are
 /// still that size, and the item is near enough to the ones in view for the thumbnail generator's aggressiveness. A thumbnail made for an earlier size would otherwise be shown over the new one.
-fn wanted_at(view: &BrowseView, cell: &gtk::Box, path: &Path, size: i32) -> impl Fn() -> bool + 'static {
+fn wanted_at(view: &BrowseView, cell: &gtk::Box, path: &Location, size: i32) -> impl Fn() -> bool + 'static {
     let (view_weak, cell_weak, wanted) = (view.downgrade(), cell.downgrade(), wanted_for(view, cell, path));
     move || {
         wanted()
@@ -436,7 +436,7 @@ fn request_thumbnail(
     size: i32,
     media: ThumbnailMedia,
 ) {
-    let path = entry.path().to_path_buf();
+    let path = entry.location().clone();
     let icon = icon.downgrade();
     // A video's still is drawn between film strips.
     let film = media == ThumbnailMedia::Video;
@@ -480,8 +480,8 @@ const MAX_SCANS: usize = 2;
 
 /// The entries of a folder to look at: the first `SCATTER_SCAN` by name, so the same ones are taken whatever order the
 /// folder lists them in, of at most the first `SCATTER_READ` listed.
-fn first_by_name(listed: impl Iterator<Item = PathBuf>) -> Vec<PathBuf> {
-    let mut paths: Vec<PathBuf> = listed.take(SCATTER_READ).collect();
+fn first_by_name(listed: impl Iterator<Item = Location>) -> Vec<Location> {
+    let mut paths: Vec<Location> = listed.take(SCATTER_READ).collect();
     paths.sort();
     paths.truncate(SCATTER_SCAN);
     paths
@@ -490,23 +490,27 @@ fn first_by_name(listed: impl Iterator<Item = PathBuf>) -> Vec<PathBuf> {
 /// Every picture and video of `folder`, with their modification times and kinds, in a shuffled order. The order is
 /// random, but the same for the same folder, so scrolling does not reshuffle them. Hidden entries and folders are
 /// skipped. This reads the disk, so it runs on a worker thread.
-fn scattered_media(folder: &Path) -> Vec<Picture> {
+fn scattered_media(folder: &Location) -> Vec<Picture> {
     let mut random = Seeded::for_folder(folder);
-    let Ok(read) = std::fs::read_dir(folder) else { return Vec::new() };
-    let mut media: Vec<Picture> = first_by_name(read.filter_map(|entry| entry.ok().map(|entry| entry.path())))
+    let Ok(children) = vfs::blocking::children(folder) else { return Vec::new() };
+    let mut media: Vec<Picture> = first_by_name(children.into_iter().map(|child| folder.join(child.name)))
         .into_iter()
         .filter_map(|path| {
-            let name = path.file_name()?.to_string_lossy();
-            if name.starts_with('.') {
+            let name = path.file_name()?;
+            if name.to_string_lossy().starts_with('.') {
                 return None;
             }
-            let metadata = path.metadata().ok()?;
-            if metadata.is_dir() {
+            let file = vfs::blocking::stat(&path).ok()?;
+            if file.is_dir() {
                 return None;
             }
-            let modified = crate::fs::thumbnail::stamp(&path);
-            let size = metadata.len();
-            let kind = gio::content_type_guess(Some(&path), None::<&[u8]>).0;
+            let modified = if path.is_local() {
+                crate::fs::thumbnail::stamp(&path)
+            } else {
+                file.modified.unwrap_or_default() * 1_000_000_000
+            };
+            let size = file.size;
+            let kind = gio::content_type_guess(Some(std::path::Path::new(&name)), None::<&[u8]>).0;
             let media = if kind.starts_with("image/") && !kind.starts_with("image/svg") {
                 ThumbnailMedia::Picture
             } else if kind.starts_with("video/") {
@@ -525,7 +529,7 @@ fn scattered_media(folder: &Path) -> Vec<Picture> {
 }
 
 /// A folder to scan: its path and its modification time.
-type ScanKey = (PathBuf, i64);
+type ScanKey = (Location, i64);
 
 /// A request for a folder's scan. `wanted` says whether it is still needed.
 struct ScanWaiter {
@@ -544,7 +548,7 @@ struct KeptScan {
 /// newest first, and a scan that no item on screen wants any more is dropped before it runs.
 #[derive(Default)]
 struct FolderScans {
-    kept: HashMap<PathBuf, KeptScan>,
+    kept: HashMap<Location, KeptScan>,
     /// The last use handed out.
     used: u64,
     /// Requests waiting for each scan, whether it is queued or being made.
@@ -556,7 +560,7 @@ struct FolderScans {
 
 impl FolderScans {
     /// The scan kept for `folder`, if the folder has not changed since it was made, which `modified` tells.
-    fn get(&mut self, folder: &Path, modified: i64) -> Option<Rc<Vec<Picture>>> {
+    fn get(&mut self, folder: &Location, modified: i64) -> Option<Rc<Vec<Picture>>> {
         self.used += 1;
         let used = self.used;
         let kept = self.kept.get_mut(folder).filter(|kept| kept.modified == modified)?;
@@ -565,7 +569,7 @@ impl FolderScans {
     }
 
     /// Keeps the scan of `folder`, and lets the least recently used one go if there are too many.
-    fn keep(&mut self, folder: PathBuf, modified: i64, media: Rc<Vec<Picture>>) {
+    fn keep(&mut self, folder: Location, modified: i64, media: Rc<Vec<Picture>>) {
         if self.kept.len() >= MAX_CACHED_SCANS && !self.kept.contains_key(&folder) {
             let oldest = self.kept.iter().min_by_key(|(_, kept)| kept.used).map(|(folder, _)| folder.clone());
             if let Some(oldest) = oldest {
@@ -643,12 +647,12 @@ fn start_scans(view: &BrowseView) {
 const CYCLE_INTERVAL: std::time::Duration = std::time::Duration::from_millis(1000);
 
 /// A picture or video of a folder: its path, modification time in seconds, size in bytes, and kind.
-type Picture = (PathBuf, i64, u64, ThumbnailMedia);
+type Picture = (Location, i64, u64, ThumbnailMedia);
 
 /// A folder whose preview pictures are cycling through its media.
 struct Cycle {
     cell: glib::WeakRef<gtk::Box>,
-    folder: PathBuf,
+    folder: Location,
     /// Every picture and video of the folder, in the order the previews take them.
     media: Rc<Vec<Picture>>,
     scattered: ScatteredThumbnail,
@@ -722,7 +726,7 @@ fn scattered_in(cell: &gtk::Box) -> Option<ScatteredThumbnail> {
 
 /// How far a scattered picture is turned, in degrees: between about ten degrees either way, decided by its file name,
 /// so a picture is turned the same way wherever it shows.
-fn photo_turn(path: &Path) -> f32 {
+fn photo_turn(path: &Location) -> f32 {
     let mut hasher = std::hash::DefaultHasher::new();
     std::hash::Hash::hash(&path.file_name().unwrap_or_default(), &mut hasher);
     Seeded(std::hash::Hasher::finish(&hasher)).signed_unit() * 10.0
@@ -733,7 +737,7 @@ struct Seeded(u64);
 
 impl Seeded {
     /// The stream for `folder`: the same for the same folder path.
-    fn for_folder(folder: &Path) -> Self {
+    fn for_folder(folder: &Location) -> Self {
         let mut hasher = std::hash::DefaultHasher::new();
         std::hash::Hash::hash(folder, &mut hasher);
         Self(std::hash::Hasher::finish(&hasher))
@@ -767,13 +771,13 @@ fn folder_paintable(icon: &gtk::Image, entry: &FileEntry, size: i32) -> Option<g
 /// unless its scan is already kept, and the previews are laid out once the scan is in.
 fn request_scattered(view: &BrowseView, cell: &gtk::Box, entry: &FileEntry, icon: &gtk::Image, size: i32) {
     let modified = modified_secs(entry);
-    if let Some(media) = view.cached_scan(entry.path(), modified) {
+    if let Some(media) = view.cached_scan(entry.location(), modified) {
         show_scattered(view, cell, entry, icon, size, &media);
         return;
     }
     let (weak_view, weak_cell, weak_icon) = (view.downgrade(), cell.downgrade(), icon.downgrade());
-    let wanted = wanted_at(view, cell, entry.path(), size);
-    let key = (entry.path().to_path_buf(), modified);
+    let wanted = wanted_at(view, cell, entry.location(), size);
+    let key = (entry.location().clone(), modified);
     let entry = entry.clone();
     let waiter = ScanWaiter {
         wanted: Box::new(wanted),
@@ -797,7 +801,7 @@ fn show_scattered(view: &BrowseView, cell: &gtk::Box, entry: &FileEntry, icon: &
     icon.set_pixel_size(size);
     let fitted = view.folder_preview_fit();
     let slots = if fitted { MAX_PHOTOS } else { view.preview_count() };
-    let shown = view.page_length(cell, entry.path(), media, 0, fitted, slots);
+    let shown = view.page_length(cell, entry.location(), media, 0, fitted, slots);
     let base = folder_paintable(icon, entry, size);
     let has_base = base.is_some();
     let scattered = ScatteredThumbnail::new(base, slots, fitted);
@@ -820,7 +824,7 @@ fn photo_size(size: i32, scale: i32) -> ThumbnailSize {
 /// Requests the picture `index` of a folder's scattered previews, and shows it on `icon` once it is made.
 fn request_photo(view: &BrowseView, cell: &gtk::Box, icon: &gtk::Image, scattered: &ScatteredThumbnail, index: usize, picture: &Picture, size: i32) {
     let (path, modified, _, kind) = picture;
-    let folder = path.parent().unwrap_or(path);
+    let folder = path.parent().unwrap_or_else(|| path.clone());
     let icon = icon.downgrade();
     let scattered = scattered.clone();
     let turn = photo_turn(path);
@@ -829,7 +833,7 @@ fn request_photo(view: &BrowseView, cell: &gtk::Box, icon: &gtk::Image, scattere
         *modified,
         *kind,
         photo_size(size, cell.scale_factor()),
-        wanted_at(view, cell, folder, size),
+        wanted_at(view, cell, &folder, size),
         move |texture| {
             // A newer layout of the folder may already be up on the icon; this picture belongs to the old one.
             let shown = icon.upgrade().and_then(|icon| icon.paintable()).and_then(|paintable| paintable.downcast::<ScatteredThumbnail>().ok());
@@ -860,7 +864,7 @@ fn relayout_scattered(view: &BrowseView, cell: &gtk::Box, entry: &FileEntry) {
     if view.imp().cycle.borrow().as_ref().is_some_and(|cycle| cycle.scattered == scattered) {
         return;
     }
-    let (Some(icon), Some(media)) = (icon_of(cell), view.cached_scan(entry.path(), modified_secs(entry))) else { return };
+    let (Some(icon), Some(media)) = (icon_of(cell), view.cached_scan(entry.location(), modified_secs(entry))) else { return };
     let fitted = view.folder_preview_fit();
     let slots = if fitted { MAX_PHOTOS } else { view.preview_count() };
     let shown = if fitted {
@@ -885,7 +889,7 @@ fn is_current_hover(hovered: &Option<Hover>, generation: u64) -> bool {
 
 /// Whether the entry's name starts with a dot, which hides it unless hidden files are shown.
 fn is_hidden(entry: &FileEntry) -> bool {
-    entry.path().file_name().is_some_and(|name| name.as_encoded_bytes().starts_with(b"."))
+    entry.location().file_name().is_some_and(|name| name.as_encoded_bytes().starts_with(b"."))
 }
 
 /// Whether `entry` is a picture or a video, judged by its content type.
@@ -894,6 +898,11 @@ fn is_media(entry: &FileEntry) -> bool {
         .info()
         .content_type()
         .is_some_and(|kind| kind.starts_with("image/") || kind.starts_with("video/"))
+}
+
+/// Whether `entry` is a file that opens as a folder, such as an archive a plugin reads.
+fn opens_as_folder(entry: &FileEntry) -> bool {
+    !entry.is_dir() && vfs::container_for(entry.location(), Some(&entry.content_type())).is_some()
 }
 
 /// Whether `entry`'s content type starts with `prefix`, such as `image/`.
@@ -1037,7 +1046,7 @@ mod imp {
         /// Whether the saved scroll position is still being restored after a folder lists.
         pub(super) restoring_scroll: Cell<bool>,
         /// What runs once the folder it is for has listed, with that folder.
-        pub(super) pending: RefCell<Option<(PathBuf, Box<dyn FnOnce(&super::BrowseView)>)>>,
+        pub(super) pending: RefCell<Option<(Location, Box<dyn FnOnce(&super::BrowseView)>)>>,
         /// The sorted model, so its sorter can be set aside while a folder lists.
         pub(super) sorted: OnceCell<gtk::SortListModel>,
         /// How many times each position's cell has been bound, to tell a request made for an earlier bind from a current one.
@@ -1092,7 +1101,7 @@ mod imp {
         /// The timer that starts the embedded preview once the active item has stayed a moment, and the cell and path it
         /// will show.
         pub(super) embedded_timer: RefCell<Option<glib::SourceId>>,
-        pub(super) pending_embedded: RefCell<Option<(glib::WeakRef<gtk::Box>, PathBuf)>>,
+        pub(super) pending_embedded: RefCell<Option<(glib::WeakRef<gtk::Box>, Location)>>,
         /// The timer that makes the preview player ahead of the first preview.
         pub(super) embedded_warmup: RefCell<Option<glib::SourceId>>,
         /// The folder whose preview pictures are cycling, if any.
@@ -1123,14 +1132,14 @@ mod imp {
         pub(super) prefetch_timer: RefCell<Option<glib::SourceId>>,
         pub(super) prefetch_todo: RefCell<VecDeque<u32>>,
         /// When each file was last modified, as thumbnails are asked for, so they are not read from the disk each time.
-        pub(super) prefetch_stamps: RefCell<HashMap<PathBuf, i64>>,
+        pub(super) prefetch_stamps: RefCell<HashMap<Location, i64>>,
         /// Watches the folder shown, while the view is active.
         pub(super) monitor: RefCell<Option<Watching>>,
         /// The timer that lists the folder again after its changes have settled.
         pub(super) refresh_timer: RefCell<Option<glib::SourceId>>,
         /// How far each folder visited in this view was scrolled, so returning to one restores it.
-        pub(super) scroll_memory: RefCell<std::collections::HashMap<PathBuf, f64>>,
-        pub(super) path: RefCell<Option<PathBuf>>,
+        pub(super) scroll_memory: RefCell<std::collections::HashMap<Location, f64>>,
+        pub(super) path: RefCell<Option<Location>>,
         pub(super) info_fields: RefCell<Vec<InfoField>>,
         /// How the info is laid out under a name: `disabled` (hidden), `stacked` (one field a line), or
         /// `inline` (fields separated by a bullet).
@@ -1238,7 +1247,8 @@ mod imp {
                 };
                 let visibility = view.imp().visibility.get();
                 let visible_when_hidden = visibility.show_hidden || !is_hidden(entry);
-                let visible_when_media = !visibility.media_only || entry.is_dir() || is_media(entry);
+                let visible_when_media =
+                    !visibility.media_only || entry.is_dir() || is_media(entry) || opens_as_folder(entry);
                 let visible_when_listed = !entry.is_dir() || visibility.folders_listed;
                 let visible_when_kind = entry.is_dir()
                     || !((!visibility.show_images && has_content_type(entry, "image/"))
@@ -1356,7 +1366,7 @@ mod imp {
                     let point = cell
                         .compute_point(&view, &gtk::graphene::Point::new(x as f32, y as f32))
                         .map_or((x, y), |p| (f64::from(p.x()), f64::from(p.y())));
-                    let path = entry.path().to_string_lossy().into_owned();
+                    let path = entry.location().to_stored();
                     view.emit_by_name::<()>(
                         "item-context-requested",
                         &[&path, &entry.is_dir(), &point.0, &point.1],
@@ -1378,7 +1388,7 @@ mod imp {
                         return;
                     };
                     if entry.is_dir() {
-                        let path = entry.path().to_string_lossy().into_owned();
+                        let path = entry.location().to_stored();
                         view.emit_by_name::<()>("open-in-new-tab-requested", &[&path]);
                     }
                 });
@@ -1488,12 +1498,12 @@ mod imp {
                 move |_, value, _, _| {
                     let Some(view) = view.upgrade() else { return false };
                     let Some(path) = drag::dropped_paths(value).into_iter().next() else { return false };
-                    let folder = if path.is_dir() { Some(path.as_path()) } else { path.parent() };
+                    let folder = if crate::fs::known_dir(&path) == Some(true) { Some(path) } else { path.parent() };
                     let Some(folder) = folder else { return false };
-                    if view.path().as_deref() == Some(folder) {
+                    if view.path().as_ref() == Some(&folder) {
                         return false;
                     }
-                    view.emit_by_name::<()>("directory-activated", &[&folder.to_string_lossy().into_owned()]);
+                    view.emit_by_name::<()>("directory-activated", &[&folder.to_stored()]);
                     true
                 }
             });
@@ -1548,14 +1558,14 @@ mod imp {
 /// The video whose frames play. `generation` tells the frame playback whether it is still current.
 struct Hover {
     cell: glib::WeakRef<gtk::Box>,
-    path: PathBuf,
+    path: Location,
     generation: u64,
 }
 
 /// The video playing in an embedded player in a cell.
 struct Embedded {
     cell: glib::WeakRef<gtk::Box>,
-    path: PathBuf,
+    path: Location,
     stream: crate::mpv::MpvStream,
 }
 
@@ -1633,10 +1643,10 @@ fn drag_content(cell: &gtk::Widget) -> Option<gtk::gdk::ContentProvider> {
     let position = cell.widget_name().parse::<u32>().ok()?;
     let entry = view.imp().grid.model()?.item(position).and_downcast::<FileEntry>()?;
     let marked = view.imp().grid.marked_paths();
-    let paths = if marked.iter().any(|path| path == entry.path()) {
+    let paths = if marked.iter().any(|path| path == entry.location()) {
         marked
     } else {
-        vec![entry.path().to_path_buf()]
+        vec![entry.location().clone()]
     };
     Some(drag::file_list(&paths))
 }
@@ -1723,7 +1733,7 @@ fn update_info(view: &BrowseView, cell: &gtk::Box, entry: &FileEntry, info: &gtk
 /// The metadata of the picture or video `entry`, if it is read. Otherwise it is read in the background, and the info
 /// line of `cell` is shown again once it is.
 fn request_metadata(view: &BrowseView, cell: &gtk::Box, entry: &FileEntry) -> Option<MediaMetadata> {
-    let path = entry.path().to_path_buf();
+    let path = entry.location().clone();
     let (mtime, size) = (modified_secs(entry), entry.info().size() as u64);
     // Only a file not yet read needs the weak references a request holds.
     MediaInfo::shared().get(&path, mtime, size).or_else(|| {
@@ -1748,13 +1758,13 @@ impl BrowseView {
     }
 
     /// The folder being listed, if any.
-    pub fn path(&self) -> Option<PathBuf> {
+    pub fn path(&self) -> Option<Location> {
         self.imp().path.borrow().clone()
     }
 
     /// Lists `path` in the background, showing its entries as they arrive. Opening another folder stops
     /// this listing.
-    pub fn set_path(&self, path: &Path) {
+    pub fn set_path(&self, path: &Location) {
         let imp = self.imp();
         let scroller = imp.grid.ancestor(gtk::ScrolledWindow::static_type()).and_downcast::<gtk::ScrolledWindow>();
         if let (Some(old), Some(scroller)) = (imp.path.borrow().clone(), &scroller) {
@@ -1762,8 +1772,8 @@ impl BrowseView {
         }
         let saved = imp.scroll_memory.borrow().get(path).copied().unwrap_or(0.0);
         // Listing the folder already shown again is not entering it.
-        let entering = imp.path.borrow().as_deref() != Some(path);
-        imp.path.replace(Some(path.to_path_buf()));
+        let entering = imp.path.borrow().as_ref() != Some(path);
+        imp.path.replace(Some(path.clone()));
         imp.loading.set(true);
         // A folder lists in the order it is read, and is sorted once it is in: sorting each batch as it arrives would cost
         // a sort of everything listed so far, for every batch.
@@ -1810,7 +1820,7 @@ impl BrowseView {
                 .imp()
                 .pending
                 .take()
-                .filter(|(folder, _)| view.path().as_deref() == Some(folder.as_path()))
+                .filter(|(folder, _)| view.path().as_ref() == Some(folder))
                 .map(|(_, run)| run);
             let selecting = pending.is_some();
             if let Some(run) = pending {
@@ -2012,7 +2022,7 @@ impl BrowseView {
         let imp = self.imp();
         let Some(entry) = imp.grid.model().and_then(|model| model.item(position)).and_downcast::<FileEntry>() else { return };
         let Some(media) = thumbnail_media(&entry) else { return };
-        let path = entry.path().to_path_buf();
+        let path = entry.location().clone();
         let stamp = *imp.prefetch_stamps.borrow_mut().entry(path.clone()).or_insert_with(|| crate::fs::thumbnail::stamp(&path));
         let size = self.item_size();
         let (rank_view, wanted_view, shown_view) = (self.downgrade(), self.downgrade(), self.downgrade());
@@ -2027,7 +2037,7 @@ impl BrowseView {
                 wanted_view.upgrade().is_some_and(|view| {
                     let imp = view.imp();
                     imp.prefetch_generation.get() == generation
-                        && imp.grid.model().and_then(|model| model.item(position)).and_downcast::<FileEntry>().is_some_and(|entry| entry.path() == wanted_path)
+                        && imp.grid.model().and_then(|model| model.item(position)).and_downcast::<FileEntry>().is_some_and(|entry| *entry.location() == wanted_path)
                         && view.thumbnail_wanted(position)
                 })
             },
@@ -2161,16 +2171,16 @@ impl BrowseView {
 
     /// Lists `root` and every folder under it, one folder at a time, so the items are those of the whole tree, which the
     /// search then picks from. Hidden folders are only read while hidden files are shown.
-    fn list_tree(&self, root: &Path) {
+    fn list_tree(&self, root: &Location) {
         self.imp().loading.set(true);
         self.set_sorting(false);
-        let queue = Rc::new(RefCell::new(VecDeque::from([root.to_path_buf()])));
+        let queue = Rc::new(RefCell::new(VecDeque::from([root.clone()])));
         self.read_tree_folder(queue);
         self.update_status();
     }
 
     /// Reads the next folder waiting in `queue`, adding the folders in it to the queue, and so on until none are left.
-    fn read_tree_folder(&self, queue: Rc<RefCell<VecDeque<PathBuf>>>) {
+    fn read_tree_folder(&self, queue: Rc<RefCell<VecDeque<Location>>>) {
         let imp = self.imp();
         let next = queue.borrow_mut().pop_front();
         let Some(folder) = next else {
@@ -2186,7 +2196,7 @@ impl BrowseView {
                 let subfolders = batch
                     .iter()
                     .filter(|entry| entry.is_dir() && (show_hidden || !is_hidden(entry)))
-                    .map(|entry| entry.path().to_path_buf());
+                    .map(|entry| entry.location().clone());
                 queue.borrow_mut().extend(subfolders);
                 if let Some(store) = view.imp().store.get() {
                     store.splice(store.n_items(), 0, batch);
@@ -2219,7 +2229,7 @@ impl BrowseView {
         let pending = imp
             .pending
             .take()
-            .filter(|(folder, _)| self.path().as_deref() == Some(folder.as_path()))
+            .filter(|(folder, _)| self.path().as_ref() == Some(folder))
             .map(|(_, run)| run);
         if let Some(run) = pending {
             run(self);
@@ -2279,18 +2289,18 @@ impl BrowseView {
         let selected = self.selected_name();
 
         // Entries are matched by path, which unlike a display name is unique within a folder.
-        let mut wanted: std::collections::HashMap<PathBuf, FileEntry> =
-            listed.iter().map(|entry| (entry.path().to_path_buf(), entry.clone())).collect();
+        let mut wanted: std::collections::HashMap<Location, FileEntry> =
+            listed.iter().map(|entry| (entry.location().clone(), entry.clone())).collect();
         let mut removals = Vec::new();
         let mut position = store.n_items();
         while position > 0 {
             position -= 1;
             let Some(shown) = store.item(position).and_downcast::<FileEntry>() else { continue };
             let unchanged = wanted
-                .get(shown.path())
+                .get(shown.location())
                 .is_some_and(|new| new.modified() == shown.modified() && new.size() == shown.size());
             if unchanged {
-                wanted.remove(shown.path());
+                wanted.remove(shown.location());
             } else {
                 removals.push(position);
             }
@@ -2362,7 +2372,7 @@ impl BrowseView {
     }
 
     /// The paths of the marked items, in the order they are listed.
-    pub fn marked_paths(&self) -> Vec<PathBuf> {
+    pub fn marked_paths(&self) -> Vec<Location> {
         self.imp().grid.marked_paths()
     }
 
@@ -2410,7 +2420,7 @@ impl BrowseView {
         let Some(model) = self.imp().grid.model() else { return Vec::new() };
         (0..model.n_items())
             .filter_map(|position| model.item(position).and_downcast::<FileEntry>())
-            .map(|entry| ListedFile { name: entry.name(), path: entry.path().to_path_buf(), is_dir: entry.is_dir() })
+            .map(|entry| ListedFile { name: entry.name(), path: entry.location().clone(), is_dir: entry.is_dir() })
             .collect()
     }
 
@@ -2430,8 +2440,8 @@ impl BrowseView {
 
     /// Arranges for `run` to happen once `folder` has listed, if it is still the folder shown then. A later
     /// arrangement replaces it.
-    pub fn set_pending(&self, folder: &Path, run: impl FnOnce(&BrowseView) + 'static) {
-        self.imp().pending.replace(Some((folder.to_path_buf(), Box::new(run))));
+    pub fn set_pending(&self, folder: &Location, run: impl FnOnce(&BrowseView) + 'static) {
+        self.imp().pending.replace(Some((folder.clone(), Box::new(run))));
     }
 
     /// Sets the items sorted, or not: while a folder lists, its items are left in the order they arrive.
@@ -2442,7 +2452,7 @@ impl BrowseView {
     }
 
     /// Whether something is arranged for once `folder` has listed.
-    pub fn has_pending_for(&self, folder: &Path) -> bool {
+    pub fn has_pending_for(&self, folder: &Location) -> bool {
         self.imp().pending.borrow().as_ref().is_some_and(|(pending, _)| pending == folder)
     }
 
@@ -2483,21 +2493,21 @@ impl BrowseView {
             model
                 .item(position)
                 .and_downcast::<FileEntry>()
-                .is_some_and(|entry| entry.name() == file || entry.path().to_string_lossy() == file)
+                .is_some_and(|entry| entry.name() == file || entry.location().to_stored() == file)
         })?;
         self.imp().grid.select(position);
         model.item(position).and_downcast::<FileEntry>().map(|entry| entry.name())
     }
 
     /// The pictures and videos shown, in display order: the items the viewer steps through.
-    pub fn media_paths(&self) -> Vec<PathBuf> {
+    pub fn media_paths(&self) -> Vec<Location> {
         let Some(model) = self.imp().grid.model() else {
             return Vec::new();
         };
         (0..model.n_items())
             .filter_map(|position| model.item(position).and_downcast::<FileEntry>())
             .filter(|entry| is_media(entry))
-            .map(|entry| entry.path().to_path_buf())
+            .map(|entry| entry.location().clone())
             .collect()
     }
 
@@ -2512,7 +2522,7 @@ impl BrowseView {
         else {
             return;
         };
-        let path = entry.path().to_string_lossy().into_owned();
+        let path = entry.location().to_stored();
         let signal = if entry.is_dir() { "directory-activated" } else { "file-activated" };
         self.emit_by_name::<()>(signal, &[&path]);
     }
@@ -2529,11 +2539,11 @@ impl BrowseView {
     }
 
     /// Calls `callback(view, path)` when a folder is activated.
-    pub fn connect_directory_activated<F: Fn(&Self, &Path) + 'static>(&self, callback: F) -> glib::SignalHandlerId {
+    pub fn connect_directory_activated<F: Fn(&Self, &Location) + 'static>(&self, callback: F) -> glib::SignalHandlerId {
         self.connect_local("directory-activated", false, move |values| {
             let view = values[0].get::<BrowseView>().expect("view argument");
             let path = values[1].get::<String>().expect("path argument");
-            callback(&view, Path::new(&path));
+            callback(&view, &Location::from_stored(&path));
             None
         })
     }
@@ -2541,18 +2551,18 @@ impl BrowseView {
     /// Calls `callback(view, path, is_dir, x, y)` when an item is right-clicked. The pointer is in the view's
     /// coordinates.
     /// Calls `callback(view, path)` when a folder is middle-clicked, with its absolute path.
-    pub fn connect_open_in_new_tab_requested<F: Fn(&Self, &Path) + 'static>(&self, callback: F) -> glib::SignalHandlerId {
+    pub fn connect_open_in_new_tab_requested<F: Fn(&Self, &Location) + 'static>(&self, callback: F) -> glib::SignalHandlerId {
         self.connect_local("open-in-new-tab-requested", false, move |values| {
             let view = values[0].get::<BrowseView>().expect("view argument");
             let path = values[1].get::<String>().expect("path argument");
-            callback(&view, Path::new(&path));
+            callback(&view, &Location::from_stored(&path));
             None
         })
     }
 
     pub fn connect_item_context_requested<F>(&self, callback: F) -> glib::SignalHandlerId
     where
-        F: Fn(&Self, &Path, bool, f64, f64) + 'static,
+        F: Fn(&Self, &Location, bool, f64, f64) + 'static,
     {
         self.connect_local("item-context-requested", false, move |values| {
             let view = values[0].get::<BrowseView>().expect("view argument");
@@ -2560,17 +2570,17 @@ impl BrowseView {
             let is_dir = values[2].get::<bool>().expect("is_dir argument");
             let x = values[3].get::<f64>().expect("x argument");
             let y = values[4].get::<f64>().expect("y argument");
-            callback(&view, Path::new(&path), is_dir, x, y);
+            callback(&view, &Location::from_stored(&path), is_dir, x, y);
             None
         })
     }
 
     /// Calls `callback(view, path)` when a file is activated.
-    pub fn connect_file_activated<F: Fn(&Self, &Path) + 'static>(&self, callback: F) -> glib::SignalHandlerId {
+    pub fn connect_file_activated<F: Fn(&Self, &Location) + 'static>(&self, callback: F) -> glib::SignalHandlerId {
         self.connect_local("file-activated", false, move |values| {
             let view = values[0].get::<BrowseView>().expect("view argument");
             let path = values[1].get::<String>().expect("path argument");
-            callback(&view, Path::new(&path));
+            callback(&view, &Location::from_stored(&path));
             None
         })
     }
@@ -2846,7 +2856,7 @@ impl BrowseView {
 
     /// The pictures and videos scanned for `folder`'s previews, if the scan is kept and the folder has not changed since
     /// it was made, which its modification time `modified` tells.
-    fn cached_scan(&self, folder: &Path, modified: i64) -> Option<Rc<Vec<Picture>>> {
+    fn cached_scan(&self, folder: &Location, modified: i64) -> Option<Rc<Vec<Picture>>> {
         self.imp().folder_scans.borrow_mut().get(folder, modified)
     }
 
@@ -2854,7 +2864,7 @@ impl BrowseView {
     fn start_cycle(&self, cell: &gtk::Box) {
         let Some(entry) = entry_in(self, cell) else { return };
         let Some(scattered) = scattered_in(cell) else { return };
-        let folder = entry.path().to_path_buf();
+        let folder = entry.location().clone();
         // The folder's pictures come from its scan, which its cell made when it was bound; without it there is nothing to cycle yet.
         let Some(media) = self.cached_scan(&folder, modified_secs(&entry)) else { return };
         if media.len() < 2 {
@@ -2919,7 +2929,7 @@ impl BrowseView {
 
     /// How many of a folder's pictures a page from `offset` takes: in fitted mode, as many as fit their dimensions,
     /// otherwise up to `slots`.
-    fn page_length(&self, cell: &gtk::Box, folder: &Path, media: &[Picture], offset: usize, fitted: bool, slots: usize) -> usize {
+    fn page_length(&self, cell: &gtk::Box, folder: &Location, media: &[Picture], offset: usize, fitted: bool, slots: usize) -> usize {
         let available = media.len().saturating_sub(offset);
         if !fitted {
             return slots.min(available);
@@ -2931,7 +2941,7 @@ impl BrowseView {
 
     /// The width over the height of the picture at `path`. Its metadata is read in the background if it is not known
     /// yet, and the folder's previews are laid out again once it is; until then it counts as square.
-    fn aspect_of(&self, cell: &gtk::Box, folder: &Path, path: &Path, modified: i64, size: u64) -> f32 {
+    fn aspect_of(&self, cell: &gtk::Box, folder: &Location, path: &Location, modified: i64, size: u64) -> f32 {
         // Only a file not yet read needs the weak references a request holds.
         let metadata = MediaInfo::shared().get(path, modified, size).or_else(|| {
             let (weak_view, weak_cell) = (self.downgrade(), cell.downgrade());
@@ -3048,7 +3058,7 @@ impl BrowseView {
         let target = self
             .active_cell()
             .filter(|cell| self.is_video_cell(cell))
-            .and_then(|cell| entry_in(self, &cell).map(|entry| (cell, entry.path().to_path_buf())));
+            .and_then(|cell| entry_in(self, &cell).map(|entry| (cell, entry.location().clone())));
         let playing = self.imp().hovered.borrow().as_ref().map(|hover| (hover.cell.upgrade(), hover.path.clone()));
         if let (Some((cell, path)), Some((Some(playing_cell), playing_path))) = (&target, &playing) {
             if cell == playing_cell && path == playing_path {
@@ -3067,7 +3077,7 @@ impl BrowseView {
         let target = self
             .active_cell()
             .filter(|cell| self.is_video_cell(cell))
-            .and_then(|cell| entry_in(self, &cell).map(|entry| (cell, entry.path().to_path_buf())));
+            .and_then(|cell| entry_in(self, &cell).map(|entry| (cell, entry.location().clone())));
         let playing = self.imp().embedded.borrow().as_ref().map(|embedded| (embedded.cell.upgrade(), embedded.path.clone()));
         if let (Some((cell, path)), Some((Some(playing_cell), playing_path))) = (&target, &playing) {
             if cell == playing_cell && path == playing_path {
@@ -3089,7 +3099,7 @@ impl BrowseView {
     /// Starts the embedded preview on `cell` once it has stayed the active item for a moment.
     fn schedule_embedded(&self, cell: &gtk::Box) {
         let Some(entry) = entry_in(self, cell) else { return };
-        let path = entry.path().to_path_buf();
+        let path = entry.location().clone();
         self.imp().pending_embedded.replace(Some((cell.downgrade(), path.clone())));
         let view = self.downgrade();
         let weak_cell = cell.downgrade();
@@ -3117,7 +3127,7 @@ impl BrowseView {
         let imp = self.imp();
         let generation = imp.hover_generation.get() + 1;
         imp.hover_generation.set(generation);
-        let path = entry.path().to_path_buf();
+        let path = entry.location().clone();
         imp.hovered.replace(Some(Hover {
             cell: cell.downgrade(),
             path: path.clone(),
@@ -3210,8 +3220,10 @@ impl BrowseView {
     fn play_embedded(&self, cell: &gtk::Box) {
         let Some(entry) = entry_in(self, cell) else { return };
         let Some(player) = player_of(cell) else { return };
-        let path = entry.path().to_path_buf();
-        let Some(stream) = crate::mpv::MpvStream::for_preview(&path, &self.mpv_options()) else { return };
+        let path = entry.location().clone();
+        // Only a video with a path is previewed: copying one to the cache for a preview would cost too much.
+        let Some(source) = vfs::blocking::provider_for(&path).ok().and_then(|provider| provider.local_path(&path)) else { return };
+        let Some(stream) = crate::mpv::MpvStream::for_preview(&source, &self.mpv_options()) else { return };
         stream.set_loop(true);
         stream.set_muted(true);
         let crop = VideoCrops::shared().and_then(|crops| crops.get(&path).ok().flatten());
@@ -3282,6 +3294,7 @@ impl BrowseView {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use std::path::PathBuf;
     use std::cell::RefCell;
     use std::fs;
     use std::rc::Rc;
@@ -3335,13 +3348,13 @@ pub(crate) mod tests {
         window.set_default_size(600, 400);
         window.set_child(Some(&view));
         window.present();
-        view.set_path(&root);
+        view.set_path(&crate::vfs::Location::local(&root));
         wait_for("listing", || view.item_count() == 1);
         let info = MediaInfo::shared();
         wait_for("every picture's metadata", || {
             pictures.iter().all(|path| {
                 let size = fs::metadata(path).unwrap().len();
-                info.get(path, crate::fs::thumbnail::stamp(path), size).is_some()
+                info.get(&crate::vfs::Location::local(path), crate::fs::thumbnail::stamp(&crate::vfs::Location::local(path)), size).is_some()
             })
         });
         pump_frames(30);
@@ -3380,7 +3393,7 @@ pub(crate) mod tests {
         window.set_default_size(600, 400);
         window.set_child(Some(&view));
         window.present();
-        view.set_path(&root);
+        view.set_path(&crate::vfs::Location::local(&root));
         wait_for("listing", || view.item_count() == 3);
         pump_frames(60);
 
@@ -3414,7 +3427,7 @@ pub(crate) mod tests {
         window.set_default_size(600, 400);
         window.set_child(Some(&view));
         window.present();
-        view.set_path(&root);
+        view.set_path(&crate::vfs::Location::local(&root));
         wait_for("listing", || view.item_count() == 3);
         view.select_named("b.png");
         // Watching the folder is what brings the change in; a view that is not active does not watch it.
@@ -3454,7 +3467,7 @@ pub(crate) mod tests {
         window.set_default_size(600, 400);
         window.set_child(Some(&view));
         window.present();
-        view.set_path(&root);
+        view.set_path(&crate::vfs::Location::local(&root));
         wait_for("listing", || view.item_count() == 2);
         view.select_named("a.png");
         view.set_active(true);
@@ -3498,16 +3511,16 @@ pub(crate) mod tests {
         window.set_default_size(600, 400);
         window.set_child(Some(&view));
         window.present();
-        view.set_path(&pictures);
+        view.set_path(&crate::vfs::Location::local(&pictures));
         let thumbnails = Thumbnails::shared();
-        wait_for("the thumbnail", || thumbnails.has_loaded(&picture));
+        wait_for("the thumbnail", || thumbnails.has_loaded(&crate::vfs::Location::local(&picture)));
         let cell = view.imp().grid.first_child().and_downcast::<gtk::Box>().expect("a cell");
         let icon = icon_of(&cell).expect("an icon");
         wait_for("the thumbnail on its item", || icon.paintable().is_some());
 
-        view.set_path(&empty);
+        view.set_path(&crate::vfs::Location::local(&empty));
         wait_for("the empty folder", || view.item_count() == 0);
-        wait_for("the thumbnail let go", || !thumbnails.has_loaded(&picture));
+        wait_for("the thumbnail let go", || !thumbnails.has_loaded(&crate::vfs::Location::local(&picture)));
         assert_eq!(icon.storage_type(), gtk::ImageType::Empty, "the spare cell does not keep it");
 
         window.destroy();
@@ -3534,7 +3547,7 @@ pub(crate) mod tests {
         window.set_default_size(600, 400);
         window.set_child(Some(&view));
         window.present();
-        view.set_path(&root);
+        view.set_path(&crate::vfs::Location::local(&root));
         wait_for("listing", || view.item_count() == 1);
         let shown = || {
             let cell = view.imp().grid.first_child().and_downcast::<gtk::Box>()?;
@@ -3566,7 +3579,7 @@ pub(crate) mod tests {
         window.set_default_size(600, 400);
         window.set_child(Some(&view));
         window.present();
-        view.set_path(&root);
+        view.set_path(&crate::vfs::Location::local(&root));
         wait_for("listing", || view.item_count() == 1);
         wait_for("the previews", || {
             view.imp().grid.first_child().and_downcast::<gtk::Box>().is_some_and(|cell| scattered_in(&cell).is_some())
@@ -3594,7 +3607,7 @@ pub(crate) mod tests {
 
         let view = BrowseView::new();
         assert_eq!(view.item_size(), DEFAULT_ITEM_SIZE);
-        view.set_path(&root);
+        view.set_path(&crate::vfs::Location::local(&root));
         wait_for("listing", || view.item_count() == 3);
         // Media only is the default, so the text file is left out.
         assert!(view.media_only());
@@ -3611,7 +3624,7 @@ pub(crate) mod tests {
 
         let opened = Rc::new(RefCell::new(Vec::new()));
         let sink = opened.clone();
-        view.connect_directory_activated(move |_, path| sink.borrow_mut().push(path.to_path_buf()));
+        view.connect_directory_activated(move |_, path| sink.borrow_mut().push(path.as_local_path().unwrap().to_path_buf()));
         view.activate(0);
         assert_eq!(*opened.borrow(), vec![root.join("sub")]);
 
@@ -3651,6 +3664,7 @@ fn restore_scroll_after_layout(view: &BrowseView, scroller: &gtk::ScrolledWindow
 #[cfg(test)]
 mod scan_tests {
     use super::*;
+    use crate::vfs::Location;
 
     fn waiter(wanted: bool) -> ScanWaiter {
         ScanWaiter {
@@ -3659,15 +3673,15 @@ mod scan_tests {
         }
     }
 
-    fn folder(index: usize) -> PathBuf {
-        PathBuf::from(format!("/folder{index}"))
+    fn folder(index: usize) -> Location {
+        Location::local(format!("/folder{index}"))
     }
 
     #[test]
     fn only_a_few_scans_run_at_once_and_the_newest_goes_first() {
         let mut scans = FolderScans::default();
         for index in 0..=MAX_SCANS {
-            scans.ask((folder(index), 1), waiter(true));
+            scans.ask((crate::vfs::Location::local(folder(index).as_local_path().unwrap()), 1), waiter(true));
         }
         assert_eq!(scans.start_next(), Some((folder(MAX_SCANS), 1)));
         for _ in 1..MAX_SCANS {
@@ -3704,7 +3718,7 @@ mod scan_tests {
     fn the_least_recently_used_scan_goes_first() {
         let mut scans = FolderScans::default();
         for index in 0..MAX_CACHED_SCANS {
-            scans.keep(folder(index), 1, Rc::default());
+            scans.keep(crate::vfs::Location::local(folder(index).as_local_path().unwrap()), 1, Rc::default());
         }
         assert!(scans.get(&folder(0), 1).is_some());
 
@@ -3717,17 +3731,17 @@ mod scan_tests {
 
     #[test]
     fn a_folder_s_first_names_are_taken_whatever_order_it_lists_them_in() {
-        let names = |order: Vec<usize>| order.into_iter().map(|index| PathBuf::from(format!("{index:06}")));
+        let names = |order: Vec<usize>| order.into_iter().map(|index| Location::local(format!("{index:06}")));
         let forward = first_by_name(names((0..SCATTER_SCAN + 10).collect()));
         let backward = first_by_name(names((0..SCATTER_SCAN + 10).rev().collect()));
         assert_eq!(forward.len(), SCATTER_SCAN);
         assert_eq!(forward, backward);
-        assert_eq!(forward[0], PathBuf::from("000000"));
+        assert_eq!(forward[0], Location::local("000000"));
     }
 
     #[test]
     fn a_huge_folder_is_read_only_so_far() {
-        let mut listed = (0..SCATTER_READ + 5).map(|index| PathBuf::from(format!("{index:06}")));
+        let mut listed = (0..SCATTER_READ + 5).map(|index| Location::local(format!("{index:06}")));
         first_by_name(listed.by_ref());
         assert_eq!(listed.count(), 5);
     }
@@ -3771,11 +3785,9 @@ mod run_tests {
 mod change_tests {
     use super::*;
 
-    fn entry(name: &str, size: i64) -> FileEntry {
-        let info = gio::FileInfo::new();
-        info.set_display_name(name);
-        info.set_size(size);
-        FileEntry::new(PathBuf::from("/folder").join(name), info)
+    fn entry(name: &str, size: u64) -> FileEntry {
+        let metadata = vfs::Metadata { name: name.into(), display_name: name.to_owned(), size, ..Default::default() };
+        FileEntry::new(Location::local("/folder").join(name), &metadata)
     }
 
     fn items(names: &[&str]) -> gio::ListStore {
@@ -3809,7 +3821,7 @@ mod change_tests {
     #[test]
     fn removed_entries_are_taken_out_and_unknown_paths_are_ignored() {
         let store = items(&["a", "b", "c", "d", "e"]);
-        let path = |name: &str| PathBuf::from("/folder").join(name);
+        let path = |name: &str| Location::local("/folder").join(name);
         assert!(apply_to_items(&store, &ListingChange::Removed(vec![path("b"), path("c"), path("e"), path("nope")])));
         assert_eq!(names(&store), ["a", "d"]);
         assert!(!apply_to_items(&store, &ListingChange::Removed(vec![path("nope")])));
@@ -3818,7 +3830,7 @@ mod change_tests {
     #[test]
     fn a_moved_entry_keeps_its_place_and_moves_can_chain() {
         let store = items(&["a", "b", "c"]);
-        let path = |name: &str| PathBuf::from("/folder").join(name);
+        let path = |name: &str| Location::local("/folder").join(name);
         apply_to_items(&store, &ListingChange::Moved(vec![(path("b"), entry("beta", 1))]));
         assert_eq!(names(&store), ["a", "beta", "c"]);
         // a becomes b, then c becomes a: the second move does not start from the first's result.

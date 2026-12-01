@@ -1,0 +1,16 @@
+api: 1
+id: au.topher.zip-archives
+name: Zip Archives
+version: 0.1.0
+description: Open .zip and .cbz archives as folders.
+runtime: python
+entry: plugin.py
+startup: on-demand
+
+contributes:
+  filesystems:
+    - scheme: zip
+      label: Zip archives
+      containers:
+        extensions: [zip, cbz]
+        content-types: [application/zip, application/vnd.comicbook+zip]

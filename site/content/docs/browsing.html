@@ -38,6 +38,15 @@ desc: The folder tree, the browse grid, search, selection, sorting, filtering, t
 <h3>Dragging to other applications</h3>
 <p>Drag an item out of the grid and other applications receive it as a file, as the <code>text/uri-list</code> of its location. If the item is one of the marked ones, the whole marked set travels. A list of files dropped onto rsimgv is read back the same way.</p>
 
+<h2 id="other-locations">Servers, devices and archives</h2>
+<p>rsimgv browses more than local folders. Anywhere a folder's path is accepted, so is a URI: type it into the path bar, pass it on the command line, bookmark it or send it over the remote control.</p>
+<ul>
+  <li><strong>Servers and devices.</strong> With GVfs installed, addresses such as <code>sftp://host/path</code>, <code>smb://server/share</code> and <code>trash:///</code> work. A place that needs mounting asks for what it needs, such as a password.</li>
+  <li><strong>Locations.</strong> Mounted volumes, and places that plugins offer, are listed under <em>Locations</em> in the sidebar.</li>
+  <li><strong>Archives.</strong> With the <a href="plugins.html#filesystems">Zip Archives plugin</a> on, a <code>.zip</code> or <code>.cbz</code> file opens as a folder. Other plugins can add more kinds of file and filesystem.</li>
+</ul>
+<p>Delete and the permission controls are offered only where the filesystem supports them. A video without a local path, such as one inside an archive, is copied to the cache before it plays, and is not previewed in the grid.</p>
+
 <h2>Searching</h2>
 <p>Press <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>F</kbd>, or the search button in the header, and a bar slides down under the header. It filters the folder as you type.</p>
 {{shot browse-search "The search bar filtering a folder"}}

@@ -1,7 +1,7 @@
 # Plugins
 
-rsimgv can load Python plugins that add actions, keybindings, menus, events and sidebar panels. The plugin
-system is optional at build time (`-Dpython=auto|enabled|disabled`) and is enabled by default when
+rsimgv can load Python plugins that add actions, keybindings, menus, events, sidebar panels and filesystems. The
+plugin system is optional at build time (`-Dpython=auto|enabled|disabled`) and is enabled by default when
 `python3-embed` and `pygobject-3.0` are found.
 
 The bundled **LLM Screenshot** plugin is installed with the application. It sends the viewer's current
@@ -172,6 +172,67 @@ class Plugin:
 
 `create_panel` receives a host-owned `Gtk.Box` and appends its widgets to it.
 
+Events and the action context name files by `uri`, and give `path` as well for a local file; `path` is null
+otherwise.
+
+## Filesystems
+
+A plugin can serve files under a URI scheme of its own, which rsimgv then browses like any folder: the browse view,
+thumbnails, the viewer, the playlist, bookmarks and the remote control all take its locations.
+
+```yaml
+contributes:
+  filesystems:
+    - scheme: zip
+      label: Zip archives
+      # Files that open as folders of this scheme.
+      containers:
+        extensions: [zip, cbz]
+        content-types: [application/zip, application/vnd.comicbook+zip]
+      # Places listed under Locations in the sidebar. An archive reader has none.
+      mounts: []
+      # mounts: [{label: My Gallery, root: "gallery:///", icon: folder-remote-symbolic}]
+```
+
+A scheme is two or more lower-case letters, digits, `+`, `-` or `.`, starting with a letter. `file`, `http`, `https`
+and the schemes GIO already serves (`sftp`, `smb`, `trash` and so on) cannot be taken.
+
+When a location of the scheme is first wanted, the plugin is started if need be and `create_filesystem(scheme)` is
+called on it. It returns an object with these methods. Every `uri` is a string.
+
+| Method | What it does |
+| --- | --- |
+| `list(uri)` | **Required.** Returns or yields a dictionary for each file in the folder. |
+| `stat(uri)` | **Required.** Returns the dictionary for one file; `name` may be left out. |
+| `open(uri)` | **Required.** Returns a binary file object with `read(size)`, `seek(offset, whence)` and `tell()`. |
+| `properties(uri)` | More about a file, for its properties window: a list of `(title, [(name, value), ...])` groups of strings. |
+| `local_path(uri)` | A path at which other programs can read the file, or `None`. |
+| `delete(uri)` | Deletes the file. Without it, the app does not offer to. |
+| `set_mode(uri, mode)` | Sets the permission bits. Without it, permissions cannot be changed. |
+| `free_space(uri)` | The bytes free, or `None`. |
+| `watch(uri)`, `unwatch(uri)` | Starts and stops reporting changes to a folder with `rsimgv.vfs.notify`. |
+
+A file's dictionary has `name` (without any `/`), and optionally `is_dir`, `size`, `modified`, `accessed` and
+`created` (seconds since the epoch), `content_type` (guessed from the name otherwise), `display_name`, `hidden`,
+`is_symlink`, `symlink_target`, `mode`, `owner` and `group`.
+
+Raise `FileNotFoundError` for a file that is not there and `PermissionError` for one that may not be read. Any other
+exception is printed and shown as the reason the operation failed.
+
+A location is `scheme://authority/path`. Inside a container it is `scheme:<container's location>!/<path inside>`, for
+example `zip:file:///home/me/a.cbz!/ch1/p01.jpg`, and containers nest. Names are percent-encoded.
+`rsimgv.vfs.split(uri)` gives the container's location and the decoded path inside it.
+
+**Threads.** `list`, `stat`, `open` and the methods of the files `open` returns are called on worker threads, so they
+may block, and must not touch GTK or call `rsimgv.host.call`. rsimgv calls one filesystem from one thread at a time.
+`watch` and `unwatch` are called on the main thread, and wait for any call in progress: keep a filesystem that
+watches quick.
+
+A file with no local path is copied to `~/.cache/rsimgv/vfs` for the programs that need one: video playback,
+`ffmpeg`, `ffprobe` and scripts. The cache is kept to 2 GiB.
+
+The bundled `au.topher.zip-archives` plugin is a complete, read-only example.
+
 ## `rsimgv` module
 
 ```python
@@ -190,6 +251,11 @@ rsimgv.ui.disconnect_all()
 rsimgv.notify(text, level="info", seconds=4)
 rsimgv.request_reload()
 rsimgv.action_done(result)
+
+rsimgv.vfs.open(uri) -> file          # any location, read-only: read, seek, tell, close
+rsimgv.vfs.stat(uri) -> dict          # name, is_dir, size, modified
+rsimgv.vfs.split(uri) -> (container_uri, inner_path)
+rsimgv.vfs.notify(uri, kind, to=None) # kind: added, changed, removed, moved, unmounted
 ```
 
 - `host.call` runs the same methods as the JSON IPC, on the GTK main thread.
@@ -211,6 +277,18 @@ result:
 
 `plugins.list` and `plugins.reload` are also available. A plugin action started from a keybinding or menu
 does not wait; it reports errors as window notifications.
+
+## Bundled Zip Archives plugin
+
+`au.topher.zip-archives` opens `.zip` and `.cbz` files as folders. See its README.
+
+## Bundled Stash plugin
+
+`au.topher.stash` serves a [Stash](https://github.com/stashapp/stash) server's scenes, images, galleries,
+performers, studios and tags under `stash:///`, listed under Locations in the sidebar. Set the server address and API
+key in its settings. A file that is also on this computer, at the server's path and with the same oshash, is read from disk.
+Other videos play from the server directly, with the key in the address given to the player and
+`ffmpeg`. See the plugin's README for the layout and limits.
 
 ## Bundled LLM Screenshot plugin
 
@@ -253,13 +331,6 @@ plugin's README for settings.
 `au.topher.mcp-server` serves the Model Context Protocol on `http://127.0.0.1:8765/mcp`, so MCP clients such
 as Claude Code can drive the viewer, browse folders and change settings. The listen address (use `0.0.0.0` for remote clients such as Open WebUI, with a token), bearer token, port and read-only mode
 are set in the plugin's settings, from the button on its row in the Plugins tab. See the plugin's README.
-
-## Bundled Stash Browser plugin
-
-`au.topher.stash` browses a [Stash](https://stashapp.cc) server's scenes, images, galleries, performers,
-studios, tags and groups in a sidebar beside the browse view (`Ctrl+Alt+S` shows or hides it). Items open in the
-viewer from the local file when there is one, and otherwise by streaming or downloading. Set the server URL and
-API key in the plugin's settings. See the plugin's README.
 
 ## Limits
 

@@ -6,7 +6,6 @@
 //! forward opens a menu of the locations in that direction, and picking one jumps straight there.
 
 use std::cell::{Cell, RefCell};
-use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use gtk::glib::prelude::StaticType;
@@ -16,6 +15,7 @@ use gtk::glib::prelude::ToVariant;
 use gtk::gio;
 use gtk::prelude::*;
 use gtk::subclass::prelude::*;
+use crate::vfs::Location;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Direction {
@@ -35,7 +35,7 @@ mod imp {
         pub forward_button: TemplateChild<gtk::Button>,
         #[template_child]
         pub up_button: TemplateChild<gtk::Button>,
-        pub(super) history: RefCell<Vec<PathBuf>>,
+        pub(super) history: RefCell<Vec<Location>>,
         /// The item selected in each location of the history, by its name, if one was.
         pub(super) selections: RefCell<Vec<Option<String>>>,
         pub(super) index: Cell<usize>,
@@ -149,14 +149,14 @@ impl NavigationBar {
     }
 
     /// The location being shown, or `None` before the first visit.
-    pub fn location(&self) -> Option<PathBuf> {
+    pub fn location(&self) -> Option<Location> {
         let imp = self.imp();
         imp.history.borrow().get(imp.index.get()).cloned()
     }
 
     /// Records a visit to `path`. Visiting the current location does nothing; visiting anything
     /// else drops the forward history, as a browser does.
-    pub fn set_location(&self, path: &Path) {
+    pub fn set_location(&self, path: &Location) {
         let imp = self.imp();
         {
             let mut history = imp.history.borrow_mut();
@@ -167,7 +167,7 @@ impl NavigationBar {
                 history.truncate(imp.index.get() + 1);
                 imp.selections.borrow_mut().truncate(imp.index.get() + 1);
             }
-            history.push(path.to_path_buf());
+            history.push(path.clone());
             imp.selections.borrow_mut().push(None);
             imp.index.set(history.len() - 1);
         }
@@ -190,7 +190,7 @@ impl NavigationBar {
 
     /// Visits the parent of the current location, if it has one.
     pub fn up(&self) {
-        let Some(parent) = self.location().and_then(|current| current.parent().map(Path::to_path_buf)) else {
+        let Some(parent) = self.location().and_then(|current| current.parent()) else {
             return;
         };
         self.set_location(&parent);
@@ -227,13 +227,13 @@ impl NavigationBar {
 
     /// The visited locations, the item selected in each, and the index of the current one, for keeping a tab's
     /// history.
-    pub fn history_state(&self) -> (Vec<PathBuf>, Vec<Option<String>>, usize) {
+    pub fn history_state(&self) -> (Vec<Location>, Vec<Option<String>>, usize) {
         let imp = self.imp();
         (imp.history.borrow().clone(), imp.selections.borrow().clone(), imp.index.get())
     }
 
     /// Replaces the history, as when switching to another tab. Emits nothing.
-    pub fn set_history_state(&self, history: Vec<PathBuf>, mut selections: Vec<Option<String>>, index: usize) {
+    pub fn set_history_state(&self, history: Vec<Location>, mut selections: Vec<Option<String>>, index: usize) {
         let imp = self.imp();
         let index = index.min(history.len().saturating_sub(1));
         selections.resize(history.len(), None);
@@ -244,7 +244,7 @@ impl NavigationBar {
     }
 
     /// The entries a menu in `direction` offers: each one's history index and path, nearest first.
-    pub fn history_entries(&self, direction: Direction) -> Vec<(usize, PathBuf)> {
+    pub fn history_entries(&self, direction: Direction) -> Vec<(usize, Location)> {
         let imp = self.imp();
         let history = imp.history.borrow();
         let index = imp.index.get();
@@ -258,18 +258,18 @@ impl NavigationBar {
     /// Calls `callback(bar, path)` when back, forward, up or a history entry asks for a location.
     pub fn connect_open_location<F>(&self, callback: F) -> glib::SignalHandlerId
     where
-        F: Fn(&Self, &Path) + 'static,
+        F: Fn(&Self, &Location) + 'static,
     {
         self.connect_local("open-location", false, move |values| {
             let bar = values[0].get::<NavigationBar>().expect("bar argument");
             let path = values[1].get::<String>().expect("path argument");
-            callback(&bar, Path::new(&path));
+            callback(&bar, &Location::from_stored(&path));
             None
         })
     }
 
-    fn emit_location(&self, path: &Path) {
-        let text = path.to_string_lossy().into_owned();
+    fn emit_location(&self, path: &Location) {
+        let text = path.to_stored();
         self.emit_by_name::<()>("open-location", &[&text]);
     }
 
@@ -291,7 +291,7 @@ impl NavigationBar {
         }
         let menu = gio::Menu::new();
         for (index, path) in entries {
-            let item = gio::MenuItem::new(Some(&path.to_string_lossy()), None);
+            let item = gio::MenuItem::new(Some(&path.to_stored()), None);
             item.set_action_and_target_value(Some("nav.go-to"), Some(&(index as u32).to_variant()));
             menu.append_item(&item);
         }
@@ -310,64 +310,65 @@ impl NavigationBar {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-
+    use crate::vfs::Location;
+    
     pub(crate) fn run_scenarios() {
         history_moves_back_and_forward();
         visiting_drops_forward_history();
         up_visits_the_parent();
     }
 
-    fn recorder(bar: &NavigationBar) -> Rc<RefCell<Vec<PathBuf>>> {
+    fn recorder(bar: &NavigationBar) -> Rc<RefCell<Vec<Location>>> {
         let opened = Rc::new(RefCell::new(Vec::new()));
         let sink = opened.clone();
-        bar.connect_open_location(move |_, path| sink.borrow_mut().push(path.to_path_buf()));
+        bar.connect_open_location(move |_, path| sink.borrow_mut().push(path.clone()));
         opened
     }
 
     fn history_moves_back_and_forward() {
         let bar = NavigationBar::new();
         let opened = recorder(&bar);
-        bar.set_location(Path::new("/a"));
-        bar.set_location(Path::new("/a/b"));
-        bar.set_location(Path::new("/a/b/c"));
-        assert_eq!(bar.location(), Some(PathBuf::from("/a/b/c")));
+        bar.set_location(&Location::local("/a"));
+        bar.set_location(&Location::local("/a/b"));
+        bar.set_location(&Location::local("/a/b/c"));
+        assert_eq!(bar.location(), Some(Location::local("/a/b/c")));
 
         bar.back();
-        assert_eq!(bar.location(), Some(PathBuf::from("/a/b")));
-        assert_eq!(*opened.borrow(), vec![PathBuf::from("/a/b")], "back asks the app to open it");
-        assert_eq!(bar.history_entries(Direction::Back), vec![(0, PathBuf::from("/a"))]);
-        assert_eq!(bar.history_entries(Direction::Forward), vec![(2, PathBuf::from("/a/b/c"))]);
+        assert_eq!(bar.location(), Some(Location::local("/a/b")));
+        assert_eq!(*opened.borrow(), vec![Location::local("/a/b")], "back asks the app to open it");
+        assert_eq!(bar.history_entries(Direction::Back), vec![(0, Location::local("/a"))]);
+        assert_eq!(bar.history_entries(Direction::Forward), vec![(2, Location::local("/a/b/c"))]);
 
         bar.back();
         bar.back();
-        assert_eq!(bar.location(), Some(PathBuf::from("/a")), "back stops at the first visit");
+        assert_eq!(bar.location(), Some(Location::local("/a")), "back stops at the first visit");
         assert!(!bar.imp().back_button.is_sensitive());
 
         bar.forward();
         bar.forward();
-        assert_eq!(bar.location(), Some(PathBuf::from("/a/b/c")));
+        assert_eq!(bar.location(), Some(Location::local("/a/b/c")));
         assert!(!bar.imp().forward_button.is_sensitive());
     }
 
     fn visiting_drops_forward_history() {
         let bar = NavigationBar::new();
-        bar.set_location(Path::new("/a"));
-        bar.set_location(Path::new("/a/b"));
+        bar.set_location(&Location::local("/a"));
+        bar.set_location(&Location::local("/a/b"));
         bar.back();
-        bar.set_location(Path::new("/x"));
+        bar.set_location(&Location::local("/x"));
         assert!(bar.history_entries(Direction::Forward).is_empty(), "forward history was dropped");
-        assert_eq!(bar.history_entries(Direction::Back), vec![(0, PathBuf::from("/a"))]);
+        assert_eq!(bar.history_entries(Direction::Back), vec![(0, Location::local("/a"))]);
     }
 
     fn up_visits_the_parent() {
         let bar = NavigationBar::new();
         let opened = recorder(&bar);
-        bar.set_location(Path::new("/a/b"));
+        bar.set_location(&Location::local("/a/b"));
         bar.up();
-        assert_eq!(bar.location(), Some(PathBuf::from("/a")));
-        assert_eq!(*opened.borrow(), vec![PathBuf::from("/a")]);
+        assert_eq!(bar.location(), Some(Location::local("/a")));
+        assert_eq!(*opened.borrow(), vec![Location::local("/a")]);
 
-        bar.set_location(Path::new("/"));
+        bar.set_location(&Location::local("/"));
         assert!(!bar.imp().up_button.is_sensitive(), "the root has no parent");
     }
 }
