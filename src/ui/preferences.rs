@@ -268,6 +268,16 @@ mod imp {
         #[template_child]
         pub keybindings_page: TemplateChild<gtk::Box>,
         #[template_child]
+        pub primary_left_row: TemplateChild<adw::ComboRow>,
+        #[template_child]
+        pub primary_middle_row: TemplateChild<adw::ComboRow>,
+        #[template_child]
+        pub primary_right_row: TemplateChild<adw::ComboRow>,
+        #[template_child]
+        pub drag_window_row: TemplateChild<adw::SwitchRow>,
+        #[template_child]
+        pub drag_window_modifier_row: TemplateChild<adw::ComboRow>,
+        #[template_child]
         pub back_button_row: TemplateChild<adw::ComboRow>,
         #[template_child]
         pub forward_button_row: TemplateChild<adw::ComboRow>,
@@ -523,6 +533,7 @@ impl PreferencesDialog {
             settings.bind("video.backdrop.enabled", row, "sensitive").get_only().build();
         }
         settings.bind("window.sidebar.animations", &*imp.sidebar_animation_ms_row, "sensitive").get_only().build();
+        settings.bind("mouse.drag-window", &*imp.drag_window_modifier_row, "sensitive").get_only().build();
         bind_port(settings, &imp.video_start_delay_row, "video.start-delay");
         bind_port(settings, &imp.scroll_speed_row, "mouse.scroll.speed");
         bind_port(settings, &imp.thumbnail_bar_size_row, "viewer.thumbnail-bar.size");
@@ -1013,6 +1024,7 @@ fn bind_switches(settings: &Settings, imp: &imp::PreferencesDialog) {
         ("video.backdrop.enabled", &imp.video_backdrop_row),
         ("video.controls.locked", &imp.controls_locked_row),
         ("window.sidebar.animations", &imp.sidebar_animations_row),
+        ("mouse.drag-window", &imp.drag_window_row),
         ("image.keep-fit", &imp.keep_fit_mode_row),
         ("image.unlock-minimum-zoom", &imp.unlock_minimum_zoom_row),
         ("image.smooth-upscaling", &imp.smooth_upscaling_row),
@@ -1035,7 +1047,7 @@ fn bind_switches(settings: &Settings, imp: &imp::PreferencesDialog) {
 
 /// Binds each combo row to a string setting whose value is one of `choices`, by position in the row.
 fn bind_choices(settings: &Settings, imp: &imp::PreferencesDialog) {
-    let combos: [(&str, &glib::Object, &[&str]); 24] = [
+    let combos: [(&str, &glib::Object, &[&str]); 28] = [
         ("browse.tree-monitoring", imp.tree_monitoring_row.upcast_ref(), &["off", "expanded", "visible"]),
         ("browse.video-frame-previews", imp.video_frame_previews_row.upcast_ref(), &["none", "frames", "embedded"]),
         ("thumbnails.aggression", imp.thumbnail_aggression_row.upcast_ref(), &["low", "standard", "increased", "high", "extreme"]),
@@ -1044,6 +1056,10 @@ fn bind_choices(settings: &Settings, imp: &imp::PreferencesDialog) {
         ("viewer.folder-end", imp.folder_end_row.upcast_ref(), &["stop", "loop", "next-folder"]),
         ("browse.sort.by", imp.default_sort_by_row.upcast_ref(), &["name", "modified", "size", "type"]),
         ("browse.sort.order", imp.default_sort_order_row.upcast_ref(), &["ascending", "descending"]),
+        ("mouse.primary-left", imp.primary_left_row.upcast_ref(), &["none", "play-pause", "mute", "fullscreen", "context-menu"]),
+        ("mouse.primary-middle", imp.primary_middle_row.upcast_ref(), &["none", "play-pause", "mute", "fullscreen", "context-menu"]),
+        ("mouse.primary-right", imp.primary_right_row.upcast_ref(), &["none", "play-pause", "mute", "fullscreen", "context-menu"]),
+        ("mouse.drag-window-modifier", imp.drag_window_modifier_row.upcast_ref(), &["none", "ctrl", "shift", "alt", "super"]),
         ("mouse.back", imp.back_button_row.upcast_ref(), &["back", "up", "previous", "next", "forward", "none"]),
         ("mouse.forward", imp.forward_button_row.upcast_ref(), &["back", "up", "previous", "next", "forward", "none"]),
         ("mouse.scroll.image", imp.scroll_image_row.upcast_ref(), &["ctrl-zoom", "zoom", "step", "none"]),

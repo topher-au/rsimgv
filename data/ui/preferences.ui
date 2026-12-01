@@ -1371,6 +1371,85 @@
                             <property name="icon-name">input-mouse-symbolic</property>
                             <child>
                               <object class="AdwPreferencesGroup">
+                                <property name="title">Primary buttons</property>
+                                <child>
+                                  <object class="AdwComboRow" id="primary_left_row">
+                                    <property name="title">Left button</property>
+                                    <property name="subtitle">What clicking the left button on the media viewer does</property>
+                                    <property name="model">
+                                      <object class="GtkStringList">
+                                        <items>
+                                          <item>Nothing</item>
+                                          <item>Play or pause</item>
+                                          <item>Toggle mute</item>
+                                          <item>Toggle fullscreen</item>
+                                          <item>Show context menu</item>
+                                        </items>
+                                      </object>
+                                    </property>
+                                  </object>
+                                </child>
+                                <child>
+                                  <object class="AdwComboRow" id="primary_middle_row">
+                                    <property name="title">Middle button</property>
+                                    <property name="subtitle">What clicking the middle button on the media viewer does</property>
+                                    <property name="model">
+                                      <object class="GtkStringList">
+                                        <items>
+                                          <item>Nothing</item>
+                                          <item>Play or pause</item>
+                                          <item>Toggle mute</item>
+                                          <item>Toggle fullscreen</item>
+                                          <item>Show context menu</item>
+                                        </items>
+                                      </object>
+                                    </property>
+                                  </object>
+                                </child>
+                                <child>
+                                  <object class="AdwComboRow" id="primary_right_row">
+                                    <property name="title">Right button</property>
+                                    <property name="subtitle">What clicking the right button on the media viewer does</property>
+                                    <property name="model">
+                                      <object class="GtkStringList">
+                                        <items>
+                                          <item>Nothing</item>
+                                          <item>Play or pause</item>
+                                          <item>Toggle mute</item>
+                                          <item>Toggle fullscreen</item>
+                                          <item>Show context menu</item>
+                                        </items>
+                                      </object>
+                                    </property>
+                                  </object>
+                                </child>
+                                <child>
+                                  <object class="AdwSwitchRow" id="drag_window_row">
+                                    <property name="title">Drag the window by the media frame</property>
+                                    <property name="subtitle">Press and drag on the picture or video to move the window</property>
+                                  </object>
+                                </child>
+                                <child>
+                                  <object class="AdwComboRow" id="drag_window_modifier_row">
+                                    <property name="title">Hold to drag</property>
+                                    <property name="subtitle">A key to hold while dragging, or nothing to drag without one</property>
+                                    <property name="model">
+                                      <object class="GtkStringList">
+                                        <items>
+                                          <item>Nothing</item>
+                                          <item>Ctrl</item>
+                                          <item>Shift</item>
+                                          <item>Alt</item>
+                                          <item>Super</item>
+                                        </items>
+                                      </object>
+                                    </property>
+                                  </object>
+                                </child>
+                              </object>
+                            </child>
+                            <child>
+                              <object class="AdwPreferencesGroup">
                                 <property name="title">Side buttons</property>
                                 <child>
                                   <object class="AdwComboRow" id="back_button_row">

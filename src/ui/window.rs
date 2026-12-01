@@ -2679,9 +2679,10 @@ impl Window {
         buttons.set_button(0);
         buttons.connect_pressed({
             let weak = self.downgrade();
-            move |gesture, _, _, _| {
+            move |gesture, _, x, y| {
                 let Some(window) = weak.upgrade() else { return };
                 match gesture.current_button() {
+                    button @ (1 | 2 | 3) => window.run_primary_button(button, x, y),
                     8 => window.run_mouse_setting("mouse.back"),
                     9 => window.run_mouse_setting("mouse.forward"),
                     _ => {}
@@ -2689,6 +2690,22 @@ impl Window {
             }
         });
         self.add_controller(buttons);
+
+        let drag = gtk::GestureDrag::new();
+        drag.set_button(gtk::gdk::BUTTON_PRIMARY);
+        drag.connect_drag_update({
+            let weak = self.downgrade();
+            move |gesture, offset_x, offset_y| {
+                let Some(window) = weak.upgrade() else { return };
+                // A short press is a click, so the window only moves once the pointer has gone a few pixels.
+                if offset_x.hypot(offset_y) < WINDOW_DRAG_DISTANCE || !window.may_drag_window(gesture) {
+                    return;
+                }
+                gesture.set_state(gtk::EventSequenceState::Claimed);
+                window.begin_window_drag(gesture);
+            }
+        });
+        self.add_controller(drag);
 
         let wheel = gtk::EventControllerScroll::new(gtk::EventControllerScrollFlags::VERTICAL);
         wheel.connect_scroll({
@@ -2700,6 +2717,100 @@ impl Window {
             }
         });
         self.imp().viewer.add_controller(wheel);
+    }
+
+    /// Whether `point` (in window coordinates) lies over the media viewer while it is open.
+    fn over_viewer(&self, x: f64, y: f64) -> bool {
+        self.viewer_is_open()
+            && self
+                .imp()
+                .viewer
+                .compute_bounds(self)
+                .is_some_and(|bounds| bounds.contains_point(&gtk::graphene::Point::new(x as f32, y as f32)))
+    }
+
+    /// Runs what the primary button `button` does when it is pressed over the media viewer, as the Mouse settings say.
+    /// `x` and `y` are where the press landed in the window.
+    fn run_primary_button(&self, button: u32, x: f64, y: f64) {
+        let Some(settings) = self.imp().settings.get() else { return };
+        if !self.over_viewer(x, y) {
+            return;
+        }
+        let setting = match button {
+            1 => "mouse.primary-left",
+            2 => "mouse.primary-middle",
+            _ => "mouse.primary-right",
+        };
+        match settings.string(setting).as_str() {
+            "play-pause" => {
+                self.perform("video.play-pause", Call::default());
+            }
+            "mute" => {
+                self.perform("video.mute", Call::default());
+            }
+            "fullscreen" => {
+                self.perform("win.toggle-fullscreen", Call::default());
+            }
+            "context-menu" => self.show_viewer_menu(x, y),
+            _ => {}
+        }
+    }
+
+    /// Shows the media viewer's context menu at (`x`, `y`) in the window, with the controls a click can reach.
+    fn show_viewer_menu(&self, x: f64, y: f64) {
+        let viewer = self.imp().viewer.clone();
+        let popover = gtk::Popover::new();
+        let items = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        for (label, action) in [("Play or Pause", "video.play-pause"), ("Toggle Mute", "video.mute"), ("Toggle Fullscreen", "win.toggle-fullscreen")] {
+            let button = gtk::Button::with_label(label);
+            button.add_css_class("flat");
+            button.connect_clicked({
+                let weak = self.downgrade();
+                let popover = popover.downgrade();
+                move |_| {
+                    if let (Some(window), Some(popover)) = (weak.upgrade(), popover.upgrade()) {
+                        popover.popdown();
+                        window.perform(action, Call::default());
+                    }
+                }
+            });
+            items.append(&button);
+        }
+        popover.set_child(Some(&items));
+        popover.set_parent(&viewer);
+        popover.set_has_arrow(false);
+        if let Some(point) = viewer.compute_point(self, &gtk::graphene::Point::new(x as f32, y as f32)) {
+            popover.set_pointing_to(Some(&gtk::gdk::Rectangle::new(point.x() as i32, point.y() as i32, 1, 1)));
+        }
+        popover.connect_closed(|popover| popover.unparent());
+        popover.popup();
+    }
+
+    /// Whether a drag held with `gesture` may move the window: it starts over the media viewer while the viewer is
+    /// open, the Mouse setting turns window dragging on, and any key it needs is held.
+    fn may_drag_window(&self, gesture: &gtk::GestureDrag) -> bool {
+        let Some(settings) = self.imp().settings.get() else { return false };
+        if !settings.boolean("mouse.drag-window") {
+            return false;
+        }
+        let Some((x, y)) = gesture.start_point() else { return false };
+        let modifier = match settings.string("mouse.drag-window-modifier").as_str() {
+            "ctrl" => gtk::gdk::ModifierType::CONTROL_MASK,
+            "shift" => gtk::gdk::ModifierType::SHIFT_MASK,
+            "alt" => gtk::gdk::ModifierType::ALT_MASK,
+            "super" => gtk::gdk::ModifierType::SUPER_MASK,
+            _ => gtk::gdk::ModifierType::empty(),
+        };
+        self.over_viewer(x, y) && gesture.current_event_state().contains(modifier)
+    }
+
+    /// Starts moving the window with the pointer held in `gesture`, which the compositor then carries on.
+    fn begin_window_drag(&self, gesture: &gtk::GestureDrag) {
+        let Some(toplevel) = self.surface().and_then(|surface| surface.downcast::<gtk::gdk::Toplevel>().ok()) else { return };
+        let (Some(device), Some(event), Some((x, y))) = (gesture.device(), gesture.current_event(), gesture.start_point()) else {
+            return;
+        };
+        toplevel.begin_move(&device, gesture.current_button() as i32, x, y, event.time());
     }
 
     /// Runs the window or viewer action that the mouse setting `setting` names, or nothing for `none`.
@@ -4374,6 +4485,9 @@ impl Window {
 /// How far one notch of the scroll wheel moves a video's volume, in percent, and its position, in seconds.
 const WHEEL_VOLUME_STEP: f64 = 5.0;
 const WHEEL_SEEK_STEP: f64 = 5.0;
+
+/// How far the pointer must go, in pixels, with the primary button held over the media frame before the window moves.
+const WINDOW_DRAG_DISTANCE: f64 = 4.0;
 
 /// The settings the viewer and the window title are set from, applied again whenever one changes.
 const VIEWER_SETTINGS: [&str; 69] = [
