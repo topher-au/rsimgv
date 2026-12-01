@@ -203,20 +203,26 @@ impl ActionInfo {
         let target = self.target.map(|info| info.name(target));
         let value = value.or(self.value.map(|info| info.default)).unwrap_or(0.0);
         match (self.name, target) {
-            ("cursor.move", Some("up")) => "pan-up-symbolic",
-            ("cursor.move", Some("down")) => "pan-down-symbolic",
-            ("cursor.move", Some("left" | "first")) => "pan-start-symbolic",
-            ("cursor.move", Some("right" | "last")) => "pan-end-symbolic",
-            ("cursor.move", Some("page-up")) => "arrow-up-double-symbolic",
-            ("cursor.move", Some("page-down")) => "arrow-down-double-symbolic",
+            ("cursor.move" | "cursor.move-keeping" | "cursor.extend", Some("up")) => "pan-up-symbolic",
+            ("cursor.move" | "cursor.move-keeping" | "cursor.extend", Some("down")) => "pan-down-symbolic",
+            ("cursor.move" | "cursor.move-keeping" | "cursor.extend", Some("left" | "first")) => "pan-start-symbolic",
+            ("cursor.move" | "cursor.move-keeping" | "cursor.extend", Some("right" | "last")) => "pan-end-symbolic",
+            ("cursor.move" | "cursor.move-keeping" | "cursor.extend", Some("page-up")) => "arrow-up-double-symbolic",
+            ("cursor.move" | "cursor.move-keeping" | "cursor.extend", Some("page-down")) => "arrow-down-double-symbolic",
+            ("view.pan", Some("up")) => "pan-up-symbolic",
+            ("view.pan", Some("down")) => "pan-down-symbolic",
+            ("view.pan", Some("left")) => "pan-start-symbolic",
+            ("view.pan", Some("right")) => "pan-end-symbolic",
             ("nav.folder", Some("next" | "next-media")) => "go-jump",
             ("nav.folder", Some("previous" | "previous-media")) => "go-jump-rtl",
             ("playlist.move", Some("up")) => "go-up",
             ("playlist.move", Some("down")) => "go-down",
             ("playlist.move", Some("top")) => "go-top",
             ("playlist.move", Some("bottom")) => "go-bottom",
-            ("playlist.step", Some("previous")) => "media-skip-backward",
-            ("playlist.step", Some("next")) => "media-skip-forward",
+            ("playlist.step" | "view.step", Some("previous")) => "media-skip-backward",
+            ("playlist.step" | "view.step", Some("next")) => "media-skip-forward",
+            ("playlist.step" | "view.step", Some("first")) => "go-first-symbolic",
+            ("playlist.step" | "view.step", Some("last")) => "go-last-symbolic",
             ("video.seek", _) if value < 0.0 => "media-seek-backward-symbolic",
             ("video.seek", _) => "media-seek-forward-symbolic",
             ("video.frame-seek", _) if value < 0.0 => "media-skip-backward-symbolic",
@@ -635,7 +641,7 @@ pub const ACTIONS: &[ActionInfo] = &[
     .within(ZOOMABLE, Scope::View)
     .keys(keys!["ctrl+0" @ Browse, "0" @ Image, "0" @ Video]),
     // The viewer, for a picture or a video.
-    action("view.step", "Step Item", "go-next-symbolic", "Show the picture or video after or before this one, or the first or last, in the folder, or in the playlist while the viewer shows that.")
+    action("view.step", "Next or Previous Item", "go-next-symbolic", "Show the picture or video after or before this one, or the first or last, in the folder, or in the playlist while the viewer shows that.")
         .within(VIEWER, Scope::View)
         .choosing(targets("Item", "next", STEPS))
         .keys(keys!["period", "comma" => "previous", "shift+comma" => "first", "shift+period" => "last"]),
@@ -678,7 +684,7 @@ pub const ACTIONS: &[ActionInfo] = &[
     action("view.flip", "Flip", "object-flip-horizontal-symbolic", "Mirror the picture or video from left to right, or from top to bottom.")
         .within(VIEWER, Scope::View)
         .choosing(targets("Mirror", "horizontal", &[("horizontal", "Left-Right"), ("vertical", "Top-Bottom")])),
-    action("view.pan", "Pan", "go-next-symbolic", "Move the picture, or the zoomed part of the video, within the window.")
+    action("view.pan", "Pan", "transform-move-symbolic", "Move the picture, or the zoomed part of the video, within the window.")
         .within(VIEWER, Scope::View)
         .choosing(targets("Direction", "up", PAN_DIRECTIONS))
         .keys(keys![
@@ -686,9 +692,9 @@ pub const ACTIONS: &[ActionInfo] = &[
             "ctrl+shift+up" @ Video, "ctrl+shift+down" @ Video => "down", "ctrl+shift+left" @ Video => "left", "ctrl+shift+right" @ Video => "right",
         ]),
     // Pictures.
-    action("image.fit", "Fit", "zoom-fit-best-symbolic", "Scale the picture to the window, its width or its height, to cover it, cropping what overhangs, or show it at its own size.")
+    action("image.fit", "Change Fit Mode", "zoom-fit-best-symbolic", "Scale the picture to the window, its width or its height, to cover it, cropping what overhangs, or show it at its own size.")
         .within(PICTURE, Scope::Image)
-        .choosing(targets("Fit", "window", FIT_MODES))
+        .choosing(targets("Mode", "window", FIT_MODES))
         .keys(keys!["1", "2" => "width", "3" => "height", "4" => "original", "5" => "fill"]),
     action("image.fit-cycle", "Cycle Fit Mode", "zoom-fit-best-symbolic", "Switch to the next fit mode: window, width, height, fill, then original size.")
         .within(PICTURE, Scope::Image)
@@ -783,7 +789,7 @@ pub const ACTIONS: &[ActionInfo] = &[
         .keys(keys!["ctrl+p"]),
     action(
         "playlist.step",
-        "Seek Playlist",
+        "Next or Previous Playlist Item",
         "media-skip-forward-symbolic",
         "Show the next or previous item in the playlist, going round at the ends, or the first or last. If the viewer is not showing the playlist, next and previous show it from the item it was left on.",
     )
