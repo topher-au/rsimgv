@@ -13,6 +13,7 @@ mod plugins;
 mod search;
 mod settings;
 mod ui;
+mod vfs;
 
 use crate::settings::Settings;
 
