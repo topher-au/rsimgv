@@ -12,9 +12,11 @@ The tree under ``stash:///`` is::
 A file is named ``<title> [s12].mp4`` for scene 12, or ``<title> [i34].jpg`` for image 34. The id in the name is all
 that is needed to find the file again, so bookmarks and playlists keep working when a title changes.
 
-Everything is read only. Stash is asked through its GraphQL interface, and files are read over HTTP.
+Everything is read only. Stash is asked through its GraphQL interface, and files are read over HTTP. A file's
+properties show everything the server says of it, which ``stash_details.py`` works out.
 """
 
+import importlib
 import io
 import json
 import os
@@ -27,6 +29,10 @@ import urllib.request
 from datetime import datetime
 
 import rsimgv
+import stash_details
+
+# rsimgv reloads only this file's module, so a changed helper is read again here.
+importlib.reload(stash_details)
 
 SCHEME_ROOT = "stash:///"
 # Items asked for at a time while listing.
@@ -109,7 +115,9 @@ class Server:
         except urllib.error.URLError as err:
             raise OSError(f"Cannot reach Stash at {self.base}: {err.reason}") from None
 
-    def query(self, query, variables):
+    def query(self, query, variables, partial=False):
+        """The data a query answers with. With ``partial``, an answer that has some errors is still taken, and the
+        errors are given with it as ``(data, messages)``."""
         body = json.dumps({"query": query, "variables": variables}).encode()
         headers = {"Content-Type": "application/json", "Accept": "application/json"}
         with self.request(f"{self.base}/graphql", body, headers) as response:
@@ -117,9 +125,12 @@ class Server:
                 answer = json.load(response)
             except ValueError:
                 raise OSError("The server did not answer as Stash does; check its address") from None
-        if answer.get("errors"):
-            raise OSError("Stash: " + "; ".join(error.get("message", "error") for error in answer["errors"]))
-        return answer["data"]
+        errors = [error.get("message", "error") for error in answer.get("errors") or []]
+        if partial and answer.get("data"):
+            return answer["data"], errors
+        if errors:
+            raise OSError("Stash: " + "; ".join(errors))
+        return (answer["data"], errors) if partial else answer["data"]
 
     def media_url(self, kind, number):
         """Where the file of a scene (``s``) or an image (``i``) is read from."""
@@ -274,6 +285,8 @@ class StashFilesystem:
         # What Stash last said of each file, by kind and id, with when it said it.
         self.files = {}
         self.lock = threading.Lock()
+        # The query that asks everything of a scene or an image, by kind, made from the server's schema when first wanted.
+        self.detail_queries = {}
 
     def remember(self, kind, number, entry):
         with self.lock:
@@ -373,6 +386,26 @@ class StashFilesystem:
             with self.server.request(url) as response:
                 return io.BytesIO(response.read())
         return HttpFile(self.server, url, size)
+
+    def properties(self, uri):
+        """Everything the server says of a file, in titled groups of names and values."""
+        what, found = classify(uri)
+        if what != "file":
+            return []
+        kind, number = found
+        type_name, operation = ("Scene", "findScene") if kind == "s" else ("Image", "findImage")
+        if kind not in self.detail_queries:
+            self.detail_queries[kind] = stash_details.item_query(self.server.query, type_name, operation)
+        data, errors = self.server.query(self.detail_queries[kind], {"id": number}, partial=True)
+        item = data.get(operation)
+        if not item:
+            if errors:
+                raise OSError("Stash: " + "; ".join(errors))
+            raise FileNotFoundError(f"Stash has no {type_name.lower()} {number}")
+        groups = stash_details.describe_item(type_name, item, self.server.key)
+        if errors:
+            groups.append(("Stash could not give everything", [("Error", error) for error in errors]))
+        return groups
 
     def local_path(self, uri):
         """A video's address, which the player and ffmpeg read directly, so it is not copied whole first.
