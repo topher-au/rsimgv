@@ -1490,11 +1490,11 @@ impl Window {
             "video.toggle-svp" => self.toggle_setting("video.svp.enabled"),
             "video.toggle-backdrop" => self.toggle_setting("video.backdrop.enabled"),
             "video.toggle-crop" => self.toggle_crop(),
-            "video.cycle-crop-ratio" => self.cycle_crop_ratio(),
+            "video.cycle-crop-ratio" => self.cycle_crop_ratio(target),
             "video.edit-crop" => viewer.toggle_manual_crop(),
             "video.lock-crop" => viewer.toggle_crop_lock(),
             "video.set-aspect" => self.set_video_aspect(target),
-            "video.cycle-aspect" => self.cycle_video_aspect(),
+            "video.cycle-aspect" => self.cycle_video_aspect(target),
             "video.timeline-set" => viewer.timeline_set(),
             "video.timeline-remove" => viewer.timeline_remove(),
             "video.timeline-clear" => viewer.timeline_clear(),
@@ -3227,12 +3227,16 @@ impl Window {
     }
 
     /// Cycles the shape the video is cropped to through auto and the standard aspect ratios.
-    fn cycle_crop_ratio(&self) {
+    fn cycle_crop_ratio(&self, direction: &str) {
         const RATIOS: [&str; 8] = ["auto", "4:3", "16:9", "9:16", "1:1", "3:2", "2:3", "21:9"];
         let Some(settings) = self.imp().settings.get() else { return };
         let current = settings.string("video.crop.ratio");
         let index = RATIOS.iter().position(|ratio| *ratio == current.as_str()).unwrap_or(0);
-        let next = RATIOS[(index + 1) % RATIOS.len()];
+        let next = match direction {
+            "reset" => RATIOS[0],
+            "backward" => RATIOS[(index + RATIOS.len() - 1) % RATIOS.len()],
+            _ => RATIOS[(index + 1) % RATIOS.len()],
+        };
         let _ = settings.set_string("video.crop.ratio", next);
         self.notify(&format!("Crop shape: {next}"));
     }
@@ -3244,8 +3248,8 @@ impl Window {
     }
 
     /// Cycles the output aspect ratio of the video shown, and says the new ratio over the window.
-    fn cycle_video_aspect(&self) {
-        let aspect = self.imp().viewer.cycle_aspect();
+    fn cycle_video_aspect(&self, direction: &str) {
+        let aspect = self.imp().viewer.cycle_aspect(direction);
         self.notify(&format!("Aspect: {aspect}"));
     }
 

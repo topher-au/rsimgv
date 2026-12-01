@@ -1651,16 +1651,20 @@ impl MediaViewer {
         aspect.unwrap_or_else(|| "auto".to_owned())
     }
 
-    /// Cycles the output aspect ratio of the video shown through the common ratios and back to its own, and returns the
-    /// ratio it settles on.
-    pub fn cycle_aspect(&self) -> String {
+    /// Moves the output aspect ratio of the video shown one step forward or back through the common ratios, which wrap
+    /// round, or gives the video its own back for `reset`. Returns the ratio it settles on.
+    pub fn cycle_aspect(&self, direction: &str) -> String {
         use crate::keybindings::actions::ASPECT_TARGETS;
+        if direction == "reset" {
+            return self.set_aspect("auto");
+        }
         let current = self.imp().aspect.borrow().clone();
         let index = current
             .as_deref()
             .and_then(|current| ASPECT_TARGETS.iter().position(|(name, _)| *name == current))
             .unwrap_or(0);
-        let (next, _) = ASPECT_TARGETS[(index + 1) % ASPECT_TARGETS.len()];
+        let len = ASPECT_TARGETS.len();
+        let (next, _) = ASPECT_TARGETS[if direction == "backward" { (index + len - 1) % len } else { (index + 1) % len }];
         self.set_aspect(next)
     }
 
