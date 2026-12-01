@@ -65,6 +65,38 @@ pub struct Contributions {
     pub panels: Vec<PanelContribution>,
     #[serde(default)]
     pub settings: Vec<SettingContribution>,
+    #[serde(default)]
+    pub filesystems: Vec<FilesystemContribution>,
+}
+
+/// A URI scheme the plugin serves files under.
+#[derive(Clone, Debug, Deserialize)]
+pub struct FilesystemContribution {
+    pub scheme: String,
+    pub label: String,
+    /// The files that open as folders of this scheme.
+    #[serde(default)]
+    pub containers: Option<ContainerContribution>,
+    /// Places listed in the sidebar to start browsing from.
+    #[serde(default)]
+    pub mounts: Vec<MountContribution>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct ContainerContribution {
+    #[serde(default)]
+    pub extensions: Vec<String>,
+    #[serde(default, rename = "content-types")]
+    pub content_types: Vec<String>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct MountContribution {
+    pub label: String,
+    pub root: String,
+    /// A themed icon's name.
+    #[serde(default)]
+    pub icon: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -206,6 +238,7 @@ impl Manifest {
                 return Err(format!("the setting {:?} needs a true or false default", setting.key));
             }
         }
+        self.validate_filesystems()?;
         match self.runtime {
             Runtime::Python => {
                 let entry = self.entry.as_deref().ok_or_else(|| "a Python plugin needs an entry file".to_owned())?;
@@ -219,6 +252,47 @@ impl Manifest {
                     return Err("a native plugin needs a library".to_owned());
                 }
             }
+        }
+        Ok(())
+    }
+
+    fn validate_filesystems(&self) -> Result<(), String> {
+        let taken = crate::vfs::built_in_schemes();
+        let mut schemes = std::collections::HashSet::new();
+        for filesystem in &self.contributes.filesystems {
+            let scheme = filesystem.scheme.as_str();
+            // One letter would read as a drive, and a URI's scheme starts with a letter.
+            let valid = scheme.len() > 1
+                && scheme.starts_with(|c: char| c.is_ascii_lowercase())
+                && scheme.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '+' | '-' | '.'));
+            if !valid {
+                return Err(format!("the filesystem scheme {scheme:?} is not valid"));
+            }
+            if taken.iter().any(|taken| taken == scheme) {
+                return Err(format!("the filesystem scheme {scheme:?} is already the app's or the system's"));
+            }
+            if !schemes.insert(scheme) {
+                return Err(format!("the filesystem scheme {scheme:?} is repeated"));
+            }
+            if filesystem.label.trim().is_empty() {
+                return Err(format!("the filesystem {scheme:?} has no label"));
+            }
+            if let Some(containers) = &filesystem.containers {
+                if containers.extensions.iter().any(|e| e.is_empty() || e.contains('.') || e.to_ascii_lowercase() != *e) {
+                    return Err(format!(
+                        "the container extensions of {scheme:?} must be in lower case and without dots"
+                    ));
+                }
+            }
+            for mount in &filesystem.mounts {
+                let root = crate::vfs::Location::from_uri(&mount.root);
+                if mount.label.trim().is_empty() || !root.is_some_and(|root| root.scheme() == scheme) {
+                    return Err(format!("the mount {:?} needs a label and a {scheme}: location", mount.root));
+                }
+            }
+        }
+        if !self.contributes.filesystems.is_empty() && self.runtime != Runtime::Python {
+            return Err("only a Python plugin can provide filesystems".to_owned());
         }
         Ok(())
     }
@@ -243,4 +317,36 @@ fn valid_id(id: &str) -> bool {
         && id
             .chars()
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '.')
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What a manifest contributing `filesystems` is refused for, if it is.
+    fn refused(filesystems: &str) -> Option<String> {
+        let text = format!(
+            "api: 1\nid: test.files\nname: Files\nruntime: python\nentry: Cargo.toml\ncontributes:\n  filesystems:\n{filesystems}"
+        );
+        let manifest: Manifest = serde_yaml_ng::from_str(&text).unwrap();
+        manifest.validate(Path::new(env!("CARGO_MANIFEST_DIR"))).err()
+    }
+
+    #[test]
+    fn filesystems_are_checked() {
+        let archive = "    - scheme: zip2\n      label: Archives\n      containers:\n        extensions: [zip]\n        content-types: [application/zip]\n      mounts:\n        - label: Root\n          root: 'zip2:///'\n";
+        assert_eq!(refused(archive), None);
+        for (wrong, why) in [
+            ("    - scheme: file\n      label: L\n", "already"),
+            ("    - scheme: Zip\n      label: L\n", "not valid"),
+            ("    - scheme: z\n      label: L\n", "not valid"),
+            ("    - scheme: ab\n      label: ''\n", "no label"),
+            ("    - scheme: ab\n      label: L\n    - scheme: ab\n      label: L\n", "repeated"),
+            ("    - scheme: ab\n      label: L\n      containers:\n        extensions: ['.zip']\n", "extensions"),
+            ("    - scheme: ab\n      label: L\n      mounts:\n        - label: M\n          root: 'cd:///'\n", "mount"),
+        ] {
+            let error = refused(wrong).unwrap_or_else(|| panic!("{wrong} is accepted"));
+            assert!(error.contains(why), "{error}");
+        }
+    }
 }

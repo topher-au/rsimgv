@@ -79,11 +79,13 @@ fn write_registry() -> std::sync::RwLockWriteGuard<'static, Registry> {
 }
 
 /// Serves `scheme` with `provider` from now on.
+#[cfg_attr(not(feature = "python"), allow(dead_code))] // Only plugins add providers.
 pub fn register(scheme: &str, provider: Arc<dyn Provider>) {
     write_registry().providers.insert(scheme.to_owned(), provider);
 }
 
 /// Takes away the provider of `scheme`. Its container claims and mounts stay.
+#[cfg_attr(not(feature = "python"), allow(dead_code))] // Only plugins add providers.
 pub fn unregister(scheme: &str) {
     write_registry().providers.remove(scheme);
 }
@@ -100,6 +102,13 @@ pub fn offer(scheme: &str, claim: Option<ContainerClaim>, mounts: Vec<Mount>) {
 /// The places offered for browsing, in the order they were registered.
 pub fn mounts() -> Vec<Mount> {
     read_registry().mounts.clone()
+}
+
+/// The schemes that are the app's own or the system's, which a plugin cannot provide.
+pub fn built_in_schemes() -> Vec<String> {
+    let mut schemes = gvfs::schemes();
+    schemes.extend(["file", "http", "https", "resource"].map(String::from));
+    schemes
 }
 
 /// Notes that something provides `scheme`, whose provider is made when first wanted.
@@ -162,6 +171,10 @@ fn unavailable(location: &Location) -> VfsError {
 
 /// The provider of `location`'s scheme, made now if need be. For the main thread.
 pub fn provider_for(location: &Location) -> Result<Arc<dyn Provider>, VfsError> {
+    // A file inside a container is read through the container, which may be another scheme's.
+    if let Some((outer, _)) = location.split_container() {
+        provider_for(&outer)?;
+    }
     if let Some(provider) = registered(location) {
         return Ok(provider);
     }

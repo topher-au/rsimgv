@@ -251,11 +251,18 @@ impl FileStore {
         let id = self.inner.next_reader.get();
         self.inner.next_reader.set(id + 1);
         let active = Rc::new(Cell::new(true));
-        let mut listings = self.inner.listings.borrow_mut();
-        let listing = listings.get_mut(dir)?;
-        listing.watchers.push(Watcher { id, on_change: Rc::new(on_change), active: active.clone() });
-        if listing.monitor.is_none() {
-            listing.monitor = Some(DirMonitor::new(dir));
+        let unmonitored = {
+            let mut listings = self.inner.listings.borrow_mut();
+            let listing = listings.get_mut(dir)?;
+            listing.watchers.push(Watcher { id, on_change: Rc::new(on_change), active: active.clone() });
+            listing.monitor.is_none()
+        };
+        // Made with the listings free: a provider asked to watch may call back into the app.
+        if unmonitored {
+            let monitor = DirMonitor::new(dir);
+            if let Some(listing) = self.inner.listings.borrow_mut().get_mut(dir) {
+                listing.monitor.get_or_insert(monitor);
+            }
         }
         Some(Watching { store: self.clone(), dir: dir.clone(), id, active })
     }
