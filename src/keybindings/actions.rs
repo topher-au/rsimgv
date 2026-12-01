@@ -197,6 +197,37 @@ pub const DEFAULT_NOTIFICATION_SECONDS: f64 = 4.0;
 pub const MAX_NOTIFICATION_SECONDS: f64 = 600.0;
 
 impl ActionInfo {
+    /// The icon a binding of the action shows, given the target and value it has. Most actions show `icon` whatever
+    /// their bindings say; a few show the icon for the direction or amount the binding picks.
+    pub fn icon_for(&self, target: Option<&str>, value: Option<f64>) -> &'static str {
+        let target = self.target.map(|info| info.name(target));
+        let value = value.or(self.value.map(|info| info.default)).unwrap_or(0.0);
+        match (self.name, target) {
+            ("cursor.move", Some("up")) => "pan-up-symbolic",
+            ("cursor.move", Some("down")) => "pan-down-symbolic",
+            ("cursor.move", Some("left" | "first")) => "pan-start-symbolic",
+            ("cursor.move", Some("right" | "last")) => "pan-end-symbolic",
+            ("cursor.move", Some("page-up")) => "arrow-up-double-symbolic",
+            ("cursor.move", Some("page-down")) => "arrow-down-double-symbolic",
+            ("nav.folder", Some("next" | "next-media")) => "go-jump",
+            ("nav.folder", Some("previous" | "previous-media")) => "go-jump-rtl",
+            ("playlist.move", Some("up")) => "go-up",
+            ("playlist.move", Some("down")) => "go-down",
+            ("playlist.move", Some("top")) => "go-top",
+            ("playlist.move", Some("bottom")) => "go-bottom",
+            ("playlist.step", Some("previous")) => "media-skip-backward",
+            ("playlist.step", Some("next")) => "media-skip-forward",
+            ("video.seek", _) if value < 0.0 => "media-seek-backward-symbolic",
+            ("video.seek", _) => "media-seek-forward-symbolic",
+            ("video.frame-seek", _) if value < 0.0 => "media-skip-backward-symbolic",
+            ("video.frame-seek", _) => "media-skip-forward-symbolic",
+            ("video.volume", _) if value > 0.0 => "audio-volume-high-symbolic",
+            ("video.volume", _) if value < 0.0 => "audio-volume-low-symbolic",
+            ("video.volume", _) => "audio-volume-medium-symbolic",
+            _ => self.icon,
+        }
+    }
+
     /// Whether each binding of the action names a script to run.
     pub fn takes_script(&self) -> bool {
         self.name == SCRIPT_ACTION
@@ -205,37 +236,6 @@ impl ActionInfo {
     /// Whether each binding of the action carries a notification to show.
     pub fn takes_notification(&self) -> bool {
         self.name == NOTIFY_ACTION
-    }
-
-    /// The icon a binding of the action shows: the action's own, unless the binding's target or value picks another,
-    /// such as the direction a cursor move goes or whether a seek goes back.
-    pub fn binding_icon(&self, target: Option<&str>, value: Option<f64>) -> &'static str {
-        let target = self.target.as_ref().map(|info| info.name(target));
-        let value = value.or_else(|| value_info(self.name).map(|info| info.default));
-        let backward = value.is_some_and(|value| value < 0.0);
-        match (self.name, target) {
-            ("cursor.move", Some("up")) => "pan-up-symbolic",
-            ("cursor.move", Some("down")) => "pan-down-symbolic",
-            ("cursor.move", Some("first" | "left")) => "pan-start-symbolic",
-            ("cursor.move", Some("last" | "right")) => "pan-end-symbolic",
-            ("cursor.move", Some("page-up")) => "arrow-up-double-symbolic",
-            ("cursor.move", Some("page-down")) => "arrow-down-double-symbolic",
-            ("nav.folder", Some(target)) if target.starts_with("previous") => "go-jump-rtl-symbolic",
-            ("nav.folder", _) => "go-jump-symbolic",
-            ("playlist.move", Some("up")) => "go-up-symbolic",
-            ("playlist.move", Some("down")) => "go-down-symbolic",
-            ("playlist.move", Some("top")) => "go-top-symbolic",
-            ("playlist.move", Some("bottom")) => "go-bottom-symbolic",
-            ("playlist.step", Some("previous" | "first")) => "media-skip-backward-symbolic",
-            ("playlist.step", _) => "media-skip-forward-symbolic",
-            ("video.seek", _) if backward => "media-seek-backward-symbolic",
-            ("video.seek", _) => "media-seek-forward-symbolic",
-            ("video.frame-seek", _) if backward => "media-skip-backward-symbolic",
-            ("video.frame-seek", _) => "media-skip-forward-symbolic",
-            ("video.volume", _) if backward => "audio-volume-low-symbolic",
-            ("video.volume", _) => "audio-volume-high-symbolic",
-            _ => self.icon,
-        }
     }
 
     /// The context a binding of the action gets unless it picks another: the action's own.
@@ -422,6 +422,9 @@ pub const PAN_DIRECTIONS: &[(&str, &str)] = &[("up", "Up"), ("down", "Down"), ("
 /// Where an action that steps through items goes.
 pub const STEPS: &[(&str, &str)] = &[("next", "Next"), ("previous", "Previous"), ("first", "First"), ("last", "Last")];
 
+/// Which way a cycle goes: on to the next choice, back to the previous one, or back to the first.
+pub const CYCLE_DIRECTIONS: &[(&str, &str)] = &[("forward", "Forward"), ("backward", "Backward"), ("reset", "Reset")];
+
 /// The two ways a step can go, for actions with no first or last.
 pub const NEXT_PREVIOUS: &[(&str, &str)] = &[("next", "Next"), ("previous", "Previous")];
 
@@ -506,7 +509,7 @@ pub const ACTIONS: &[ActionInfo] = &[
     action(
         "nav.folder",
         "Jump Folder",
-        "go-jump-symbolic",
+        "go-jump",
         "Go to the next or previous folder in depth-first order of the folder tree; in the viewer, to the next or previous folder with a picture or video, showing its first. The with-media steps always skip folders without pictures or videos.",
     )
     .choosing(targets(
@@ -732,7 +735,8 @@ pub const ACTIONS: &[ActionInfo] = &[
         .within(VIDEO, Scope::Video),
     action("video.toggle-crop", "Toggle Crop Detection", "edit-crop-symbolic", "Crop the video to its picture, or stop detecting where to crop it.").within(VIDEO, Scope::Video),
     action("video.cycle-crop-ratio", "Cycle Crop Shape", "object-select-symbolic", "Cycle the shape the video is cropped to through auto and the standard aspect ratios.")
-        .within(VIDEO, Scope::Video),
+        .within(VIDEO, Scope::Video)
+        .choosing(targets("Direction", "forward", CYCLE_DIRECTIONS)),
     action("video.edit-crop", "Edit Crop", "edit-crop-symbolic", "Drag the crop over the video, then apply it or cancel.").within(VIDEO, Scope::Video),
     action("video.lock-crop", "Lock Crop", "changes-prevent-symbolic", "Hold the crop the video has now so it stops being detected, or let it be found again.")
         .within(VIDEO, Scope::Video),
@@ -745,7 +749,8 @@ pub const ACTIONS: &[ActionInfo] = &[
     .within(VIDEO, Scope::Video)
     .choosing(targets("Aspect ratio", "auto", ASPECT_TARGETS)),
     action("video.cycle-aspect", "Cycle Aspect Ratio", "object-select-symbolic", "Cycle the output aspect ratio of the video through Original and the common aspect ratios.")
-        .within(VIDEO, Scope::Video),
+        .within(VIDEO, Scope::Video)
+        .choosing(targets("Direction", "forward", CYCLE_DIRECTIONS)),
     action(
         "video.timeline-set",
         "Apply Settings From Here",
@@ -764,7 +769,7 @@ pub const ACTIONS: &[ActionInfo] = &[
         .within(VIDEO, Scope::Video)
         .choosing(targets("Direction", "next", NEXT_PREVIOUS))
         .keys(keys!["l", "j" => "previous"]),
-    action("video.set-thumbnail-frame", "Set Current Frame as Thumbnail", "filmgrain-symbolic", "Make the frame the video shows now the one its thumbnail is made from.")
+    action("video.set-thumbnail-frame", "Set Current Frame as Thumbnail", "filmgrain", "Make the frame the video shows now the one its thumbnail is made from.")
         .within(VIDEO, Scope::Video),
     // The playlist, from anywhere.
     action(
@@ -774,7 +779,7 @@ pub const ACTIONS: &[ActionInfo] = &[
         "Add the item the viewer shows to the playlist, or the item under the cursor or the marked items while browsing, or remove them if they are already in it. A folder stands for the pictures and videos in and under it.",
     )
     .keys(keys!["i"]),
-    action("playlist.play", "Play Playlist", "media-playlist-play-symbolic", "Show the playlist in the viewer, from the item it was left on. The folder being browsed stays as it is.")
+    action("playlist.play", "Play Playlist", "media-playlist-play", "Show the playlist in the viewer, from the item it was left on. The folder being browsed stays as it is.")
         .keys(keys!["ctrl+p"]),
     action(
         "playlist.step",
