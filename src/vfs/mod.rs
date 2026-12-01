@@ -23,7 +23,7 @@ pub use gvfs::mount;
 pub use local::LocalProvider;
 pub use location::{Location, LOCAL_SCHEME};
 pub use provider::{
-    Cancel, Capabilities, Change, ChangeSink, Child, FileKind, Metadata, Provider, ReadSeek, Usage, VfsError, WatchGuard,
+    Cancel, Capabilities, Change, ChangeSink, Child, FileKind, Metadata, PropertyGroup, Provider, ReadSeek, Usage, VfsError, WatchGuard,
 };
 
 /// A file type that a scheme opens as though it were a folder.

@@ -169,6 +169,7 @@ rsimgv.action_done(result)</code></pre>
 <tr><td><code>list(uri)</code></td><td>Required. Returns or yields a dictionary for each file in the folder.</td></tr>
 <tr><td><code>stat(uri)</code></td><td>Required. Returns the dictionary for one file; <code>name</code> may be left out.</td></tr>
 <tr><td><code>open(uri)</code></td><td>Required. Returns a binary file object with <code>read(size)</code>, <code>seek(offset, whence)</code> and <code>tell()</code>.</td></tr>
+<tr><td><code>properties(uri)</code></td><td>More about a file, for its properties window: a list of <code>(title, [(name, value), ...])</code> groups of strings.</td></tr>
 <tr><td><code>local_path(uri)</code></td><td>A path at which other programs can read the file, or <code>None</code>.</td></tr>
 <tr><td><code>delete(uri)</code></td><td>Deletes the file. Without it, rsimgv does not offer to.</td></tr>
 <tr><td><code>set_mode(uri, mode)</code></td><td>Sets the permission bits. Without it, permissions cannot be changed.</td></tr>

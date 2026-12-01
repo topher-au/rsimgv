@@ -205,6 +205,7 @@ called on it. It returns an object with these methods. Every `uri` is a string.
 | `list(uri)` | **Required.** Returns or yields a dictionary for each file in the folder. |
 | `stat(uri)` | **Required.** Returns the dictionary for one file; `name` may be left out. |
 | `open(uri)` | **Required.** Returns a binary file object with `read(size)`, `seek(offset, whence)` and `tell()`. |
+| `properties(uri)` | More about a file, for its properties window: a list of `(title, [(name, value), ...])` groups of strings. |
 | `local_path(uri)` | A path at which other programs can read the file, or `None`. |
 | `delete(uri)` | Deletes the file. Without it, the app does not offer to. |
 | `set_mode(uri, mode)` | Sets the permission bits. Without it, permissions cannot be changed. |

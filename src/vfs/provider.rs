@@ -139,6 +139,14 @@ pub struct Usage {
     pub size: u64,
 }
 
+/// A titled set of facts about a file that only its filesystem knows, as the properties dialog shows them.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct PropertyGroup {
+    pub title: String,
+    /// Each fact's name and its value, in the order to show them.
+    pub rows: Vec<(String, String)>,
+}
+
 /// What a provider can do beyond reading.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Capabilities {
@@ -211,6 +219,11 @@ pub trait Provider: Send + Sync {
 
     /// The file's contents.
     fn open(&self, location: &Location) -> Result<Box<dyn ReadSeek>, VfsError>;
+
+    /// What else the filesystem knows of the file at `location`, beyond its metadata.
+    fn properties(&self, _location: &Location) -> Result<Vec<PropertyGroup>, VfsError> {
+        Ok(Vec::new())
+    }
 
     /// A path at which other programs can read the file, if it has one.
     fn local_path(&self, _location: &Location) -> Option<PathBuf> {

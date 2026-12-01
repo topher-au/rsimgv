@@ -20,8 +20,8 @@ use pyo3::types::{PyAny, PyBytes, PyDict, PyModule};
 
 use super::api;
 use crate::vfs::{
-    self, Cancel, Capabilities, Change, ChangeSink, FileKind, Location, Metadata, Provider, ReadSeek, VfsError,
-    WatchGuard,
+    self, Cancel, Capabilities, Change, ChangeSink, FileKind, Location, Metadata, PropertyGroup, Provider, ReadSeek,
+    VfsError, WatchGuard,
 };
 
 /// Files given to the app per batch of a listing.
@@ -248,6 +248,18 @@ impl Provider for PythonProvider {
     fn open(&self, location: &Location) -> Result<Box<dyn ReadSeek>, VfsError> {
         let file = self.shared.call(|py| Ok(self.object.bind(py).call_method1("open", (location.uri(),))?.unbind()))?;
         Ok(Box::new(PythonFile { shared: self.shared.clone(), file }))
+    }
+
+    fn properties(&self, location: &Location) -> Result<Vec<PropertyGroup>, VfsError> {
+        let groups = self.optional("properties", |object| {
+            let mut groups = Vec::new();
+            for group in object.call_method1("properties", (location.uri(),))?.try_iter()? {
+                let (title, rows) = group?.extract::<(String, Vec<(String, String)>)>()?;
+                groups.push(PropertyGroup { title, rows });
+            }
+            Ok(groups)
+        })?;
+        Ok(groups.unwrap_or_default())
     }
 
     fn local_path(&self, location: &Location) -> Option<PathBuf> {
@@ -573,6 +585,9 @@ class Memory:
 
     def open(self, uri):
         return io.BytesIO(b'hello')
+
+    def properties(self, uri):
+        return [('Group', [('Name', 'value')])]
 ";
 
     fn provider() -> PythonProvider {
@@ -603,6 +618,9 @@ class Memory:
         let mut text = String::new();
         open.read_to_string(&mut text).unwrap();
         assert_eq!(text, "ello");
+
+        let group = PropertyGroup { title: "Group".to_owned(), rows: vec![("Name".to_owned(), "value".to_owned())] };
+        assert_eq!(provider.properties(&file), Ok(vec![group]));
 
         assert_eq!(provider.capabilities(), Capabilities::default());
         assert_eq!(provider.delete(&file), Err(VfsError::Unsupported));
