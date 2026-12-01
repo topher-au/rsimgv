@@ -62,6 +62,11 @@ impl Location {
         Self::from_uri(text)
     }
 
+    /// The location that text written by `to_stored` names. Text that is no location at all is taken as a local path.
+    pub fn from_stored(text: &str) -> Self {
+        Self::parse(text).unwrap_or_else(|| Self::local(text))
+    }
+
     /// The location a URI names, or `None` if it is not a URI that can name one.
     pub fn from_uri(text: &str) -> Option<Self> {
         let (scheme, rest) = split_scheme(text)?;
@@ -205,24 +210,18 @@ impl Location {
         std::iter::successors(Some(self.clone()), Location::parent)
     }
 
+    /// This and everything that holds it, innermost first: its folders, and for what is inside a container, the
+    /// container's file and the folders that is in.
+    pub fn enclosing(&self) -> impl Iterator<Item = Location> {
+        std::iter::successors(Some(self.clone()), |at| match at.split_container() {
+            Some((outer, inner)) if inner.is_empty() => Some(outer),
+            _ => at.parent(),
+        })
+    }
+
     /// Whether this is `base`, or is under it. What is inside a container is under the container's file.
     pub fn starts_with(&self, base: &Location) -> bool {
-        let mut at = self.clone();
-        loop {
-            if at == *base {
-                return true;
-            }
-            if let Some((outer, inner)) = at.split_container() {
-                if inner.is_empty() {
-                    at = outer;
-                    continue;
-                }
-            }
-            match at.parent() {
-                Some(parent) => at = parent,
-                None => return false,
-            }
-        }
+        self.enclosing().any(|at| at == *base)
     }
 
     /// The location as people read it: a local file's path, a container's contents as though it were a folder, and
@@ -334,6 +333,21 @@ impl PartialEq for Location {
 }
 
 impl Eq for Location {}
+
+/// Tests compare locations with the local paths they made.
+#[cfg(test)]
+impl PartialEq<PathBuf> for Location {
+    fn eq(&self, other: &PathBuf) -> bool {
+        *self == Location::local(other)
+    }
+}
+
+#[cfg(test)]
+impl PartialEq<Location> for PathBuf {
+    fn eq(&self, other: &Location) -> bool {
+        other == self
+    }
+}
 
 impl Hash for Location {
     fn hash<H: Hasher>(&self, state: &mut H) {

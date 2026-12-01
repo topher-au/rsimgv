@@ -11,7 +11,6 @@
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
-use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use gtk::glib::subclass::Signal;
@@ -23,6 +22,7 @@ use super::film_strip::FilmStrip;
 use super::media_viewer::is_video;
 use super::rotated_label::RotatedLabel;
 use crate::fs::thumbnail::{self, Media as ThumbnailMedia, Size as ThumbnailSize, Thumbnails};
+use crate::vfs::Location;
 
 /// The size of a thumbnail in the bar to start with, and the range it is kept within, in pixels.
 const THUMBNAIL_PIXELS: i32 = 80;
@@ -35,15 +35,10 @@ const RESIZE_EDGE: f64 = 8.0;
 /// How far, in pixels, the pointer must move before a press on the bar becomes a drag rather than a click.
 const DRAG_THRESHOLD: f64 = 24.0;
 
-/// The URI of `path`, which unlike its UTF-8 text keeps every byte of a file name. Paths shown here are absolute,
-/// so the conversion does not fail.
-fn uri_of(path: &Path) -> String {
-    glib::filename_to_uri(path, None).map(|uri| uri.to_string()).unwrap_or_default()
-}
-
-/// The path of the item `object` holds, from the URI it was made with.
-fn path_of(object: &gtk::StringObject) -> Option<PathBuf> {
-    glib::filename_from_uri(object.string().as_str()).ok().map(|(path, _)| path)
+/// The location of the item `object` holds, from the URI it was made with, which unlike its text keeps every byte of
+/// a file name.
+fn path_of(object: &gtk::StringObject) -> Option<Location> {
+    Location::from_uri(object.string().as_str())
 }
 
 mod imp {
@@ -78,7 +73,7 @@ mod imp {
         /// The position of the item shown in the viewer, shared with the factory, so its thumbnail is marked as it is bound.
         pub(super) shown: Rc<Cell<Option<u32>>>,
         /// The stamp of each path shown, taken when the paths were set, so binding a row does not read the file.
-        pub(super) stamps: Rc<RefCell<HashMap<PathBuf, i64>>>,
+        pub(super) stamps: Rc<RefCell<HashMap<Location, i64>>>,
         /// The positions of the videos whose thumbnails are asked for ahead of the ones in view.
         pub(super) prefetched: RefCell<HashSet<usize>>,
     }
@@ -583,11 +578,10 @@ impl ThumbnailBar {
     }
 
     /// Shows the thumbnails of `paths`, replacing those shown.
-    pub fn set_paths(&self, paths: &[PathBuf]) {
+    pub fn set_paths(&self, paths: &[Location]) {
         let imp = self.imp();
         *imp.stamps.borrow_mut() = paths.iter().map(|path| (path.clone(), thumbnail::stamp(path))).collect();
-        let uris: Vec<String> = paths.iter().map(|path| uri_of(path)).collect();
-        let uris: Vec<&str> = uris.iter().map(String::as_str).collect();
+        let uris: Vec<&str> = paths.iter().map(Location::uri).collect();
         imp.paths.splice(0, imp.paths.n_items(), &uris);
         imp.prefetched.borrow_mut().clear();
         self.prefetch_videos();
@@ -617,14 +611,14 @@ impl ThumbnailBar {
     }
 
     /// The path of the item at `position`.
-    fn path_at(&self, position: usize) -> Option<PathBuf> {
+    fn path_at(&self, position: usize) -> Option<Location> {
         self.imp().paths.item(position as u32).and_downcast::<gtk::StringObject>().and_then(|object| path_of(&object))
     }
 
     /// Whether the item at `position`, shown as `path`, is still in reach for a prefetch of its thumbnail.
-    fn in_reach(&self, position: usize, path: &Path) -> bool {
+    fn in_reach(&self, position: usize, path: &Location) -> bool {
         let (_, reach) = self.ranges();
-        reach.contains(&(position as i64)) && self.path_at(position).as_deref() == Some(path)
+        reach.contains(&(position as i64)) && self.path_at(position).as_ref() == Some(path)
     }
 
     /// Asks for the thumbnails of the videos in reach but not in view, so they are ready as the bar scrolls to them.
@@ -804,7 +798,7 @@ fn factory(
     size: Rc<Cell<i32>>,
     rows: Rc<RefCell<Vec<glib::WeakRef<gtk::ListItem>>>>,
     shown: Rc<Cell<Option<u32>>>,
-    stamps: Rc<RefCell<HashMap<PathBuf, i64>>>,
+    stamps: Rc<RefCell<HashMap<Location, i64>>>,
 ) -> gtk::SignalListItemFactory {
     let factory = gtk::SignalListItemFactory::new();
     let setup_size = size.clone();
@@ -832,7 +826,7 @@ fn factory(
         mark_shown_image(&image, shown.get() == Some(item.position()));
         let video = is_video(&path);
         image.set_icon_name(Some(if video { "video-x-generic-symbolic" } else { "image-x-generic-symbolic" }));
-        image.set_tooltip_text(path.file_name().and_then(|name| name.to_str()));
+        image.set_tooltip_text(path.file_name().as_deref().and_then(|name| name.to_str()));
         let media = if video { ThumbnailMedia::Video } else { ThumbnailMedia::Picture };
 
         // The thumbnail is still wanted while the row shows the same file.

@@ -604,13 +604,16 @@ pub fn queue_event(name: &str, data: Value) {
 fn action_context(window: &Window) -> Value {
     let viewer = window.viewer_item().map(|item| {
         json!({
-            "path": item.path.to_string_lossy(),
+            "path": item.path.as_local_path().map(|path| path.to_string_lossy()),
+            "uri": item.path.uri(),
             "width": item.width,
             "height": item.height,
         })
     });
+    let folder = window.current_path();
     json!({
-        "path": window.current_path().map(|path| path.to_string_lossy().into_owned()),
+        "path": folder.as_ref().and_then(|folder| folder.as_local_path()).map(|path| path.to_string_lossy()),
+        "uri": folder.as_ref().map(|folder| folder.uri()),
         "selected": window.selected_file(),
         "viewer": viewer,
     })

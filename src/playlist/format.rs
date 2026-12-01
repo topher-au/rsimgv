@@ -5,6 +5,8 @@ use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Component, Path, PathBuf};
 
+use crate::vfs::{self, Location};
+
 /// A playlist file format. `.m3u` and `.m3u8` are one format here, and both are written as UTF-8.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Format {
@@ -14,7 +16,7 @@ pub enum Format {
 }
 
 /// An item a playlist file writes: its path, the title it is shown by, and its duration in seconds if it is known.
-pub type Item = (PathBuf, String, Option<f64>);
+pub type Item = (Location, String, Option<f64>);
 
 /// What a playlist file records about how the playlist was being used, as indices into the items in the order the file
 /// lists them: the shuffled order it plays in, or the order its items were made in, which item was shown, and which have
@@ -36,7 +38,7 @@ pub struct State {
 /// as a web address.
 #[derive(Debug, Default, PartialEq)]
 pub struct Parsed {
-    pub paths: Vec<PathBuf>,
+    pub paths: Vec<Location>,
     /// The title each path is given in the file, if it is. Parallel to `paths`.
     pub titles: Vec<Option<String>>,
     /// The duration each path is given in the file, in seconds, if it is. Parallel to `paths`.
@@ -46,7 +48,7 @@ pub struct Parsed {
 }
 
 impl Parsed {
-    fn push(&mut self, path: Option<PathBuf>, title: Option<String>, duration: Option<f64>) {
+    fn push(&mut self, path: Option<Location>, title: Option<String>, duration: Option<f64>) {
         match path {
             Some(path) => {
                 self.paths.push(path);
@@ -66,8 +68,8 @@ fn nonempty(title: &str) -> Option<String> {
 
 impl Format {
     /// The format a file's extension names, if it names one.
-    pub fn from_path(path: &Path) -> Option<Self> {
-        match path.extension()?.to_str()?.to_ascii_lowercase().as_str() {
+    pub fn from_path(path: &Location) -> Option<Self> {
+        match path.extension()?.as_str() {
             "m3u" | "m3u8" => Some(Self::M3u),
             "pls" => Some(Self::Pls),
             "xspf" => Some(Self::Xspf),
@@ -131,7 +133,7 @@ fn m3u_state_lines(state: &State) -> String {
 }
 
 /// Reads the playlist file contents `bytes`, of any format. Relative entries are relative to `base`, the file's folder.
-pub fn read(bytes: &[u8], base: &Path) -> Parsed {
+pub fn read(bytes: &[u8], base: &Location) -> Parsed {
     let text = decode(bytes);
     match Format::sniff(&text) {
         Format::M3u => read_m3u(&text, base),
@@ -157,7 +159,7 @@ fn write_m3u(items: &[Item], state: &State) -> String {
     text
 }
 
-fn read_m3u(text: &str, base: &Path) -> Parsed {
+fn read_m3u(text: &str, base: &Location) -> Parsed {
     let mut parsed = Parsed::default();
     // An #EXTINF line gives the duration and title of the entry after it.
     let mut entry = None;
@@ -215,7 +217,7 @@ fn write_pls(items: &[Item], state: &State) -> String {
     text
 }
 
-fn read_pls(text: &str, base: &Path) -> Parsed {
+fn read_pls(text: &str, base: &Location) -> Parsed {
     let mut files: Vec<(u64, &str)> = Vec::new();
     let mut titles: HashMap<u64, &str> = HashMap::new();
     let mut lengths: HashMap<u64, f64> = HashMap::new();
@@ -325,7 +327,7 @@ fn per_item_shuffle_order(indices: &[Option<usize>]) -> Option<Vec<usize>> {
 }
 
 /// A track's first location is the one used; any others are other places to find the same thing.
-fn read_xspf(text: &str, base: &Path) -> Parsed {
+fn read_xspf(text: &str, base: &Location) -> Parsed {
     let text = without_xml_comments(text);
     let mut parsed = Parsed::default();
     // The playlist-level extension, before the tracks. Tracks have extensions of their own, so only what is written
@@ -390,8 +392,9 @@ fn read_xspf(text: &str, base: &Path) -> Parsed {
 }
 
 /// The name a player shows for `path` when it has no other: its file name without the extension, on one line.
-pub fn default_title(path: &Path) -> String {
-    let stem = path.file_stem().unwrap_or(path.as_os_str()).to_string_lossy();
+pub fn default_title(path: &Location) -> String {
+    let name = path.file_name().unwrap_or_default();
+    let stem = Path::new(&name).file_stem().map_or_else(|| path.name(), |stem| stem.to_string_lossy().into_owned());
     one_line(&stem)
 }
 
@@ -400,16 +403,18 @@ fn one_line(text: &str) -> String {
     text.replace(['\n', '\r'], " ")
 }
 
-/// `path` as a line of text: as it is, or as a URI if it would not survive that, not being UTF-8 or holding a line break.
-fn plain_or_uri(path: &Path) -> String {
-    match path.to_str() {
+/// `path` as a line of text: a local file's path as it is, or a URI if it would not survive that, not being UTF-8 or
+/// holding a line break. Anything else is written as its URI.
+fn plain_or_uri(location: &Location) -> String {
+    match location.as_local_path().and_then(Path::to_str) {
         Some(text) if !text.contains(['\n', '\r']) => text.to_owned(),
-        _ => file_uri(path),
+        _ => file_uri(location),
     }
 }
 
-/// The `file://` URI of the absolute path `path`.
-pub(super) fn file_uri(path: &Path) -> String {
+/// The URI of `location`. A local file's is the `file://` URI of its path, which escapes what other players expect.
+pub(super) fn file_uri(location: &Location) -> String {
+    let Some(path) = location.as_local_path() else { return location.uri().to_owned() };
     let mut uri = String::from("file://");
     for byte in path.as_os_str().as_bytes() {
         match byte {
@@ -420,12 +425,18 @@ pub(super) fn file_uri(path: &Path) -> String {
     uri
 }
 
-/// The local path an entry names, or `None` for an entry that is not a local file. A relative entry is taken from
-/// `base`, percent-encoded if `encoded`, as XSPF's are.
-fn entry_path(entry: &str, base: &Path, encoded: bool) -> Option<PathBuf> {
+/// The location an entry names, or `None` for one the app cannot open. A relative entry is taken from `base`,
+/// percent-encoded if `encoded`, as XSPF's are.
+fn entry_path(entry: &str, base: &Location, encoded: bool) -> Option<Location> {
+    // The URI of a file inside a container has no `//` after its scheme.
+    if let Some((scheme, _)) = entry.split_once(':').filter(|(_, rest)| rest.contains("!/")) {
+        if vfs::knows(&scheme.to_ascii_lowercase()) {
+            return Location::from_uri(entry);
+        }
+    }
     match uri_scheme(entry) {
         Some(scheme) if scheme.eq_ignore_ascii_case("file") => file_uri_path(&entry[scheme.len() + 1..]),
-        Some(_) => None,
+        Some(scheme) => vfs::knows(&scheme.to_ascii_lowercase()).then(|| Location::from_uri(entry)).flatten(),
         None => {
             let decoded;
             let relative = if encoded {
@@ -434,7 +445,13 @@ fn entry_path(entry: &str, base: &Path, encoded: bool) -> Option<PathBuf> {
             } else {
                 entry.as_bytes()
             };
-            Some(normalized(&base.join(OsStr::from_bytes(relative))))
+            let relative = Path::new(OsStr::from_bytes(relative));
+            match base.as_local_path() {
+                Some(folder) => Some(Location::local(normalized(&folder.join(relative)))),
+                None if relative.is_absolute() => Some(Location::local(normalized(relative))),
+                // Reading the joined URI back works out its `.` and `..`.
+                None => Location::from_uri(base.join(relative).uri()),
+            }
         }
     }
 }
@@ -449,7 +466,7 @@ fn uri_scheme(entry: &str) -> Option<&str> {
 }
 
 /// The path of a `file:` URI, given what follows the `file:`. One on another computer is not a local file.
-fn file_uri_path(rest: &str) -> Option<PathBuf> {
+fn file_uri_path(rest: &str) -> Option<Location> {
     let path = match rest.strip_prefix("//") {
         Some(rest) => {
             let (host, path) = rest.split_at(rest.find('/')?);
@@ -460,7 +477,7 @@ fn file_uri_path(rest: &str) -> Option<PathBuf> {
         }
         None => rest,
     };
-    Some(normalized(Path::new(OsStr::from_bytes(&percent_decode(path)))))
+    Some(Location::local(normalized(Path::new(OsStr::from_bytes(&percent_decode(path))))))
 }
 
 fn percent_decode(text: &str) -> Vec<u8> {
@@ -602,14 +619,14 @@ mod tests {
     use std::ffi::OsString;
     use std::os::unix::ffi::OsStringExt;
 
-    fn awkward_items() -> Vec<PathBuf> {
+    fn awkward_items() -> Vec<Location> {
         vec![
-            PathBuf::from("/photos/plain.png"),
-            PathBuf::from("/photos/with space & <angle> 'quote' 100%.mp4"),
-            PathBuf::from("/photos/ünï çødé/日本語.webm"),
-            PathBuf::from("/photos/#hash.png"),
-            PathBuf::from("/photos/line\nbreak.png"),
-            PathBuf::from(OsString::from_vec(b"/photos/not-utf8-\xff.png".to_vec())),
+            Location::local("/photos/plain.png"),
+            Location::local("/photos/with space & <angle> 'quote' 100%.mp4"),
+            Location::local("/photos/ünï çødé/日本語.webm"),
+            Location::local("/photos/#hash.png"),
+            Location::local("/photos/line\nbreak.png"),
+            Location::local(OsString::from_vec(b"/photos/not-utf8-\xff.png".to_vec())),
         ]
     }
 
@@ -627,7 +644,7 @@ mod tests {
         let expected_durations = [Some(12.0), None, Some(125.0), None, Some(0.0), None];
         for format in [Format::M3u, Format::Pls, Format::Xspf] {
             let text = write(format, &titled_items(), &State::default());
-            let parsed = read(text.as_bytes(), Path::new("/elsewhere"));
+            let parsed = read(text.as_bytes(), &crate::vfs::Location::local("/elsewhere"));
             let expected = Parsed {
                 paths: awkward_items(),
                 titles: expected_titles.map(|title| Some(title.to_owned())).to_vec(),
@@ -647,7 +664,7 @@ mod tests {
         ] {
             for format in [Format::M3u, Format::Pls, Format::Xspf] {
                 let text = write(format, &titled_items(), &state);
-                let parsed = read(text.as_bytes(), Path::new("/"));
+                let parsed = read(text.as_bytes(), &crate::vfs::Location::local("/"));
                 assert_eq!(parsed.state, state, "{format:?}: {text}");
             }
         }
@@ -656,49 +673,49 @@ mod tests {
     #[test]
     fn an_empty_playlist_round_trips() {
         for format in [Format::M3u, Format::Pls, Format::Xspf] {
-            assert_eq!(read(write(format, &[], &State::default()).as_bytes(), Path::new("/")), Parsed::default(), "{format:?}");
+            assert_eq!(read(write(format, &[], &State::default()).as_bytes(), &crate::vfs::Location::local("/")), Parsed::default(), "{format:?}");
         }
     }
 
     #[test]
     fn an_entry_without_a_title_has_none() {
         let text = "#EXTM3U\n/a.png\n#EXTINF:-1,\n/b.png\n";
-        let parsed = read(text.as_bytes(), Path::new("/"));
+        let parsed = read(text.as_bytes(), &crate::vfs::Location::local("/"));
         assert_eq!(parsed.titles, [None, None]);
     }
 
     #[test]
     fn the_extension_names_the_format() {
-        assert_eq!(Format::from_path(Path::new("a.m3u")), Some(Format::M3u));
-        assert_eq!(Format::from_path(Path::new("a.M3U8")), Some(Format::M3u));
-        assert_eq!(Format::from_path(Path::new("a.pls")), Some(Format::Pls));
-        assert_eq!(Format::from_path(Path::new("a.xspf")), Some(Format::Xspf));
-        assert_eq!(Format::from_path(Path::new("a.txt")), None);
-        assert_eq!(Format::from_path(Path::new("m3u")), None);
+        assert_eq!(Format::from_path(&crate::vfs::Location::local("a.m3u")), Some(Format::M3u));
+        assert_eq!(Format::from_path(&crate::vfs::Location::local("a.M3U8")), Some(Format::M3u));
+        assert_eq!(Format::from_path(&crate::vfs::Location::local("a.pls")), Some(Format::Pls));
+        assert_eq!(Format::from_path(&crate::vfs::Location::local("a.xspf")), Some(Format::Xspf));
+        assert_eq!(Format::from_path(&crate::vfs::Location::local("a.txt")), None);
+        assert_eq!(Format::from_path(&crate::vfs::Location::local("m3u")), None);
     }
 
     #[test]
     fn m3u_entries_can_be_relative_or_uris_and_web_addresses_are_skipped() {
         let text = "\u{feff}#EXTM3U\r\n#EXTINF:12,Title\r\nclip.mp4\r\n\r\n../up.png\r\n./sub/x.png\r\n/abs/y.png\r\nfile:///abs/z%20z.png\r\nfile://localhost/abs/l.png\r\nfile://other/abs/r.png\r\nhttps://example.com/a.mp4\r\nodd:name.png\r\n";
-        let parsed = read(text.as_bytes(), Path::new("/lists/mine"));
+        let parsed = read(text.as_bytes(), &crate::vfs::Location::local("/lists/mine"));
         assert_eq!(
             parsed.paths,
             ["/lists/mine/clip.mp4", "/lists/up.png", "/lists/mine/sub/x.png", "/abs/y.png", "/abs/z z.png", "/abs/l.png", "/lists/mine/odd:name.png"]
-                .map(PathBuf::from)
+                .map(|text| Location::from_stored(&text))
         );
         assert_eq!(parsed.skipped, 2);
     }
 
     #[test]
     fn an_older_m3u_in_latin1_still_reads() {
-        let parsed = read(b"/photos/caf\xe9.png\n", Path::new("/"));
-        assert_eq!(parsed.paths, [PathBuf::from("/photos/café.png")]);
+        let parsed = read(b"/photos/caf\xe9.png\n", &crate::vfs::Location::local("/"));
+        assert_eq!(parsed.paths, [Location::local("/photos/café.png")]);
     }
 
     #[test]
     fn pls_entries_follow_their_numbers() {
         let text = "[Playlist]\nNumberOfEntries=3\nfile2=/b.png\nTitle2=B\nFile10=/c.png\nFile1=/a.png\nFileX=/no.png\nVersion=2\n";
-        assert_eq!(read(text.as_bytes(), Path::new("/")).paths, ["/a.png", "/b.png", "/c.png"].map(PathBuf::from));
+        assert_eq!(read(text.as_bytes(), &crate::vfs::Location::local("/")).paths, ["/a.png", "/b.png", "/c.png"].map(|text| Location::from_stored(&text)));
     }
 
     #[test]
@@ -718,8 +735,8 @@ mod tests {
   </trackList>
 </playlist>
 "#;
-        let parsed = read(text.as_bytes(), Path::new("/lists"));
-        assert_eq!(parsed.paths, ["/a b.png", "/lists/rel ative/c&d.png", "/cdata.png", "/numeric/e.png"].map(PathBuf::from));
+        let parsed = read(text.as_bytes(), &crate::vfs::Location::local("/lists"));
+        assert_eq!(parsed.paths, ["/a b.png", "/lists/rel ative/c&d.png", "/cdata.png", "/numeric/e.png"].map(|text| Location::from_stored(&text)));
         assert_eq!(parsed.skipped, 1);
     }
 

@@ -3,7 +3,6 @@
 
 use std::cell::{Cell, OnceCell, RefCell};
 use std::future::Future;
-use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use futures_channel::oneshot;
@@ -11,6 +10,7 @@ use gio::prelude::*;
 use glib::subclass::prelude::*;
 
 use super::{natural_cmp, FileEntry, FileStore, ListingChange, Watching};
+use crate::vfs::Location;
 
 /// How long a node stays followed after it stops being watched, so that one shown again soon is not read again.
 const UNWATCH_DELAY: std::time::Duration = std::time::Duration::from_secs(2);
@@ -36,7 +36,7 @@ mod imp {
 
     #[derive(Default)]
     pub struct FsNode {
-        pub(super) path: OnceCell<PathBuf>,
+        pub(super) location: OnceCell<Location>,
         pub(super) is_dir: Cell<bool>,
         pub(super) children: OnceCell<gio::ListStore>,
         pub(super) state: RefCell<LoadState>,
@@ -64,24 +64,20 @@ glib::wrapper! {
 }
 
 impl FsNode {
-    pub fn new(path: PathBuf, is_dir: bool) -> Self {
+    pub fn new(location: Location, is_dir: bool) -> Self {
         let node: Self = glib::Object::new();
         let imp = node.imp();
-        imp.path.set(path).expect("path is set once");
+        imp.location.set(location).expect("location is set once");
         imp.is_dir.set(is_dir);
         node
     }
 
-    pub fn path(&self) -> &Path {
-        self.imp().path.get().expect("path is set in new")
+    pub fn location(&self) -> &Location {
+        self.imp().location.get().expect("location is set in new")
     }
 
     pub fn name(&self) -> String {
-        let path = self.path();
-        path.file_name()
-            .unwrap_or(path.as_os_str())
-            .to_string_lossy()
-            .into_owned()
+        self.location().name()
     }
 
     /// Dot-prefixed entries are hidden; the tree filters them unless the toggle is on.
@@ -110,7 +106,7 @@ impl FsNode {
         imp.checking.set(true);
         let node = self.clone();
         glib::spawn_future_local(async move {
-            let found = check_subdirs(node.path().to_path_buf()).await;
+            let found = check_subdirs(node.location().clone()).await;
             node.imp().subdirs.set(Some(found));
             on_done();
         });
@@ -128,11 +124,11 @@ impl FsNode {
             .clone()
     }
 
-    pub fn child_with_path(&self, path: &Path) -> Option<FsNode> {
+    pub fn child_at(&self, location: &Location) -> Option<FsNode> {
         let store = self.children();
         (0..store.n_items())
             .filter_map(|i| store.item(i)?.downcast::<FsNode>().ok())
-            .find(|node| node.path() == path)
+            .find(|node| node.location() == location)
     }
 
     /// Starts loading children in the background, if not already started. A folder already loaded is listed again,
@@ -140,7 +136,7 @@ impl FsNode {
     pub fn start_loading(&self) {
         if matches!(*self.imp().state.borrow(), LoadState::Loaded) {
             *self.imp().state.borrow_mut() = LoadState::Loading(Vec::new());
-            FileStore::shared().discard_idle(self.path());
+            FileStore::shared().discard_idle(self.location());
             load(self.clone());
             return;
         }
@@ -230,7 +226,7 @@ impl FsNode {
             return;
         }
         let node = self.downgrade();
-        let watching = FileStore::shared().watch(self.path(), move |change| {
+        let watching = FileStore::shared().watch(self.location(), move |change| {
             if let Some(node) = node.upgrade() {
                 node.apply_change(change);
             }
@@ -276,13 +272,13 @@ impl FsNode {
     /// and takes the place of one that was.
     fn put_child(&self, children: &gio::ListStore, entry: &FileEntry) {
         if !entry.is_dir() {
-            remove_child(children, entry.path());
+            remove_child(children, entry.location());
             return;
         }
-        if self.child_with_path(entry.path()).is_some() {
+        if self.child_at(entry.location()).is_some() {
             return;
         }
-        let node = FsNode::new(entry.path().to_path_buf(), true);
+        let node = FsNode::new(entry.location().clone(), true);
         let name = node.name();
         let position = (0..children.n_items())
             .find(|&position| {
@@ -294,9 +290,9 @@ impl FsNode {
 }
 
 /// Takes the child at `path` out of `children`, if there is one.
-fn remove_child(children: &gio::ListStore, path: &Path) {
+fn remove_child(children: &gio::ListStore, location: &Location) {
     let position = (0..children.n_items())
-        .find(|&position| children.item(position).and_downcast::<FsNode>().is_some_and(|node| node.path() == path));
+        .find(|&position| children.item(position).and_downcast::<FsNode>().is_some_and(|node| node.location() == location));
     if let Some(position) = position {
         children.remove(position);
     }
@@ -326,27 +322,27 @@ fn load(node: FsNode) {
         let node = node.clone();
         move |result: Result<(), String>| {
             if let Err(err) = result {
-                eprintln!("rsimgv: failed to read {}: {err}", node.path().display());
+                eprintln!("rsimgv: failed to read {}: {err}", node.location().display());
             }
             // The tree shows directories only; files are dropped here.
             let mut entries = std::mem::take(&mut *found.borrow_mut());
             entries.sort_by(|a, b| natural_cmp(&a.name(), &b.name()));
             let listed: Vec<FsNode> = entries
                 .iter()
-                .map(|entry| node.child_with_path(entry.path()).unwrap_or_else(|| FsNode::new(entry.path().to_path_buf(), true)))
+                .map(|entry| node.child_at(entry.location()).unwrap_or_else(|| FsNode::new(entry.location().clone(), true)))
                 .collect();
             sync_children(&node.children(), &listed);
             node.finish_loading();
         }
     };
     // The reading is not cancelled: the tree keeps the children it asked for.
-    FileStore::shared().read(node.path(), on_batch, on_done);
+    FileStore::shared().read(node.location(), on_batch, on_done);
 }
 
 /// Reads entries through the shared store until the first visible subdirectory turns up. Hidden
 /// subdirectories are remembered but do not stop the read, so a directory with only hidden
 /// subdirectories is read to the end.
-async fn check_subdirs(dir: PathBuf) -> Subdirs {
+async fn check_subdirs(dir: Location) -> Subdirs {
     let found = Rc::new(Cell::new(Subdirs::default()));
     let (tx, rx) = oneshot::channel::<()>();
     let tx = Rc::new(RefCell::new(Some(tx)));
@@ -407,7 +403,7 @@ mod sync_tests {
 
     #[test]
     fn a_listing_keeps_the_nodes_that_remain_and_takes_the_new_ones_in_order() {
-        let node = |name: &str| FsNode::new(PathBuf::from(format!("/root/{name}")), true);
+        let node = |name: &str| FsNode::new(Location::local(format!("/root/{name}")), true);
         let (a, b, c) = (node("a"), node("b"), node("c"));
         let store = gio::ListStore::new::<FsNode>();
         store.splice(0, 0, &[a.clone(), b.clone(), c.clone()]);
@@ -416,7 +412,7 @@ mod sync_tests {
         sync_children(&store, &[a.clone(), d.clone(), c.clone()]);
 
         let names: Vec<String> = (0..store.n_items())
-            .map(|position| store.item(position).and_downcast::<FsNode>().unwrap().path().display().to_string())
+            .map(|position| store.item(position).and_downcast::<FsNode>().unwrap().location().display())
             .collect();
         assert_eq!(names, ["/root/a", "/root/d", "/root/c"]);
         assert!(store.item(0).as_ref() == Some(a.upcast_ref::<glib::Object>()), "a is the same node");
@@ -427,6 +423,7 @@ mod sync_tests {
 #[cfg(test)]
 mod watch_tests {
     use super::*;
+    use std::path::{Path, PathBuf};
 
     fn folder(name: &str, subfolders: &[&str]) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("rsimgv-node-{}-{name}", std::process::id()));
@@ -455,7 +452,7 @@ mod watch_tests {
 
     /// A node loaded and watched.
     fn watched_node(ctx: &glib::MainContext, dir: &Path) -> FsNode {
-        let node = FsNode::new(dir.to_path_buf(), true);
+        let node = FsNode::new(Location::local(dir), true);
         let loaded = Rc::new(Cell::new(false));
         node.start_loading();
         glib::spawn_future_local({

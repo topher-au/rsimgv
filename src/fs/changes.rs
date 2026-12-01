@@ -4,24 +4,8 @@
 
 use std::cell::RefCell;
 use std::collections::VecDeque;
-use std::path::{Path, PathBuf};
 
-use gtk::gio::FileMonitorEvent;
-
-/// What happened to a file.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Change {
-    /// A file appeared.
-    Added(PathBuf),
-    /// A file's contents or attributes changed.
-    Changed(PathBuf),
-    /// A file is gone.
-    Removed(PathBuf),
-    /// A file was moved or renamed.
-    Moved { from: PathBuf, to: PathBuf },
-    /// The place a path is on was unmounted, so it and everything under it is gone.
-    Unmounted(PathBuf),
-}
+use crate::vfs::Change;
 
 /// The kinds of change that are handled together: an unmount is a removal that is told why.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -32,40 +16,12 @@ enum Kind {
     Removed,
 }
 
-impl Change {
-    fn kind(&self) -> Kind {
-        match self {
-            Change::Added(_) => Kind::Added,
-            Change::Changed(_) => Kind::Changed,
-            Change::Moved { .. } => Kind::Moved,
-            Change::Removed(_) | Change::Unmounted(_) => Kind::Removed,
-        }
-    }
-
-    /// The change that a monitor's `event` on `child` is, if it is one. `other` is the second file of a move.
-    pub fn from_event(event: FileMonitorEvent, child: &Path, other: Option<&Path>) -> Option<Change> {
-        let child = child.to_path_buf();
-        match event {
-            FileMonitorEvent::AttributeChanged | FileMonitorEvent::ChangesDoneHint => Some(Change::Changed(child)),
-            FileMonitorEvent::Created => Some(Change::Added(child)),
-            FileMonitorEvent::Deleted => Some(Change::Removed(child)),
-            FileMonitorEvent::Unmounted => Some(Change::Unmounted(child)),
-            // A move from outside the watched folder has no source to name, so it is an addition.
-            FileMonitorEvent::MovedIn => Some(match other {
-                Some(from) => Change::Moved { from: from.to_path_buf(), to: child },
-                None => Change::Added(child),
-            }),
-            FileMonitorEvent::MovedOut => Some(match other {
-                Some(to) => Change::Moved { from: child, to: to.to_path_buf() },
-                None => Change::Removed(child),
-            }),
-            FileMonitorEvent::Renamed => Some(match other {
-                Some(to) => Change::Moved { from: child, to: to.to_path_buf() },
-                None => Change::Removed(child),
-            }),
-            // `Changed` is a write in progress: `ChangesDoneHint` tells when it is over.
-            _ => None,
-        }
+fn kind(change: &Change) -> Kind {
+    match change {
+        Change::Added(_) => Kind::Added,
+        Change::Changed(_) => Kind::Changed,
+        Change::Moved { .. } => Kind::Moved,
+        Change::Removed(_) | Change::Unmounted(_) => Kind::Removed,
     }
 }
 
@@ -88,7 +44,7 @@ pub fn batches(changes: Vec<Change>) -> Vec<Vec<Change>> {
     let mut runs: Vec<Vec<Change>> = Vec::new();
     for change in changes {
         match runs.last_mut() {
-            Some(run) if run[0].kind() == change.kind() => run.push(change),
+            Some(run) if kind(&run[0]) == kind(&change) => run.push(change),
             _ => runs.push(vec![change]),
         }
     }
@@ -98,13 +54,14 @@ pub fn batches(changes: Vec<Change>) -> Vec<Vec<Change>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::vfs::Location;
 
     fn added(name: &str) -> Change {
-        Change::Added(PathBuf::from(name))
+        Change::Added(Location::local(name))
     }
 
     fn removed(name: &str) -> Change {
-        Change::Removed(PathBuf::from(name))
+        Change::Removed(Location::local(name))
     }
 
     #[test]
@@ -113,17 +70,17 @@ mod tests {
             added("/a"),
             added("/b"),
             removed("/a"),
-            Change::Unmounted(PathBuf::from("/m")),
+            Change::Unmounted(Location::local("/m")),
             added("/c"),
-            Change::Changed(PathBuf::from("/c")),
+            Change::Changed(Location::local("/c")),
         ]);
         assert_eq!(
             runs,
             vec![
                 vec![added("/a"), added("/b")],
-                vec![removed("/a"), Change::Unmounted(PathBuf::from("/m"))],
+                vec![removed("/a"), Change::Unmounted(Location::local("/m"))],
                 vec![added("/c")],
-                vec![Change::Changed(PathBuf::from("/c"))],
+                vec![Change::Changed(Location::local("/c"))],
             ]
         );
     }
@@ -142,27 +99,4 @@ mod tests {
         assert!(take_all().is_empty());
     }
 
-    #[test]
-    fn events_become_changes() {
-        let (a, b) = (Path::new("/d/a"), Path::new("/d/b"));
-        assert_eq!(Change::from_event(FileMonitorEvent::Created, a, None), Some(added("/d/a")));
-        assert_eq!(Change::from_event(FileMonitorEvent::Deleted, a, None), Some(removed("/d/a")));
-        assert_eq!(Change::from_event(FileMonitorEvent::ChangesDoneHint, a, None), Some(Change::Changed(a.into())));
-        assert_eq!(Change::from_event(FileMonitorEvent::Changed, a, None), None);
-        assert_eq!(
-            Change::from_event(FileMonitorEvent::Renamed, a, Some(b)),
-            Some(Change::Moved { from: a.into(), to: b.into() })
-        );
-        assert_eq!(
-            Change::from_event(FileMonitorEvent::MovedIn, b, Some(a)),
-            Some(Change::Moved { from: a.into(), to: b.into() })
-        );
-        assert_eq!(Change::from_event(FileMonitorEvent::MovedIn, b, None), Some(added("/d/b")));
-        assert_eq!(Change::from_event(FileMonitorEvent::MovedOut, a, None), Some(removed("/d/a")));
-        assert_eq!(
-            Change::from_event(FileMonitorEvent::MovedOut, a, Some(b)),
-            Some(Change::Moved { from: a.into(), to: b.into() })
-        );
-        assert_eq!(Change::from_event(FileMonitorEvent::Unmounted, a, None), Some(Change::Unmounted(a.into())));
-    }
 }

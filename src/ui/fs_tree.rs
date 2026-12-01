@@ -1,6 +1,5 @@
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use gtk::prelude::*;
@@ -12,6 +11,7 @@ use gtk::graphene;
 use std::sync::LazyLock;
 
 use crate::fs::FsNode;
+use crate::vfs::Location;
 
 const HIDDEN_CLASS: &str = "rsimgv-hidden-dir";
 /// The root a tree returns to when it is asked to show a folder outside its own.
@@ -19,20 +19,20 @@ const FILESYSTEM_ROOT: &str = "/";
 /// What a tree shows: its root, the folders expanded in it, the selected folder, and the scroll position.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct TreeSnapshot {
-    pub expanded: Vec<PathBuf>,
-    pub selected: Option<PathBuf>,
+    pub expanded: Vec<Location>,
+    pub selected: Option<Location>,
     /// The saved scroll position, or `None` for a tree that has never been shown, which is framed on its selection.
     pub scroll: Option<f64>,
     /// The tree's root, or `None` for a tree that has never been shown, which keeps the root it finds if it can.
-    pub root: Option<PathBuf>,
+    pub root: Option<Location>,
 }
 
 impl TreeSnapshot {
     /// A tree with the folder at `path` selected and every folder above it expanded, so it is visible.
-    pub fn revealing(path: &Path) -> Self {
+    pub fn revealing(path: &Location) -> Self {
         Self {
-            expanded: path.ancestors().skip(1).map(Path::to_path_buf).collect(),
-            selected: Some(path.to_path_buf()),
+            expanded: path.ancestors().skip(1).collect(),
+            selected: Some(path.clone()),
             scroll: None,
             root: None,
         }
@@ -117,7 +117,7 @@ mod imp {
         #[property(get, set)]
         monitoring: RefCell<String>,
         /// The folders told to follow changes, by path, so that they can be told to stop.
-        pub(super) watched: RefCell<HashMap<PathBuf, FsNode>>,
+        pub(super) watched: RefCell<HashMap<Location, FsNode>>,
         /// Whether a pass over the rows to decide which folders follow changes is waiting for the main loop.
         pub(super) sweep_scheduled: Cell<bool>,
     }
@@ -253,7 +253,7 @@ mod imp {
                     else {
                         return;
                     };
-                    let path = node.path().to_string_lossy().into_owned();
+                    let path = node.location().to_stored();
                     tree.emit_by_name::<()>("open-in-new-tab-requested", &[&path]);
                 });
                 expander.add_controller(middle);
@@ -297,8 +297,13 @@ impl FsTree {
 
     /// Shows `path` as the header, with its subdirectories as the top-level rows.
     /// Entries load in the background.
-    pub fn set_root_path(&self, path: &Path) -> anyhow::Result<()> {
-        anyhow::ensure!(path.is_dir(), "{} is not a directory", path.display());
+    pub fn set_root_path(&self, path: &Location) -> anyhow::Result<()> {
+        let known = crate::fs::known_dir(path);
+        anyhow::ensure!(
+            known == Some(true) || (known.is_none() && !path.is_local()),
+            "{} is not a directory",
+            path.display()
+        );
         let imp = self.imp();
 
         let show_hidden = imp.show_hidden.clone();
@@ -306,7 +311,7 @@ impl FsTree {
             show_hidden.get() || obj.downcast_ref::<FsNode>().is_none_or(|node| !node.is_hidden())
         });
 
-        let root = FsNode::new(path.to_path_buf(), true);
+        let root = FsNode::new(path.clone(), true);
         let store = gio::ListStore::new::<FsNode>();
         store.append(&root);
 
@@ -340,7 +345,7 @@ impl FsTree {
                 .selected_item()
                 .and_then(|item| item.downcast::<gtk::TreeListRow>().ok())
                 .and_then(|row| node_of(&row))
-                .map(|node| node.path().to_string_lossy().into_owned());
+                .map(|node| node.location().to_stored());
             if let Some(path) = path {
                 tree.emit_by_name::<()>("location-selected", &[&path]);
             }
@@ -396,12 +401,12 @@ impl FsTree {
     fn sweep_watches(&self) {
         let imp = self.imp();
         let mode = Monitoring::from_name(&self.monitoring());
-        let mut wanted: HashMap<PathBuf, FsNode> = HashMap::new();
+        let mut wanted: HashMap<Location, FsNode> = HashMap::new();
         if let (Monitoring::Expanded | Monitoring::Visible, Some(model)) = (mode, imp.tree_model.borrow().as_ref()) {
             for row in (0..model.n_items()).filter_map(|index| model.item(index).and_downcast::<gtk::TreeListRow>()) {
                 let Some(node) = node_of(&row).filter(FsNode::is_dir) else { continue };
                 if mode == Monitoring::Visible || row.is_expanded() {
-                    wanted.insert(node.path().to_path_buf(), node);
+                    wanted.insert(node.location().clone(), node);
                 }
             }
         }
@@ -427,8 +432,8 @@ impl FsTree {
     }
 
     /// The directory the tree is rooted at.
-    pub fn root_path(&self) -> Option<PathBuf> {
-        self.imp().root.borrow().as_ref().map(|root| root.path().to_path_buf())
+    pub fn root_path(&self) -> Option<Location> {
+        self.imp().root.borrow().as_ref().map(|root| root.location().clone())
     }
 
     /// Calls `callback(tree)` whenever the tree gets a new root.
@@ -450,25 +455,25 @@ impl FsTree {
     /// Calls `callback(tree, path)` when the user selects a row, with that row's absolute path.
     pub fn connect_location_selected<F>(&self, callback: F) -> glib::SignalHandlerId
     where
-        F: Fn(&Self, &Path) + 'static,
+        F: Fn(&Self, &Location) + 'static,
     {
         self.connect_local("location-selected", false, move |values| {
             let tree = values[0].get::<FsTree>().expect("tree argument");
             let path = values[1].get::<String>().expect("path argument");
-            callback(&tree, Path::new(&path));
+            callback(&tree, &Location::from_stored(&path));
             None
         })
     }
 
     /// Selects the row for `path` if it is visible, as a user selection does: the view does not scroll.
     /// Returns whether it was found.
-    pub fn select_path(&self, path: &Path) -> bool {
+    pub fn select_path(&self, path: &Location) -> bool {
         self.select_row(path, false)
     }
 
     /// Selects the row for `path`. With `frame`, the view also scrolls to show the row, its parent,
     /// and as many of its children as fit (used when the selection follows a change of path).
-    fn select_row(&self, path: &Path, frame: bool) -> bool {
+    fn select_row(&self, path: &Location, frame: bool) -> bool {
         let imp = self.imp();
         let (Some(model), Some(selection)) = (imp.tree_model.borrow().clone(), imp.selection.borrow().clone())
         else {
@@ -478,14 +483,14 @@ impl FsTree {
             model
                 .row(position)
                 .and_then(|row| node_of(&row))
-                .is_some_and(|node| node.path() == path)
+                .is_some_and(|node| node.location() == path)
         });
         match found {
             Some(position) => {
                 selection.set_selected(position);
                 if frame {
                     imp.list_view.scroll_to(position, gtk::ListScrollFlags::NONE, None);
-                    self.frame_selection_after_layout(model, position, path.to_path_buf());
+                    self.frame_selection_after_layout(model, position, path.clone());
                 }
                 true
             }
@@ -512,12 +517,12 @@ impl FsTree {
     /// Calls `callback(tree, path)` when a folder is middle-clicked, with its absolute path.
     pub fn connect_open_in_new_tab_requested<F>(&self, callback: F) -> glib::SignalHandlerId
     where
-        F: Fn(&Self, &Path) + 'static,
+        F: Fn(&Self, &Location) + 'static,
     {
         self.connect_local("open-in-new-tab-requested", false, move |values| {
             let tree = values[0].get::<FsTree>().expect("tree argument");
             let path = values[1].get::<String>().expect("path argument");
-            callback(&tree, Path::new(&path));
+            callback(&tree, &Location::from_stored(&path));
             None
         })
     }
@@ -542,33 +547,24 @@ impl FsTree {
 
     /// Expands every directory from the root down to `path`, loading each level asynchronously.
     /// With `collapse_others`, expanded rows outside that chain are collapsed first.
-    pub fn expand_to_path(&self, path: &Path, collapse_others: bool) {
+    pub fn expand_to_path(&self, path: &Location, collapse_others: bool) {
         self.expand_chain_to(path, collapse_others, true);
     }
 
     /// Expands to `path`'s parents only, without expanding `path` itself, and without selecting or
     /// scrolling: the user has already selected the folder in the tree.
-    pub fn reveal_path_selecting_only(&self, path: &Path) {
+    pub fn reveal_path_selecting_only(&self, path: &Location) {
         self.expand_chain_to(path, self.collapse_on_navigate(), false);
     }
 
-    fn expand_chain_to(&self, path: &Path, collapse_others: bool, expand_target: bool) {
+    fn expand_chain_to(&self, path: &Location, collapse_others: bool, expand_target: bool) {
         let imp = self.imp();
         let (Some(model), Some(root)) = (imp.tree_model.borrow().clone(), imp.root.borrow().clone())
         else {
             return;
         };
-        if !path.is_absolute() || !path.starts_with(root.path()) {
-            return;
-        }
-
         // Ancestors from the root down to `path`, inclusive.
-        let mut chain: Vec<PathBuf> = path
-            .ancestors()
-            .take_while(|p| p.starts_with(root.path()))
-            .map(Path::to_path_buf)
-            .collect();
-        chain.reverse();
+        let Some(chain) = chain_to(root.location(), path) else { return };
 
         if collapse_others {
             collapse_except(&model, &chain);
@@ -576,7 +572,7 @@ impl FsTree {
         let generation = imp.reveal_generation.get() + 1;
         imp.reveal_generation.set(generation);
         let tree = self.clone();
-        let target = path.to_path_buf();
+        let target = path.clone();
         glib::spawn_future_local(async move {
             expand_chain(model, root, chain, expand_target).await;
             // A later navigation has taken over; its reveal will select its own folder. A selection
@@ -596,7 +592,7 @@ impl FsTree {
                 .filter(|row| row.is_expanded())
                 .filter_map(|row| node_of(&row))
                 .filter(|node| node.is_dir())
-                .map(|node| node.path().to_path_buf())
+                .map(|node| node.location().clone())
                 .collect(),
             None => Vec::new(),
         };
@@ -612,14 +608,14 @@ impl FsTree {
     /// selects the saved folder once its row has loaded, then restores the saved scroll position.
     pub fn restore(&self, snapshot: TreeSnapshot) {
         let imp = self.imp();
-        if let Some(root) = snapshot.root.as_deref().filter(|&root| self.root_path().as_deref() != Some(root)) {
+        if let Some(root) = snapshot.root.as_ref().filter(|&root| self.root_path().as_ref() != Some(root)) {
             if let Err(err) = self.set_root_path(root) {
                 eprintln!("rsimgv: {err:#}");
             }
         }
         if let Some(model) = imp.tree_model.borrow().clone() {
             if let Some(root) = model.row(0).and_then(|row| node_of(&row)) {
-                collapse_except(&model, &[root.path().to_path_buf()]);
+                collapse_except(&model, &[root.location().clone()]);
             }
         }
         for path in &snapshot.expanded {
@@ -645,30 +641,22 @@ impl FsTree {
     }
 
     /// Expands to `path` and loads it, without selecting it or scrolling.
-    fn expand_path_quietly(&self, path: &Path) {
+    fn expand_path_quietly(&self, path: &Location) {
         let imp = self.imp();
         let (Some(model), Some(root)) = (imp.tree_model.borrow().clone(), imp.root.borrow().clone()) else {
             return;
         };
-        if !path.is_absolute() || !path.starts_with(root.path()) {
-            return;
-        }
-        let mut chain: Vec<PathBuf> = path
-            .ancestors()
-            .take_while(|p| p.starts_with(root.path()))
-            .map(Path::to_path_buf)
-            .collect();
-        chain.reverse();
+        let Some(chain) = chain_to(root.location(), path) else { return };
         glib::spawn_future_local(expand_chain(model, root, chain, true));
     }
 
     /// Shows `path` in the tree: expands to it, selects it and scrolls it into view. Other folders
     /// are collapsed only if `collapse-on-navigate` is set. A folder outside the tree's root sends
-    /// the tree back to the filesystem root.
-    pub fn reveal_path(&self, path: &Path) {
-        let outside = self.root_path().is_some_and(|root| path.is_absolute() && !path.starts_with(root));
+    /// the tree back to the root of the filesystem or container the folder is in.
+    pub fn reveal_path(&self, path: &Location) {
+        let outside = self.root_path().is_some_and(|root| chain_to(&root, path).is_none());
         if outside {
-            if let Err(err) = self.set_root_path(Path::new(FILESYSTEM_ROOT)) {
+            if let Err(err) = self.set_root_path(&tree_root_of(path)) {
                 eprintln!("rsimgv: {err:#}");
             }
         }
@@ -676,13 +664,13 @@ impl FsTree {
     }
 
     /// The path of the selected row, if any.
-    pub fn selected_path(&self) -> Option<PathBuf> {
+    pub fn selected_path(&self) -> Option<Location> {
         let selection = self.imp().selection.borrow().clone()?;
         selection
             .selected_item()
             .and_then(|item| item.downcast::<gtk::TreeListRow>().ok())
             .and_then(|row| node_of(&row))
-            .map(|node| node.path().to_path_buf())
+            .map(|node| node.location().clone())
     }
 
     /// Moves the keyboard focus to the tree's rows. Returns whether it took it.
@@ -740,7 +728,7 @@ impl FsTree {
     }
 
     /// Whether the row for `path` is expanded. False if it is not visible.
-    pub fn is_expanded(&self, path: &Path) -> bool {
+    pub fn is_expanded(&self, path: &Location) -> bool {
         let model = self.imp().tree_model.borrow().clone();
         model
             .and_then(|model| find_row(&model, path))
@@ -760,7 +748,7 @@ impl FsTree {
         };
         let Some(node) = node_of(&row) else { return };
         if arrow_visible(self, &node) {
-            let anchor = capture_row_anchor(&self.imp().list_view, node.path());
+            let anchor = capture_row_anchor(&self.imp().list_view, node.location());
             row.set_expanded(!row.is_expanded());
             if let Some(anchor) = anchor {
                 self.restore_after_layout(anchor);
@@ -769,7 +757,7 @@ impl FsTree {
     }
 
     /// Remembers where the row at `path` is, when an arrow press begins.
-    fn capture_toggle_anchor(&self, path: &Path) {
+    fn capture_toggle_anchor(&self, path: &Location) {
         let anchor = capture_row_anchor(&self.imp().list_view, path);
         self.imp().pending_anchor.replace(anchor);
     }
@@ -817,7 +805,7 @@ impl FsTree {
     }
 
     /// Two frames after a selection, once the list has laid it out, frames the selection.
-    fn frame_selection_after_layout(&self, model: gtk::TreeListModel, position: u32, path: PathBuf) {
+    fn frame_selection_after_layout(&self, model: gtk::TreeListModel, position: u32, path: Location) {
         let imp = self.imp();
         let list_view = (*imp.list_view).clone();
         let scroller = (*imp.scroller).clone();
@@ -857,7 +845,7 @@ impl FsTree {
 
 /// Whether `node` is the root directory, which is the tree's first row.
 fn is_root(tree: &FsTree, node: &FsNode) -> bool {
-    tree.imp().root.borrow().as_ref().is_some_and(|root| root.path() == node.path())
+    tree.imp().root.borrow().as_ref().is_some_and(|root| root.location() == node.location())
 }
 
 /// Whether a row shows its expander arrow: only for directories that have children to show, and
@@ -876,7 +864,7 @@ fn style_row(tree: &FsTree, expander: &gtk::TreeExpander, depth: u32, node: &FsN
     // The custom indent replaces GTK's per-depth indent, which would also indent the root's children.
     expander.set_indent_for_depth(false);
     expander.set_margin_start(row_indent(depth));
-    expander.set_tooltip_text(Some(&node.path().to_string_lossy()));
+    expander.set_tooltip_text(Some(&node.location().display()));
     // A pinned root drops the arrow column entirely; other rows keep it so labels stay aligned.
     let root = is_root(tree, node);
     expander.set_indent_for_icon(!(root && !tree.root_collapsible()));
@@ -887,7 +875,7 @@ fn style_row(tree: &FsTree, expander: &gtk::TreeExpander, depth: u32, node: &FsN
             content.last_child().and_downcast::<gtk::Label>(),
         ) {
             let friendly = match tree.root_display() {
-                RootDisplay::Friendly if root => friendly_root(node.path()),
+                RootDisplay::Friendly if root => friendly_root(node.location()),
                 _ => None,
             };
             match friendly {
@@ -911,12 +899,12 @@ fn style_row(tree: &FsTree, expander: &gtk::TreeExpander, depth: u32, node: &FsN
 }
 
 /// Friendly label and icon for the home directory and `/`; `None` for anything else.
-fn friendly_root(path: &Path) -> Option<(&'static str, String)> {
-    if path == glib::home_dir().as_path() {
+fn friendly_root(path: &Location) -> Option<(&'static str, String)> {
+    if *path == Location::local(glib::home_dir()) {
         let user = glib::user_name().to_string_lossy().into_owned();
         return Some(("user-home-symbolic", user));
     }
-    if path == Path::new("/") {
+    if *path == Location::local(FILESYSTEM_ROOT) {
         let os = glib::os_info("PRETTY_NAME")?;
         return Some(("drive-harddisk-symbolic", os.to_string()));
     }
@@ -924,25 +912,55 @@ fn friendly_root(path: &Path) -> Option<(&'static str, String)> {
 }
 
 /// The tree that contains `widget`, and the path of the row `widget` shows.
-fn tree_and_path(widget: &impl IsA<gtk::Widget>) -> Option<(FsTree, PathBuf)> {
+fn tree_and_path(widget: &impl IsA<gtk::Widget>) -> Option<(FsTree, Location)> {
     let tree = widget.ancestor(FsTree::static_type()).and_downcast::<FsTree>()?;
     let expander = widget.as_ref().downcast_ref::<gtk::TreeExpander>()?;
-    let path = expander.list_row().and_then(|row| node_of(&row))?.path().to_path_buf();
+    let path = expander.list_row().and_then(|row| node_of(&row))?.location().clone();
     Some((tree, path))
+}
+
+/// The folders from `root` down to `path`, both included, if `path` is in the tree under `root`. What is inside a
+/// container is not in the tree of the folder the container is in, since the tree lists only folders.
+fn chain_to(root: &Location, path: &Location) -> Option<Vec<Location>> {
+    let mut chain = Vec::new();
+    for at in path.ancestors() {
+        let found = at == *root;
+        let leaves_container = at.split_container().is_some_and(|(_, inner)| inner.is_empty());
+        chain.push(at);
+        if found {
+            chain.reverse();
+            return Some(chain);
+        }
+        if leaves_container {
+            break;
+        }
+    }
+    None
+}
+
+/// Where a tree that has to show `path` is rooted: the filesystem root for a local path, and otherwise the root of the
+/// container or filesystem `path` is in.
+fn tree_root_of(path: &Location) -> Location {
+    if path.is_local() {
+        return Location::local(FILESYSTEM_ROOT);
+    }
+    path.ancestors()
+        .find(|at| at.split_container().is_some_and(|(_, inner)| inner.is_empty()) || at.parent().is_none())
+        .unwrap_or_else(|| path.clone())
 }
 
 fn node_of(row: &gtk::TreeListRow) -> Option<FsNode> {
     row.item()?.downcast().ok()
 }
 
-fn find_row(model: &gtk::TreeListModel, path: &Path) -> Option<gtk::TreeListRow> {
+fn find_row(model: &gtk::TreeListModel, path: &Location) -> Option<gtk::TreeListRow> {
     (0..model.n_items())
         .filter_map(|i| model.row(i))
-        .find(|row| node_of(row).is_some_and(|node| node.path() == path))
+        .find(|row| node_of(row).is_some_and(|node| node.location() == path))
 }
 
 fn expand_row(model: &gtk::TreeListModel, node: &FsNode) {
-    if let Some(row) = find_row(model, node.path()) {
+    if let Some(row) = find_row(model, node.location()) {
         row.set_expanded(true);
     }
 }
@@ -950,12 +968,12 @@ fn expand_row(model: &gtk::TreeListModel, node: &FsNode) {
 /// Walks down the chain, waiting for each directory to load before expanding it. The last entry
 /// is the target, which is expanded only if `expand_target` is set.
 /// The root is the first row, so it is expanded like any other directory on the way down.
-async fn expand_chain(model: gtk::TreeListModel, root: FsNode, chain: Vec<PathBuf>, expand_target: bool) {
+async fn expand_chain(model: gtk::TreeListModel, root: FsNode, chain: Vec<Location>, expand_target: bool) {
     let mut node = root;
     for next in chain.into_iter().skip(1) {
         node.loaded().await;
         expand_row(&model, &node);
-        let Some(child) = node.child_with_path(&next) else {
+        let Some(child) = node.child_at(&next) else {
             return;
         };
         node = child;
@@ -968,13 +986,13 @@ async fn expand_chain(model: gtk::TreeListModel, root: FsNode, chain: Vec<PathBu
 
 /// Collapses expanded rows not on `keep`. Walks bottom-up so that row
 /// indices above the current one stay valid after each collapse.
-fn collapse_except(model: &gtk::TreeListModel, keep: &[PathBuf]) {
+fn collapse_except(model: &gtk::TreeListModel, keep: &[Location]) {
     for i in (0..model.n_items()).rev() {
         let Some(row) = model.row(i) else { continue };
         if !row.is_expanded() {
             continue;
         }
-        let kept = node_of(&row).is_some_and(|node| keep.iter().any(|p| p == node.path()));
+        let kept = node_of(&row).is_some_and(|node| keep.iter().any(|p| p == node.location()));
         if !kept {
             row.set_expanded(false);
         }
@@ -989,7 +1007,7 @@ fn frame_selection(
     scroller: &gtk::ScrolledWindow,
     model: &gtk::TreeListModel,
     position: u32,
-    path: &Path,
+    path: &Location,
 ) {
     let Some(selected) = model.row(position) else {
         return;
@@ -1026,7 +1044,7 @@ fn frame_selection(
 fn rendered_geometry(
     list_view: &gtk::ListView,
     scroller: &gtk::ScrolledWindow,
-    path: &Path,
+    path: &Location,
 ) -> Option<(f64, f64)> {
     let mut child = list_view.first_child();
     while let Some(widget) = child {
@@ -1037,7 +1055,7 @@ fn rendered_geometry(
         let Some(node) = expander.list_row().and_then(|row| node_of(&row)) else {
             continue;
         };
-        if node.path() == path {
+        if node.location() == path {
             let bounds = widget.compute_bounds(scroller)?;
             return Some((f64::from(bounds.y()), f64::from(bounds.height())));
         }
@@ -1046,11 +1064,11 @@ fn rendered_geometry(
 }
 
 /// Where the rendered row for `path` sits, with every rendered row's position for the restore.
-fn capture_row_anchor(list_view: &gtk::ListView, path: &Path) -> Option<Anchor> {
+fn capture_row_anchor(list_view: &gtk::ListView, path: &Location) -> Option<Anchor> {
     let rows = visible_rows(list_view);
     let y = rows.iter().find(|(row_path, _)| row_path == path)?.1;
     Some(Anchor {
-        path: path.to_path_buf(),
+        path: path.clone(),
         y,
         rows: rows.into_iter().collect(),
     })
@@ -1058,14 +1076,14 @@ fn capture_row_anchor(list_view: &gtk::ListView, path: &Path) -> Option<Anchor> 
 
 /// The row nearest the top edge of the list, plus where every rendered row sits.
 struct Anchor {
-    path: PathBuf,
+    path: Location,
     y: f64,
-    rows: HashMap<PathBuf, f64>,
+    rows: HashMap<Location, f64>,
 }
 
 /// Rendered rows and their vertical position within the visible area. Positions are measured
 /// against the scroller, not the list, so a scroll that the layout clamps shows up as a move.
-fn visible_rows(list_view: &gtk::ListView) -> Vec<(PathBuf, f64)> {
+fn visible_rows(list_view: &gtk::ListView) -> Vec<(Location, f64)> {
     let Some(scroller) = list_view.parent() else {
         return Vec::new();
     };
@@ -1082,7 +1100,7 @@ fn visible_rows(list_view: &gtk::ListView) -> Vec<(PathBuf, f64)> {
         let Some(bounds) = widget.compute_bounds(&scroller) else {
             continue;
         };
-        rows.push((node.path().to_path_buf(), f64::from(bounds.y())));
+        rows.push((node.location().clone(), f64::from(bounds.y())));
     }
     rows
 }
@@ -1105,13 +1123,13 @@ fn capture_anchor(list_view: &gtk::ListView) -> Option<Anchor> {
 
 /// Scrolls so the anchor (or its nearest surviving ancestor) sits where it did before.
 fn restore_anchor(list_view: &gtk::ListView, scroller: &gtk::ScrolledWindow, anchor: &Anchor) {
-    let now: HashMap<PathBuf, f64> = visible_rows(list_view).into_iter().collect();
+    let now: HashMap<Location, f64> = visible_rows(list_view).into_iter().collect();
     for candidate in anchor.path.ancestors() {
-        let Some(&new_y) = now.get(candidate) else {
+        let Some(&new_y) = now.get(&candidate) else {
             continue;
         };
         // An ancestor that was not rendered before takes the anchor's old position.
-        let old_y = anchor.rows.get(candidate).copied().unwrap_or(anchor.y);
+        let old_y = anchor.rows.get(&candidate).copied().unwrap_or(anchor.y);
         let adjustment = scroller.vadjustment();
         adjustment.set_value(adjustment.value() + (new_y - old_y));
         return;
@@ -1126,6 +1144,7 @@ pub(crate) mod tests {
     use gtk::gio;
 
     use super::*;
+    use std::path::{Path, PathBuf};
 
     pub(crate) fn init_gtk() {
         static INIT: std::sync::Once = std::sync::Once::new();
@@ -1154,18 +1173,18 @@ pub(crate) mod tests {
     }
 
     fn row_exists(tree: &FsTree, path: &Path) -> bool {
-        model_of(tree).and_then(|model| find_row(&model, path)).is_some()
+        model_of(tree).and_then(|model| find_row(&model, &crate::vfs::Location::local(path))).is_some()
     }
 
     fn is_expanded(tree: &FsTree, path: &Path) -> bool {
         model_of(tree)
-            .and_then(|model| find_row(&model, path))
+            .and_then(|model| find_row(&model, &crate::vfs::Location::local(path)))
             .is_some_and(|row| row.is_expanded())
     }
 
     fn node_at(tree: &FsTree, path: &Path) -> Option<FsNode> {
         model_of(tree)
-            .and_then(|model| find_row(&model, path))
+            .and_then(|model| find_row(&model, &crate::vfs::Location::local(path)))
             .and_then(|row| node_of(&row))
     }
 
@@ -1181,7 +1200,7 @@ pub(crate) mod tests {
             model
                 .row(i)
                 .and_then(|row| node_of(&row))
-                .is_some_and(|node| node.path() == path)
+                .is_some_and(|node| node.location().as_local_path() == Some(path))
         })
     }
 
@@ -1190,13 +1209,13 @@ pub(crate) mod tests {
         fs::create_dir_all(root.join("docs")).unwrap();
 
         let tree = FsTree::new();
-        tree.set_root_path(&root).unwrap();
+        tree.set_root_path(&crate::vfs::Location::local(&root)).unwrap();
         wait_for("docs listed", || row_exists(&tree, &root.join("docs")));
 
         let seen = Rc::new(RefCell::new(None));
         let sink = seen.clone();
         tree.connect_item_context_requested(move |_, node, x, y| {
-            *sink.borrow_mut() = Some((node.path().to_path_buf(), x, y));
+            *sink.borrow_mut() = Some((node.location().as_local_path().unwrap().to_path_buf(), x, y));
         });
         tree.emit_by_name::<()>("item-context-requested", &[&node_at(&tree, &root.join("docs")).unwrap(), &4.0f64, &9.0f64]);
         assert_eq!(*seen.borrow(), Some((root.join("docs"), 4.0, 9.0)));
@@ -1224,20 +1243,20 @@ pub(crate) mod tests {
         fs::write(root.join("a/b/c/file.txt"), "").unwrap();
 
         let tree = FsTree::new();
-        tree.set_root_path(&root).unwrap();
+        tree.set_root_path(&crate::vfs::Location::local(&root)).unwrap();
         wait_for("top level listed", || row_exists(&tree, &root.join("a")));
         assert!(is_expanded(&tree, &root), "root starts expanded");
 
         // Deep expansion: every ancestor of the target opens, loading as it goes.
-        tree.expand_to_path(&root.join("a/b/c/file.txt"), false);
+        tree.expand_to_path(&crate::vfs::Location::local(&root.join("a/b/c/file.txt")), false);
         wait_for("a/b/c expanded", || is_expanded(&tree, &root.join("a/b/c")));
         assert!(is_expanded(&tree, &root.join("a")));
         assert!(is_expanded(&tree, &root.join("a/b")));
 
         // Open `other`, then reveal `a/b/c` with collapse_others: `other` must close.
-        tree.expand_to_path(&root.join("other/x"), false);
+        tree.expand_to_path(&crate::vfs::Location::local(&root.join("other/x")), false);
         wait_for("other/x expanded", || is_expanded(&tree, &root.join("other/x")));
-        tree.expand_to_path(&root.join("a/b/c"), true);
+        tree.expand_to_path(&crate::vfs::Location::local(&root.join("a/b/c")), true);
         wait_for("a/b/c expanded again", || is_expanded(&tree, &root.join("a/b/c")));
         assert!(!is_expanded(&tree, &root.join("other")), "other should be collapsed");
         assert!(!is_expanded(&tree, &root.join("other/x")), "other/x should be collapsed");
@@ -1251,7 +1270,7 @@ pub(crate) mod tests {
         fs::create_dir_all(root.join(".cache")).unwrap();
 
         let tree = FsTree::new();
-        tree.set_root_path(&root).unwrap();
+        tree.set_root_path(&crate::vfs::Location::local(&root)).unwrap();
         wait_for("visible listed", || row_exists(&tree, &root.join("visible")));
         assert!(!tree.show_hidden());
         assert!(!row_exists(&tree, &root.join(".cache")), "hidden by default");
@@ -1274,7 +1293,7 @@ pub(crate) mod tests {
         assert!(!tree.root_collapsible(), "root is not collapsible by default");
         assert_eq!(tree.root_display(), RootDisplay::Friendly, "friendly is the default");
 
-        tree.set_root_path(&root).unwrap();
+        tree.set_root_path(&crate::vfs::Location::local(&root)).unwrap();
         wait_for("child listed", || row_exists(&tree, &root.join("child")));
         assert!(is_expanded(&tree, &root), "the root row starts expanded");
 
@@ -1288,9 +1307,9 @@ pub(crate) mod tests {
         tree.set_root_collapsible(false);
         assert!(is_expanded(&tree, &root), "root re-expands when not collapsible");
 
-        assert!(friendly_root(&glib::home_dir()).is_some_and(|(icon, _)| icon == "user-home-symbolic"));
-        assert!(friendly_root(Path::new("/")).is_some());
-        assert!(friendly_root(&root).is_none(), "other roots keep their directory name");
+        assert!(friendly_root(&crate::vfs::Location::local(&glib::home_dir())).is_some_and(|(icon, _)| icon == "user-home-symbolic"));
+        assert!(friendly_root(&crate::vfs::Location::local("/")).is_some());
+        assert!(friendly_root(&crate::vfs::Location::local(&root)).is_none(), "other roots keep their directory name");
 
         let _ = fs::remove_dir_all(&root);
     }
@@ -1304,7 +1323,7 @@ pub(crate) mod tests {
         fs::create_dir_all(root.join("hiddenonly/.secret")).unwrap();
 
         let tree = FsTree::new();
-        tree.set_root_path(&root).unwrap();
+        tree.set_root_path(&crate::vfs::Location::local(&root)).unwrap();
 
         wait_for("parent listed", || expandability(&tree, &root.join("parent")).is_some());
         wait_for("leaf listed", || expandability(&tree, &root.join("leaf")).is_some());
@@ -1362,14 +1381,14 @@ pub(crate) mod tests {
         window.set_default_size(300, 300);
         window.set_child(Some(&tree));
         window.present();
-        tree.set_root_path(&root).unwrap();
-        tree.reveal_path(&root.join("parent/zsel"));
-        wait_for("zsel selected", || tree.selected_path() == Some(root.join("parent/zsel")));
+        tree.set_root_path(&crate::vfs::Location::local(&root)).unwrap();
+        tree.reveal_path(&crate::vfs::Location::local(&root.join("parent/zsel")));
+        wait_for("zsel selected", || tree.selected_path() == Some(crate::vfs::Location::local(root.join("parent/zsel"))));
         pump_frames(120);
 
         let imp = tree.imp();
         let geometry = |path: &Path| {
-            rendered_geometry(&imp.list_view, &imp.scroller, path).expect("row is rendered")
+            rendered_geometry(&imp.list_view, &imp.scroller, &crate::vfs::Location::local(path)).expect("row is rendered")
         };
         let (_, row_height) = geometry(&root.join("parent/zsel"));
         let (parent_y, _) = geometry(&root.join("parent"));
@@ -1398,9 +1417,9 @@ pub(crate) mod tests {
         window.set_default_size(300, 300);
         window.set_child(Some(&tree));
         window.present();
-        tree.set_root_path(&root).unwrap();
-        tree.reveal_path(&root.join("parent/zlast"));
-        wait_for("zlast expanded", || tree.is_expanded(&root.join("parent/zlast")));
+        tree.set_root_path(&crate::vfs::Location::local(&root)).unwrap();
+        tree.reveal_path(&crate::vfs::Location::local(&root.join("parent/zlast")));
+        wait_for("zlast expanded", || tree.is_expanded(&crate::vfs::Location::local(&root.join("parent/zlast"))));
         pump_frames(30);
 
         let imp = tree.imp();
@@ -1409,7 +1428,7 @@ pub(crate) mod tests {
         adjustment.set_value(adjustment.upper() - adjustment.page_size());
         pump_frames(30);
 
-        let geometry = |path: &Path| rendered_geometry(&imp.list_view, &imp.scroller, path).expect("row is rendered").0;
+        let geometry = |path: &Path| rendered_geometry(&imp.list_view, &imp.scroller, &crate::vfs::Location::local(path)).expect("row is rendered").0;
         tree.toggle_row_at(position_of(&tree, &root.join("parent/zlast")).unwrap());
         pump_frames(30);
         // The folder is the last row, so collapsing it shortens the list and the scroll can only go as far as
@@ -1434,21 +1453,21 @@ pub(crate) mod tests {
         fs::create_dir_all(root.join("outside")).unwrap();
 
         let tree = FsTree::new();
-        tree.set_root_path(&root.join("inside")).unwrap();
+        tree.set_root_path(&crate::vfs::Location::local(&root.join("inside"))).unwrap();
         assert_eq!(tree.selected_path(), None, "a new root selects nothing");
         let changes = Rc::new(Cell::new(0));
         let sink = changes.clone();
         tree.connect_root_changed(move |_| sink.set(sink.get() + 1));
 
-        tree.reveal_path(&root.join("inside/deep"));
-        wait_for("deep selected", || tree.selected_path() == Some(root.join("inside/deep")));
-        assert_eq!(tree.root_path(), Some(root.join("inside")), "a folder inside keeps the root");
+        tree.reveal_path(&crate::vfs::Location::local(&root.join("inside/deep")));
+        wait_for("deep selected", || tree.selected_path() == Some(crate::vfs::Location::local(root.join("inside/deep"))));
+        assert_eq!(tree.root_path(), Some(crate::vfs::Location::local(root.join("inside"))), "a folder inside keeps the root");
         assert_eq!(changes.get(), 0);
 
-        tree.reveal_path(&root.join("outside"));
-        assert_eq!(tree.root_path(), Some(PathBuf::from(FILESYSTEM_ROOT)), "a folder outside changes the root");
+        tree.reveal_path(&crate::vfs::Location::local(&root.join("outside")));
+        assert_eq!(tree.root_path(), Some(crate::vfs::Location::local(PathBuf::from(FILESYSTEM_ROOT))), "a folder outside changes the root");
         assert_eq!(changes.get(), 1);
-        wait_for("outside selected", || tree.selected_path() == Some(root.join("outside")));
+        wait_for("outside selected", || tree.selected_path() == Some(crate::vfs::Location::local(root.join("outside"))));
 
         let _ = fs::remove_dir_all(&root);
     }
@@ -1460,17 +1479,17 @@ pub(crate) mod tests {
         fs::create_dir_all(root.join("two")).unwrap();
 
         let tree = FsTree::new();
-        tree.set_root_path(&root.join("one")).unwrap();
+        tree.set_root_path(&crate::vfs::Location::local(&root.join("one"))).unwrap();
         let saved = tree.snapshot();
-        assert_eq!(saved.root, Some(root.join("one")));
+        assert_eq!(saved.root, Some(crate::vfs::Location::local(root.join("one"))));
 
-        tree.set_root_path(&root.join("two")).unwrap();
+        tree.set_root_path(&crate::vfs::Location::local(&root.join("two"))).unwrap();
         tree.restore(saved);
-        assert_eq!(tree.root_path(), Some(root.join("one")), "the saved root returns");
+        assert_eq!(tree.root_path(), Some(crate::vfs::Location::local(root.join("one"))), "the saved root returns");
 
-        tree.restore(TreeSnapshot::revealing(&root.join("one/child")));
-        assert_eq!(tree.root_path(), Some(root.join("one")), "a new tab's tree keeps a root that holds its folder");
-        wait_for("child selected", || tree.selected_path() == Some(root.join("one/child")));
+        tree.restore(TreeSnapshot::revealing(&crate::vfs::Location::local(&root.join("one/child"))));
+        assert_eq!(tree.root_path(), Some(crate::vfs::Location::local(root.join("one"))), "a new tab's tree keeps a root that holds its folder");
+        wait_for("child selected", || tree.selected_path() == Some(crate::vfs::Location::local(root.join("one/child"))));
 
         let _ = fs::remove_dir_all(&root);
     }
@@ -1484,9 +1503,9 @@ pub(crate) mod tests {
 
         let tree = FsTree::new();
         tree.set_monitoring("expanded".to_owned());
-        tree.set_root_path(&root).unwrap();
+        tree.set_root_path(&crate::vfs::Location::local(&root)).unwrap();
         wait_for("top level listed", || row_exists(&tree, &root.join("open")));
-        tree.expand_to_path(&root.join("open/inner"), false);
+        tree.expand_to_path(&crate::vfs::Location::local(&root.join("open/inner")), false);
         wait_for("open expanded", || is_expanded(&tree, &root.join("open")));
         let open = node_at(&tree, &root.join("open")).unwrap();
         let closed = node_at(&tree, &root.join("closed")).unwrap();
@@ -1499,7 +1518,7 @@ pub(crate) mod tests {
         wait_for("the removed folder", || !row_exists(&tree, &root.join("open/inner")));
 
         // A folder collapsed stays followed for a moment, then is let go of.
-        let row = find_row(&model_of(&tree).unwrap(), &root.join("open")).unwrap();
+        let row = find_row(&model_of(&tree).unwrap(), &crate::vfs::Location::local(&root.join("open"))).unwrap();
         row.set_expanded(false);
         wait_for("the collapsed folder is let go of", || !open.is_following());
 

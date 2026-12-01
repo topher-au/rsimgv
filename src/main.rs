@@ -16,6 +16,7 @@ mod ui;
 mod vfs;
 
 use crate::settings::Settings;
+use crate::vfs::Location;
 
 use adw::prelude::*;
 use services::{ipc, remote};
@@ -87,6 +88,16 @@ const SIGABRT: i32 = 6;
 extern "C" fn on_crash(signum: i32) {
     eprintln!("rsimgv: signal {signum}, backtrace:\n{}", std::backtrace::Backtrace::force_capture());
     std::process::abort();
+}
+
+/// The location a command line argument names: a URI the app can open, or else a path, relative to the folder the
+/// command was run in.
+fn location_for_arg(command_line: &gio::ApplicationCommandLine, arg: &std::ffi::OsStr) -> Option<Location> {
+    let named = arg.to_str().and_then(Location::from_uri).filter(|location| vfs::knows(location.scheme()));
+    if let Some(location) = named.filter(|location| !location.is_local()) {
+        return Some(location);
+    }
+    command_line.create_file_for_arg(arg).path().and_then(|path| path.canonicalize().ok()).map(Location::local)
 }
 
 // Path is provided by the Meson build via RSIMGV_GRESOURCE.
@@ -277,11 +288,8 @@ fn main() -> glib::ExitCode {
             } else {
                 ui::Destination::NewTab { activate: false }
             };
-            let done = command_line
-                .create_file_for_arg(arg)
-                .path()
-                .and_then(|path| path.canonicalize().ok())
-                .is_some_and(|path| window.open_path(&path, destination, select_item));
+            let done = location_for_arg(command_line, arg)
+                .is_some_and(|location| window.open_location(&location, destination, select_item));
             if done {
                 opened += 1;
             } else {

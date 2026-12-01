@@ -6,7 +6,6 @@
 //! see `keybindings`.
 
 use std::cell::{Cell, OnceCell, RefCell};
-use std::path::{Path, PathBuf};
 
 use gtk::glib::prelude::StaticType;
 use gtk::glib::subclass::Signal;
@@ -31,6 +30,7 @@ use super::backdrop::Backdrop;
 use super::media_overlay::{clock, fraction, Frame, MediaOverlay};
 use crate::overlay::{Layout, Trigger, TRIGGERS};
 use super::thumbnail_bar::ThumbnailBar;
+use crate::vfs::{self, Location};
 
 mod timed_settings;
 
@@ -58,7 +58,7 @@ impl ZoomIndicator {
 
 /// The item the viewer shows: its path, its size in pixels, and for a video, its playback.
 pub struct ShownItem {
-    pub path: PathBuf,
+    pub path: Location,
     pub width: i32,
     pub height: i32,
     pub playback: Option<Playback>,
@@ -173,12 +173,12 @@ const PREFETCHED: usize = 2;
 /// Decodes the picture at `path` on a worker thread, so the window stays responsive. `None` if it cannot be read.
 /// With `prefer_upscaled`, an upscaled copy of the picture is decoded instead, if there is one. The flag returned is
 /// whether it is the copy that was decoded.
-async fn decode_picture(path: PathBuf, prefer_upscaled: bool) -> Option<(Pixels, bool)> {
+async fn decode_picture(path: Location, prefer_upscaled: bool) -> Option<(Pixels, bool)> {
     let work = path.clone();
     let decoded = gio::spawn_blocking(move || {
         if prefer_upscaled {
             if let Some(copy) = crate::storage::upscaled::find(&work) {
-                match Pixels::from_file(&copy) {
+                match Pixels::from_file(&Location::local(&copy)) {
                     Ok(pixels) => return Ok((pixels, true)),
                     Err(err) => eprintln!("rsimgv: could not open {}: {err}", copy.display()),
                 }
@@ -197,17 +197,9 @@ async fn decode_picture(path: PathBuf, prefer_upscaled: bool) -> Option<(Pixels,
     }
 }
 
-/// When the file with metadata `file` was last modified, in seconds since the epoch, or 0 if it is unknown.
-fn mtime_secs(file: &std::fs::Metadata) -> i64 {
-    file.modified()
-        .ok()
-        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
-        .map_or(0, |time| time.as_secs() as i64)
-}
-
 /// Whether `path` is a video, judged by its content type.
-pub fn is_video(path: &Path) -> bool {
-    gio::content_type_guess(Some(path), None::<&[u8]>).0.starts_with("video/")
+pub fn is_video(path: &Location) -> bool {
+    gio::content_type_guess(Some(std::path::Path::new(&path.name())), None::<&[u8]>).0.starts_with("video/")
 }
 
 /// How near, in pixels, the pointer must come to the window's edge to show the thumbnail bar.
@@ -537,13 +529,15 @@ mod imp {
         pub(super) bar_hide: RefCell<Option<glib::SourceId>>,
         /// Where the pointer last was in the viewer, or `None` once it left.
         pub(super) pointer: Cell<Option<(f64, f64)>>,
+        /// Stops the copy being made of the video that is about to be shown.
+        pub(super) copying: RefCell<Option<gio::Cancellable>>,
         /// The folder's pictures and videos, in display order, and the index of the one shown.
-        pub(super) paths: RefCell<Vec<PathBuf>>,
+        pub(super) paths: RefCell<Vec<Location>>,
         pub(super) index: Cell<usize>,
         /// Whether the pictures either side of the item shown are decoded ahead of time.
         pub(super) preloading: Cell<bool>,
         /// Pictures decoded ahead of the item shown, with the paths they are of and whether each is an upscaled copy.
-        pub(super) prefetched: RefCell<Vec<(PathBuf, Pixels, bool)>>,
+        pub(super) prefetched: RefCell<Vec<(Location, Pixels, bool)>>,
         /// Whether pictures are shown as they are in their files, though an upscaled copy of them exists.
         pub(super) prefer_original: Cell<bool>,
         /// Whether the picture shown is an upscaled copy.
@@ -766,8 +760,8 @@ mod imp {
                 let weak = weak.clone();
                 move |_, value, _, _| {
                     let Some(viewer) = weak.upgrade() else { return false };
-                    let Some(path) = drag::dropped_paths(value).into_iter().find(|path| path.is_file()) else { return false };
-                    viewer.emit_by_name::<()>("file-dropped", &[&path.to_string_lossy().into_owned()]);
+                    let Some(path) = drag::dropped_paths(value).into_iter().find(|path| crate::fs::known_dir(path) != Some(true)) else { return false };
+                    viewer.emit_by_name::<()>("file-dropped", &[&path.to_stored()]);
                     true
                 }
             });
@@ -945,7 +939,7 @@ impl MediaViewer {
     }
 
     /// Shows the item at `index` of `paths`, the folder's pictures and videos in display order.
-    pub fn show(&self, paths: Vec<PathBuf>, index: usize) {
+    pub fn show(&self, paths: Vec<Location>, index: usize) {
         let imp = self.imp();
         imp.suspended.set(false);
         imp.resume_playing.set(false);
@@ -1129,7 +1123,7 @@ impl MediaViewer {
 
     /// Replaces the items with `paths`, as the folder they come from has changed. The item shown stays shown, at
     /// its new place; if it is gone, the item at its place takes its place instead.
-    pub fn update_paths(&self, paths: Vec<PathBuf>) {
+    pub fn update_paths(&self, paths: Vec<Location>) {
         let imp = self.imp();
         let len = paths.len();
         let current = imp.paths.borrow().get(imp.index.get()).cloned();
@@ -1165,11 +1159,11 @@ impl MediaViewer {
     }
 
     /// Calls `callback` with the path of a file dropped on the viewer.
-    pub fn connect_file_dropped<F: Fn(&Self, &Path) + 'static>(&self, callback: F) -> glib::SignalHandlerId {
+    pub fn connect_file_dropped<F: Fn(&Self, &Location) + 'static>(&self, callback: F) -> glib::SignalHandlerId {
         self.connect_local("file-dropped", false, move |values| {
             let viewer = values[0].get::<MediaViewer>().expect("viewer argument");
             let path = values[1].get::<String>().expect("path argument");
-            callback(&viewer, Path::new(&path));
+            callback(&viewer, &Location::from_stored(&path));
             None
         })
     }
@@ -1336,7 +1330,7 @@ impl MediaViewer {
         let imp = self.imp();
         let mut settings = imp.file_settings.borrow_mut().take();
         if settings.is_none() {
-            settings = self.shown_path().and_then(|path| FileSettings::for_path(&path).ok());
+            settings = self.shown_path().and_then(|path| FileSettings::for_file(&path).ok());
         }
         let Some(current) = settings.as_mut() else {
             eprintln!("rsimgv: could not keep the locked crop: the file's settings cannot be read");
@@ -1890,7 +1884,7 @@ impl MediaViewer {
     }
 
     /// The path of the item held, even while the viewer is suspended.
-    pub fn resident_path(&self) -> Option<PathBuf> {
+    pub fn resident_path(&self) -> Option<Location> {
         self.shown_path()
     }
 
@@ -2238,7 +2232,7 @@ impl MediaViewer {
         let imp = self.imp();
         let mut values = std::collections::HashMap::new();
         let Some(path) = self.shown_path() else { return values };
-        values.insert("path", path.to_string_lossy().into_owned());
+        values.insert("path", path.to_stored());
         if let Some((_, seconds)) = self.slideshow_left() {
             values.insert("countdown", seconds.to_string());
         }
@@ -2564,11 +2558,11 @@ impl MediaViewer {
     }
 
     /// Calls `callback` with the path of each item the viewer shows, when it changes to it.
-    pub fn connect_item_changed<F: Fn(&Self, &Path) + 'static>(&self, callback: F) -> glib::SignalHandlerId {
+    pub fn connect_item_changed<F: Fn(&Self, &Location) + 'static>(&self, callback: F) -> glib::SignalHandlerId {
         self.connect_local("item-changed", false, move |values| {
             let viewer = values[0].get::<MediaViewer>().expect("viewer argument");
             let path = values[1].get::<String>().expect("path argument");
-            callback(&viewer, Path::new(&path));
+            callback(&viewer, &Location::from_stored(&path));
             None
         })
     }
@@ -2899,7 +2893,7 @@ impl MediaViewer {
     }
 
     /// The path of the item shown.
-    fn shown_path(&self) -> Option<PathBuf> {
+    fn shown_path(&self) -> Option<Location> {
         let imp = self.imp();
         imp.paths.borrow().get(imp.index.get()).cloned()
     }
@@ -2920,24 +2914,23 @@ impl MediaViewer {
         let stat_path = path.clone();
         let weak = self.downgrade();
         glib::spawn_future_local(async move {
-            let stat = gio::spawn_blocking(move || std::fs::metadata(&stat_path).map(|file| (file.len(), mtime_secs(&file))))
-                .await;
+            let stat = vfs::stat(&stat_path).await.map(|file| (file.size, file.modified.unwrap_or_default()));
             let Some(viewer) = weak.upgrade() else { return };
             // The file is only shown if it is still the one shown when its stat returns.
-            if let Ok(Ok((size, mtime))) = stat {
+            if let Ok((size, mtime)) = stat {
                 viewer.show_file_status(&path, size, mtime);
             }
         });
     }
 
     /// Shows the size and metadata of the shown file at `path`, which has `size` bytes and was modified at `mtime`.
-    fn show_file_status(&self, path: &Path, size: u64, mtime: i64) {
+    fn show_file_status(&self, path: &Location, size: u64, mtime: i64) {
         let imp = self.imp();
-        if self.shown_path().as_deref() != Some(path) {
+        if self.shown_path().as_ref() != Some(path) {
             return;
         }
         imp.status_size.set_label(&glib::format_size(size).to_string());
-        let path = path.to_path_buf();
+        let path = path.clone();
 
         let metadata = MediaInfo::shared().get(&path, mtime, size).or_else(|| {
             // The request is only wanted while this item is still the one shown.
@@ -2947,7 +2940,7 @@ impl MediaViewer {
                 &path,
                 mtime,
                 size,
-                move || weak_wanted.upgrade().is_some_and(|viewer| viewer.shown_path().as_deref() == Some(wanted_path.as_path())),
+                move || weak_wanted.upgrade().is_some_and(|viewer| viewer.shown_path().as_ref() == Some(&wanted_path)),
                 move || {
                     if let Some(viewer) = weak_ready.upgrade() {
                         viewer.refresh_status();
@@ -2969,15 +2962,15 @@ impl MediaViewer {
     }
 
     /// Puts the largest thumbnail already made for the video at `path` behind it, blurred, if there is one. None is made.
-    fn show_backdrop(&self, path: &Path) {
-        let (weak, path) = (self.downgrade(), path.to_path_buf());
+    fn show_backdrop(&self, path: &Location) {
+        let (weak, path) = (self.downgrade(), path.clone());
         glib::spawn_future_local(async move {
             let stamp = crate::fs::thumbnail::stamp(&path);
             let Some(texture) = Thumbnails::shared().best_existing(&path, stamp).await else { return };
             let Some(viewer) = weak.upgrade() else { return };
             // Only if the video is still the one shown, and does not already cover the view with its own frames.
             let covered = viewer.imp().media.borrow().as_ref().and_then(|media| media.downcast_ref::<crate::mpv::MpvStream>()).is_some_and(|stream| stream.has_frame());
-            if viewer.shown_path().as_deref() == Some(path.as_path()) && viewer.imp().media.borrow().is_some() && !covered {
+            if viewer.shown_path().as_ref() == Some(&path) && viewer.imp().media.borrow().is_some() && !covered {
                 viewer.imp().backdrop.set_texture(Some(&texture));
             }
         });
@@ -3037,24 +3030,37 @@ impl MediaViewer {
         // With none kept, the file is not read. The viewing history is keyed by the same hash, so it is read too when
         // the history is on.
         let keep = imp.remember.get().enabled || imp.history.get().enabled;
+        // A video is played from a path, so one without a path is copied to the cache first. The next load ends the copy.
+        let cancel = gio::Cancellable::new();
+        imp.copying.replace(Some(cancel.clone()));
         let weak = self.downgrade();
         glib::spawn_future_local(async move {
             let settings = gio::spawn_blocking({
                 let path = path.clone();
-                move || if keep { FileSettings::for_path(&path).ok() } else { None }
+                move || if keep { FileSettings::for_file(&path).ok() } else { None }
             })
             .await
             .ok()
             .flatten();
-            if let Some(viewer) = weak.upgrade() {
-                viewer.finish_load(index, path, settings);
+            let source = if is_video(&path) {
+                vfs::local_copy(&path, &cancel).await.map(Some)
+            } else {
+                Ok(None)
+            };
+            let Some(viewer) = weak.upgrade() else { return };
+            if cancel.is_cancelled() {
+                return;
+            }
+            match source {
+                Ok(source) => viewer.finish_load(index, path, source, settings),
+                Err(err) => viewer.announce(&format!("Could not open {}: {err}", path.name()), true),
             }
         });
     }
 
     /// Shows the item at `index`, `path`, once its settings are read. Nothing is shown if another item was asked for
     /// in the meantime.
-    fn finish_load(&self, index: usize, path: PathBuf, settings: Option<FileSettings>) {
+    fn finish_load(&self, index: usize, path: Location, source: Option<std::path::PathBuf>, settings: Option<FileSettings>) {
         let imp = self.imp();
         if imp.index.get() != index || imp.paths.borrow().get(index) != Some(&path) {
             return;
@@ -3067,13 +3073,13 @@ impl MediaViewer {
             let source = glib::timeout_add_local_once(std::time::Duration::from_millis(imp.video_start_delay.get()), move || {
                 let Some(viewer) = weak.upgrade() else { return };
                 viewer.imp().video_start.take();
-                viewer.finish_load(index, path, settings);
+                viewer.finish_load(index, path, source, settings);
             });
             imp.video_start.replace(Some(source));
             return;
         }
         imp.shown_any.set(true);
-        if video {
+        if let Some(source) = source {
             // The output aspect ratio is kept for the video when the settings say to, and the video's own is used otherwise.
             let aspect = settings
                 .as_ref()
@@ -3087,7 +3093,7 @@ impl MediaViewer {
             let media: gtk::MediaStream = imp
                 .use_mpv
                 .get()
-                .then(|| crate::mpv::MpvStream::for_path(&path, &imp.mpv_options.borrow()))
+                .then(|| crate::mpv::MpvStream::for_path(&source, &imp.mpv_options.borrow()))
                 .flatten()
                 .map(|stream| {
                     // Each video plays at the speed it was left at, or normal speed.
@@ -3131,7 +3137,7 @@ impl MediaViewer {
                     stream.set_scale(self.display_scale());
                     stream.upcast()
                 })
-                .unwrap_or_else(|| gtk::MediaFile::for_filename(&path).upcast());
+                .unwrap_or_else(|| gtk::MediaFile::for_filename(&source).upcast());
             // The end of a video either repeats it or, with auto-advance on, moves to the next item. The step
             // waits until the notification has returned, since it releases the video that sent it.
             media.connect_ended_notify({
@@ -3219,12 +3225,12 @@ impl MediaViewer {
         imp.controls_revealer.set_visible(video);
         self.sync_overlay_tick();
         self.update_zoom_indicator();
-        self.emit_by_name::<()>("item-changed", &[&path.to_string_lossy().into_owned()]);
+        self.emit_by_name::<()>("item-changed", &[&path.to_stored()]);
     }
 
     /// Shows the picture at `path`, the item at `index`, once it is decoded. A picture decoded ahead is shown at once. A
     /// decode that finishes after another item is shown is not shown.
-    fn show_picture(&self, index: usize, path: &Path, placement: Option<Placement>, orientation: Option<Orientation>) {
+    fn show_picture(&self, index: usize, path: &Location, placement: Option<Placement>, orientation: Option<Orientation>) {
         let imp = self.imp();
         let ahead = {
             let mut prefetched = imp.prefetched.borrow_mut();
@@ -3236,7 +3242,7 @@ impl MediaViewer {
         }
         let prefer_upscaled = !imp.prefer_original.get();
         let weak = self.downgrade();
-        let path = path.to_path_buf();
+        let path = path.clone();
         glib::spawn_future_local(async move {
             let decoded = decode_picture(path, prefer_upscaled).await;
             let Some(viewer) = weak.upgrade() else { return };
@@ -3299,7 +3305,7 @@ impl MediaViewer {
         let paths = imp.paths.borrow();
         let len = paths.len();
         let end = imp.folder_end.get();
-        let ahead: Vec<PathBuf> = [step_index(index, len, false, end), step_index(index, len, true, end)]
+        let ahead: Vec<Location> = [step_index(index, len, false, end), step_index(index, len, true, end)]
             .into_iter()
             .flatten()
             .filter_map(|neighbour_index| paths.get(neighbour_index).cloned())
@@ -3330,6 +3336,9 @@ impl MediaViewer {
         let imp = self.imp();
         if let Some(source) = imp.video_start.take() {
             source.remove();
+        }
+        if let Some(cancel) = imp.copying.take() {
+            cancel.cancel();
         }
         self.cancel_slideshow();
         self.finish_watch_session();
@@ -3528,6 +3537,7 @@ impl MediaViewer {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use std::path::PathBuf;
 
     /// The pictures either side of the one shown are decoded ahead only while preloading is on.
     pub(crate) fn run_scenarios() {
@@ -3551,7 +3561,7 @@ pub(crate) mod tests {
 
         let viewer: MediaViewer = glib::Object::new();
         let imp = viewer.imp();
-        imp.paths.replace(paths);
+        imp.paths.replace(paths.iter().map(crate::vfs::Location::local).collect());
         viewer.set_preloading(true);
         viewer.prefetch_neighbours(1);
         pump(&|| imp.prefetched.borrow().len() == 2);

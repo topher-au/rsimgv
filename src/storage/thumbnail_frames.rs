@@ -2,6 +2,8 @@
 //! database, by path, because the thumbnail maker has the path and no content hash.
 
 use std::path::Path;
+
+use crate::vfs::Location;
 use std::sync::{Mutex, MutexGuard, OnceLock};
 
 use super::media_index::MediaIndex;
@@ -36,12 +38,12 @@ impl ThumbnailFrames {
     }
 
     /// The frame chosen for the video at `path`, if one is.
-    pub fn get(&self, path: &Path) -> rusqlite::Result<Option<i64>> {
+    pub fn get(&self, path: &Location) -> rusqlite::Result<Option<i64>> {
         self.lock().thumbnail_frame(path)
     }
 
     /// Chooses `frame` as the video at `path`'s thumbnail, or takes the choice back for `None`.
-    pub fn set(&self, path: &Path, frame: Option<i64>) -> rusqlite::Result<()> {
+    pub fn set(&self, path: &Location, frame: Option<i64>) -> rusqlite::Result<()> {
         self.lock().set_thumbnail_frame(path, frame)
     }
 }
@@ -56,13 +58,13 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let frames = ThumbnailFrames::open(&dir.join("media-index.sqlite3")).unwrap();
         let path = dir.join("clip.mp4");
-        assert_eq!(frames.get(&path).unwrap(), None);
-        frames.set(&path, Some(1234)).unwrap();
-        assert_eq!(frames.get(&path).unwrap(), Some(1234));
-        frames.set(&path, Some(99)).unwrap();
-        assert_eq!(frames.get(&path).unwrap(), Some(99));
-        frames.set(&path, None).unwrap();
-        assert_eq!(frames.get(&path).unwrap(), None);
+        assert_eq!(frames.get(&crate::vfs::Location::local(&path)).unwrap(), None);
+        frames.set(&crate::vfs::Location::local(&path), Some(1234)).unwrap();
+        assert_eq!(frames.get(&crate::vfs::Location::local(&path)).unwrap(), Some(1234));
+        frames.set(&crate::vfs::Location::local(&path), Some(99)).unwrap();
+        assert_eq!(frames.get(&crate::vfs::Location::local(&path)).unwrap(), Some(99));
+        frames.set(&crate::vfs::Location::local(&path), None).unwrap();
+        assert_eq!(frames.get(&crate::vfs::Location::local(&path)).unwrap(), None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
