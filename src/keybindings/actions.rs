@@ -219,24 +219,41 @@ impl ActionInfo {
 
     /// The group the editor lists the action under, from what its name says it acts on.
     pub fn group(&self) -> &'static str {
+        if self.name.starts_with("view.toggle-thumbnail-bar") {
+            return "Thumbnail Bar";
+        }
         match self.name.split_once('.').map_or(self.name, |(group, _)| group) {
             "app" => "Application",
             "win" => "Window",
             "nav" => "Navigation",
-            "cursor" => "Lists",
-            "search" => "Search",
-            "browse" => "Browsing",
-            "zoom" => "Zoom",
-            "view" => "Viewer",
-            "image" => "Image",
-            "video" => "Video",
+            "cursor" => "Active Context",
+            "browse" | "search" => "File Browser",
+            "view" => "Media Viewer",
+            "image" => "Image Viewer",
+            "video" => "Video Viewer",
             "playlist" => "Playlist",
             "tree" => "Folder Tree",
-            "plugin" => "Plugins",
+            "plugin" | SCRIPT_ACTION => "Scripts and Plugins",
             _ => "Other",
         }
     }
 }
+
+/// The groups the keybinding editor lists its actions under, broadest first, each with what it holds.
+pub const GROUPS: &[(&str, &str)] = &[
+    ("Application", "Actions that affect the whole app, regardless of the current window or context."),
+    ("Window", "Actions that only affect the currently active window."),
+    ("Navigation", "Actions that control the location open in the window or tab."),
+    ("Active Context", "Actions that control the cursor of the active frame."),
+    ("Folder Tree", "Actions that are only effective when the Folder Tree is active."),
+    ("Playlist", "Actions that are only effective when the Playlist is active."),
+    ("File Browser", "Actions that are only effective when the File Browser is active."),
+    ("Thumbnail Bar", "Actions that are only effective when the Thumbnail Bar is active."),
+    ("Media Viewer", "Actions that are only effective when the Media Viewer is open."),
+    ("Image Viewer", "Actions that are only effective when an image is being viewed."),
+    ("Video Viewer", "Actions that are only effective when a video is being viewed."),
+    ("Scripts and Plugins", "Actions to run the configured scripts and the actions installed by plugins."),
+];
 
 /// The slowest and fastest playback speeds, as multiples of normal.
 pub const MIN_SPEED: f64 = 0.05;

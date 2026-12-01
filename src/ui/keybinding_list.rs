@@ -9,7 +9,8 @@ use gtk::subclass::prelude::*;
 use gtk::{gio, glib};
 
 use crate::keybindings::{
-    self, actions::all, actions::target_info, actions::value_info, actions::ActionInfo, actions::Scope, Binding, BindingTable,
+    self, actions::all, actions::target_info, actions::value_info, actions::ActionInfo, actions::Scope, actions::GROUPS, Binding,
+    BindingTable,
 };
 use super::binding_dialog;
 use super::key_handler::chord_from_event;
@@ -65,17 +66,16 @@ mod imp {
             // Every action, to pick the one the add button binds.
             // The popup lists each action's name over its description; the button shows the name.
             // Each item's string holds the action's name, label, description and group, so the search matches any of
-            // them. The catalogue lists the actions group by group, so each group is one section with a header.
-            let texts: Vec<String> = all()
+            // them. The actions are listed group by group, so each group is one section with a header.
+            let texts: Vec<String> = picker_actions()
                 .iter()
                 .map(|action| format!("{}\n{}\n{}\n{}", action.name, action.label, action.description, action.group()))
                 .collect();
             let texts: Vec<&str> = texts.iter().map(String::as_str).collect();
-            let groups = group_order();
-            // The sorter only tells the groups apart, ranked as the catalogue first lists them, so the order is kept.
+            // The sorter only tells the groups apart, and the list is already in their order, so nothing moves.
             let sorter = gtk::CustomSorter::new(move |a, b| {
                 let rank = |item: &glib::Object| {
-                    item.downcast_ref::<gtk::StringObject>().map_or(usize::MAX, |text| group_rank(&groups, group_of(&text.string())))
+                    item.downcast_ref::<gtk::StringObject>().map_or(usize::MAX, |text| group_rank(group_of(&text.string())))
                 };
                 match rank(a).cmp(&rank(b)) {
                     std::cmp::Ordering::Less => gtk::Ordering::Smaller,
@@ -359,20 +359,17 @@ mod imp {
     impl WidgetImpl for KeybindingList {}
     impl BoxImpl for KeybindingList {}
 
-    /// The groups the catalogue lists its actions under, in the order it first lists each.
-    fn group_order() -> Vec<&'static str> {
-        let mut groups: Vec<&'static str> = Vec::new();
-        for action in all() {
-            if !groups.contains(&action.group()) {
-                groups.push(action.group());
-            }
-        }
-        groups
+    /// The actions in the picker's order: by group, in the order `GROUPS` lists them, and in the catalogue's order
+    /// within a group. The picker's indices refer to this list.
+    pub(super) fn picker_actions() -> Vec<&'static ActionInfo> {
+        let mut actions = all();
+        actions.sort_by_key(|action| group_rank(action.group()));
+        actions
     }
 
-    /// The position of `group` in `groups`, so the groups sort in the order the catalogue lists them.
-    fn group_rank(groups: &[&str], group: &str) -> usize {
-        groups.iter().position(|candidate| *candidate == group).unwrap_or(usize::MAX)
+    /// The position of `group` in `GROUPS`, so the groups sort in the order the picker lists them.
+    fn group_rank(group: &str) -> usize {
+        GROUPS.iter().position(|(label, _)| *label == group).unwrap_or(usize::MAX)
     }
 
     /// The group a picker item's text ends with, since each item's text ends with its action's group.
@@ -380,29 +377,43 @@ mod imp {
         text.rsplit('\n').next().unwrap_or_default()
     }
 
-    /// Makes each group's heading, which shows the group the section's first item belongs to.
+    /// Makes each group's heading: its name, and beneath it, its description dimmed and italic.
     fn group_headers() -> gtk::SignalListItemFactory {
         let factory = gtk::SignalListItemFactory::new();
         factory.connect_setup(|_, item| {
             let Some(header) = item.downcast_ref::<gtk::ListHeader>() else { return };
-            let label = gtk::Label::new(None);
-            label.set_xalign(0.0);
-            label.set_margin_start(12);
-            label.set_margin_top(8);
-            label.add_css_class("heading");
-            header.set_child(Some(&label));
+            let name = gtk::Label::new(None);
+            name.set_xalign(0.0);
+            name.add_css_class("heading");
+            let description = gtk::Label::new(None);
+            description.set_xalign(0.0);
+            description.set_wrap(true);
+            description.set_margin_start(12);
+            description.add_css_class("dim-label");
+            let heading = gtk::Box::new(gtk::Orientation::Vertical, 2);
+            heading.set_margin_start(12);
+            heading.set_margin_top(12);
+            heading.set_margin_bottom(4);
+            heading.append(&name);
+            heading.append(&description);
+            header.set_child(Some(&heading));
         });
         factory.connect_bind(|_, item| {
             let Some(header) = item.downcast_ref::<gtk::ListHeader>() else { return };
-            let Some(label) = header.child().and_downcast::<gtk::Label>() else { return };
+            let Some(heading) = header.child().and_downcast::<gtk::Box>() else { return };
+            let (Some(name), Some(description)) = (heading.first_child().and_downcast::<gtk::Label>(), heading.last_child().and_downcast::<gtk::Label>()) else { return };
             let Some(first) = header.item().and_downcast::<gtk::StringObject>() else { return };
-            label.set_label(group_of(&first.string()));
+            let text = first.string();
+            let group = group_of(&text);
+            name.set_label(group);
+            let text = GROUPS.iter().find(|(label, _)| *label == group).map_or("", |(_, text)| *text);
+            description.set_markup(&format!("<i>{}</i>", gtk::glib::markup_escape_text(text)));
         });
         factory
     }
 
-    /// Makes each item an action's name, and with `described`, its icon to the left, its description below in
-    /// dimmed text, and its scope with the scope's icon at the top right.
+    /// Makes each item an action's name, and with `described`, its icon to the left with its description below in
+    /// dimmed text.
     fn action_factory(described: bool) -> gtk::SignalListItemFactory {
         let factory = gtk::SignalListItemFactory::new();
         factory.connect_setup(move |_, item| {
@@ -428,19 +439,6 @@ mod imp {
                 return;
             }
             name.set_hexpand(true);
-            // The scope, small and dimmed, with its icon after it.
-            let scope_label = gtk::Label::new(None);
-            scope_label.add_css_class("action-scope");
-            scope_label.add_css_class("dim-label");
-            let scope_icon = gtk::Image::new();
-            scope_icon.set_pixel_size(12);
-            scope_icon.add_css_class("dim-label");
-            let scope = gtk::Box::new(gtk::Orientation::Horizontal, 4);
-            scope.set_margin_start(24);
-            scope.set_halign(gtk::Align::End);
-            scope.set_valign(gtk::Align::Start);
-            scope.append(&scope_label);
-            scope.append(&scope_icon);
             let description = gtk::Label::new(None);
             description.set_xalign(0.0);
             description.set_wrap(true);
@@ -455,8 +453,7 @@ mod imp {
             icon.set_margin_end(10);
             grid.attach(&icon, 0, 0, 1, 2);
             grid.attach(&name, 1, 0, 1, 1);
-            grid.attach(&scope, 2, 0, 1, 1);
-            grid.attach(&description, 1, 1, 2, 1);
+            grid.attach(&description, 1, 1, 1, 1);
             item.set_child(Some(&grid));
         });
         factory.connect_bind(move |_, item| {
@@ -488,14 +485,6 @@ mod imp {
             if let (Some(name), Some(description)) = (label(1, 0), label(1, 1)) {
                 name.set_label(action.label);
                 description.set_label(action.description);
-            }
-            let scope = grid.child_at(2, 0);
-            if let Some(scope_label) = scope.as_ref().and_then(|scope| scope.first_child()).and_downcast::<gtk::Label>() {
-                let titles: Vec<&str> = action.contexts().iter().map(|context| context.title()).collect();
-                scope_label.set_label(&format!("{} \u{b7} {}", action.group(), titles.join(", ")));
-            }
-            if let Some(scope_icon) = scope.as_ref().and_then(|scope| scope.last_child()).and_downcast::<gtk::Image>() {
-                scope_icon.set_icon_name(Some(action.default_context().icon()));
             }
         });
         factory
@@ -707,7 +696,7 @@ impl KeybindingList {
     /// Adds a chord to the action picked beside the add button.
     fn add_binding(&self) {
         let Some(picker) = self.imp().actions.get() else { return };
-        let actions = all();
+        let actions = imp::picker_actions();
         let Some(action) = actions.get(picker.selected() as usize).copied() else { return };
         let weak = self.downgrade();
         binding_dialog::show(self, action, None, move |binding| {
