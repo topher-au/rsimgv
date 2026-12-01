@@ -12,7 +12,8 @@ The tree under ``stash:///`` is::
 A file is named ``<title> [s12].mp4`` for scene 12, or ``<title> [i34].jpg`` for image 34. The id in the name is all
 that is needed to find the file again, so bookmarks and playlists keep working when a title changes.
 
-Everything is read only. Stash is asked through its GraphQL interface, and files are read over HTTP. A file's
+Everything is read only. Stash is asked through its GraphQL interface, and files are read over HTTP, unless the file
+Stash names is also on this computer with the same oshash, in which case it is read from the disk. A file's
 properties show everything the server says of it, which ``stash_details.py`` works out.
 """
 
@@ -21,6 +22,7 @@ import io
 import json
 import os
 import re
+import struct
 import threading
 import time
 import urllib.error
@@ -45,6 +47,8 @@ MAX_REMEMBERED = 50_000
 IN_MEMORY = 64 * 1024 * 1024
 # A forward seek this short is read through rather than asked for again.
 SKIP_AHEAD = 256 * 1024
+# How much of each end of a file its oshash covers.
+HASH_CHUNK = 64 * 1024
 
 VIDEO_EXTENSIONS = {
     ".3gp", ".avi", ".flv", ".m2ts", ".m4v", ".mkv", ".mov", ".mp4", ".mpeg", ".mpg", ".mts", ".ogv", ".ts",
@@ -62,10 +66,10 @@ GROUPS = {
     "Tags": ("findTags", "tags", "id name", "tags"),
 }
 
-SCENE_FIELDS = "id title files { path size mod_time }"
+SCENE_FIELDS = "id title files { path size mod_time fingerprints { type value } }"
 IMAGE_FIELDS = """id title visual_files {
-    ... on ImageFile { path size mod_time }
-    ... on VideoFile { path size mod_time }
+    ... on ImageFile { path size mod_time fingerprints { type value } }
+    ... on VideoFile { path size mod_time fingerprints { type value } }
 }"""
 
 FILE_NAME = re.compile(r"\[([si])(\d+)\](\.[^.\[\]]*)?$")
@@ -224,6 +228,24 @@ def timestamp(text):
         return None
 
 
+def oshash(path, size):
+    """The oshash of the file at ``path``, which is ``size`` bytes long, worked out as Stash does: the size, plus every
+    little-endian 64-bit word of the first and last 64 KiB, wrapping at 64 bits. A shorter file is covered by as many
+    whole words as it has. ``None`` for a file too short to have one, or one that cannot be read in full."""
+    if size <= 8:
+        return None
+    chunk = min(size, HASH_CHUNK) // 8 * 8
+    total = size
+    with open(path, "rb") as file:
+        for offset in (0, size - chunk):
+            file.seek(offset)
+            data = file.read(chunk)
+            if len(data) != chunk:
+                return None
+            total += sum(struct.unpack(f"<{chunk // 8}Q", data))
+    return total & 0xFFFFFFFFFFFFFFFF
+
+
 def file_entry(kind, item):
     """The dictionary for a scene or an image, or None for one with no file."""
     files = item.get("files" if kind == "s" else "visual_files") or []
@@ -235,10 +257,14 @@ def file_entry(kind, item):
     # A title is often the file's own name, whose extension would otherwise appear twice.
     if extension and title.lower().endswith(extension.lower()):
         title = title[: -len(extension)].rstrip() or title
+    fingerprints = file.get("fingerprints") or []
     return {
         "name": f"{title} [{kind}{item['id']}]{extension.lower()}",
         "size": int(file.get("size") or 0),
         "modified": timestamp(file.get("mod_time")),
+        # Where the server keeps the file, and its hash, to find the same file on this computer.
+        "path": file["path"],
+        "oshash": next((found.get("value") for found in fingerprints if found.get("type") == "oshash"), None),
     }
 
 
@@ -287,6 +313,8 @@ class StashFilesystem:
         self.lock = threading.Lock()
         # The query that asks everything of a scene or an image, by kind, made from the server's schema when first wanted.
         self.detail_queries = {}
+        # The hash of each local file looked at, by path, with the size and modification time it was worked out at.
+        self.hashes = {}
 
     def remember(self, kind, number, entry):
         with self.lock:
@@ -352,10 +380,11 @@ class StashFilesystem:
                 yield from self.media("s", criteria)
             yield from self.media("i", criteria)
 
-    def entry(self, kind, number):
+    def entry(self, kind, number, any_age=False):
+        """What Stash says of a file. With ``any_age``, whatever it said before will do, however long ago."""
         with self.lock:
             known = self.files.get((kind, number))
-        if known and time.monotonic() - known[0] < FRESH_SECONDS:
+        if known and (any_age or time.monotonic() - known[0] < FRESH_SECONDS):
             return known[1]
         operation, fields = ("findScene", SCENE_FIELDS) if kind == "s" else ("findImage", IMAGE_FIELDS)
         item = self.server.query(f"query($id: ID) {{ {operation}(id: $id) {{ {fields} }} }}", {"id": number})[operation]
@@ -364,6 +393,30 @@ class StashFilesystem:
             raise FileNotFoundError(f"Stash has no file for {kind}{number}")
         self.remember(kind, number, entry)
         return entry
+
+    def on_this_computer(self, entry):
+        """The path of a local file that is the file ``entry`` describes, or None. It has to be at the path the server
+        gives, and have the same size and oshash, so a different file that happens to be there is never taken."""
+        path, expected = entry.get("path"), entry.get("oshash")
+        if not path or not expected or not os.path.isabs(path):
+            return None
+        try:
+            # Only an ordinary file is opened: reading a pipe or a device could wait for ever.
+            if not os.path.isfile(path):
+                return None
+            found = os.stat(path)
+            if found.st_size != entry["size"]:
+                return None
+            version = (found.st_size, found.st_mtime_ns)
+            with self.lock:
+                known = self.hashes.get(path)
+            if known is None or known[0] != version:
+                known = (version, oshash(path, found.st_size))
+                with self.lock:
+                    self.hashes[path] = known
+            return path if known[1] is not None and known[1] == int(expected, 16) else None
+        except (OSError, ValueError):
+            return None
 
     def stat(self, uri):
         what, found = classify(uri)
@@ -380,7 +433,11 @@ class StashFilesystem:
         if what == "dir":
             raise IsADirectoryError(uri)
         kind, number = found
-        size = self.entry(kind, number)["size"]
+        entry = self.entry(kind, number)
+        local = self.on_this_computer(entry)
+        if local:
+            return open(local, "rb")
+        size = entry["size"]
         url = self.server.media_url(kind, number)
         if kind == "i" and size <= IN_MEMORY:
             with self.server.request(url) as response:
@@ -408,13 +465,21 @@ class StashFilesystem:
         return groups
 
     def local_path(self, uri):
-        """A video's address, which the player and ffmpeg read directly, so it is not copied whole first.
+        """Where the player and ffmpeg read a file from: the same file on this computer if there is one, and otherwise
+        a video's address, so it is streamed rather than copied whole first.
 
-        This asks the server nothing, since rsimgv may call it while the window waits.
+        The server is only asked about a file nothing has been heard of, such as one from a saved playlist: rsimgv may
+        call this while the window waits, and does so only for files it has listed, which are remembered.
         """
         what, found = classify(uri)
         if what != "file":
             return None
+        try:
+            local = self.on_this_computer(self.entry(*found, any_age=True))
+        except OSError:
+            local = None
+        if local:
+            return local
         extension = os.path.splitext(parts_of(uri)[-1])[1].lower()
         if found[0] == "i" and extension not in VIDEO_EXTENSIONS:
             return None
