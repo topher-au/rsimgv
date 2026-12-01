@@ -892,7 +892,7 @@ impl KeybindingList {
         let script = binding.script.clone().or_else(|| binding.notification.as_ref().map(|notification| notification.message.clone()));
         let notification = binding.notification.clone();
 
-        let icon = gtk::Image::from_icon_name(action.icon);
+        let icon = gtk::Image::from_icon_name(action.binding_icon(binding.target.as_deref(), binding.value));
         if !clashes.is_empty() {
             icon.add_css_class("conflict");
         }
