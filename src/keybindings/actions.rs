@@ -207,6 +207,37 @@ impl ActionInfo {
         self.name == NOTIFY_ACTION
     }
 
+    /// The icon a binding of the action shows: the action's own, unless the binding's target or value picks another,
+    /// such as the direction a cursor move goes or whether a seek goes back.
+    pub fn binding_icon(&self, target: Option<&str>, value: Option<f64>) -> &'static str {
+        let target = self.target.as_ref().map(|info| info.name(target));
+        let value = value.or_else(|| value_info(self.name).map(|info| info.default));
+        let backward = value.is_some_and(|value| value < 0.0);
+        match (self.name, target) {
+            ("cursor.move", Some("up")) => "pan-up-symbolic",
+            ("cursor.move", Some("down")) => "pan-down-symbolic",
+            ("cursor.move", Some("first" | "left")) => "pan-start-symbolic",
+            ("cursor.move", Some("last" | "right")) => "pan-end-symbolic",
+            ("cursor.move", Some("page-up")) => "arrow-up-double-symbolic",
+            ("cursor.move", Some("page-down")) => "arrow-down-double-symbolic",
+            ("nav.folder", Some(target)) if target.starts_with("previous") => "go-jump-rtl-symbolic",
+            ("nav.folder", _) => "go-jump-symbolic",
+            ("playlist.move", Some("up")) => "go-up-symbolic",
+            ("playlist.move", Some("down")) => "go-down-symbolic",
+            ("playlist.move", Some("top")) => "go-top-symbolic",
+            ("playlist.move", Some("bottom")) => "go-bottom-symbolic",
+            ("playlist.step", Some("previous" | "first")) => "media-skip-backward-symbolic",
+            ("playlist.step", _) => "media-skip-forward-symbolic",
+            ("video.seek", _) if backward => "media-seek-backward-symbolic",
+            ("video.seek", _) => "media-seek-forward-symbolic",
+            ("video.frame-seek", _) if backward => "media-skip-backward-symbolic",
+            ("video.frame-seek", _) => "media-skip-forward-symbolic",
+            ("video.volume", _) if backward => "audio-volume-low-symbolic",
+            ("video.volume", _) => "audio-volume-high-symbolic",
+            _ => self.icon,
+        }
+    }
+
     /// The context a binding of the action gets unless it picks another: the action's own.
     pub fn default_context(&self) -> Scope {
         self.home
@@ -474,8 +505,8 @@ pub const ACTIONS: &[ActionInfo] = &[
     action("nav.up", "Go Up", "go-up-symbolic", "Go to the parent folder.").keys(keys!["alt+up", "q" @ Browse, "backspace" @ Browse]),
     action(
         "nav.folder",
-        "Step Folder",
-        "go-down-symbolic",
+        "Jump Folder",
+        "go-jump-symbolic",
         "Go to the next or previous folder in depth-first order of the folder tree; in the viewer, to the next or previous folder with a picture or video, showing its first. The with-media steps always skip folders without pictures or videos.",
     )
     .choosing(targets(
@@ -490,7 +521,7 @@ pub const ACTIONS: &[ActionInfo] = &[
     action(
         "cursor.move",
         "Move Cursor",
-        "go-down-symbolic",
+        "transform-move-symbolic",
         "Move the cursor in the browse view, or the selection in the playlist or the folder tree, marking only where it lands.",
     )
     .within(LISTS, Scope::Browse)
@@ -733,7 +764,7 @@ pub const ACTIONS: &[ActionInfo] = &[
         .within(VIDEO, Scope::Video)
         .choosing(targets("Direction", "next", NEXT_PREVIOUS))
         .keys(keys!["l", "j" => "previous"]),
-    action("video.set-thumbnail-frame", "Set Thumbnail Frame", "view-grid-symbolic", "Make the frame the video shows now the one its thumbnail is made from.")
+    action("video.set-thumbnail-frame", "Set Current Frame as Thumbnail", "filmgrain-symbolic", "Make the frame the video shows now the one its thumbnail is made from.")
         .within(VIDEO, Scope::Video),
     // The playlist, from anywhere.
     action(
@@ -743,11 +774,11 @@ pub const ACTIONS: &[ActionInfo] = &[
         "Add the item the viewer shows to the playlist, or the item under the cursor or the marked items while browsing, or remove them if they are already in it. A folder stands for the pictures and videos in and under it.",
     )
     .keys(keys!["i"]),
-    action("playlist.play", "Play Playlist", "media-playback-start-symbolic", "Show the playlist in the viewer, from the item it was left on. The folder being browsed stays as it is.")
+    action("playlist.play", "Play Playlist", "media-playlist-play-symbolic", "Show the playlist in the viewer, from the item it was left on. The folder being browsed stays as it is.")
         .keys(keys!["ctrl+p"]),
     action(
         "playlist.step",
-        "Step Playlist",
+        "Seek Playlist",
         "media-skip-forward-symbolic",
         "Show the next or previous item in the playlist, going round at the ends, or the first or last. If the viewer is not showing the playlist, next and previous show it from the item it was left on.",
     )
@@ -763,7 +794,7 @@ pub const ACTIONS: &[ActionInfo] = &[
         "Shuffle the order the playlist plays in, or go back to the order its items were made in. The other order is kept either way.",
     ),
     // The playlist, while it has the focus.
-    action("playlist.move", "Move Items", "go-up-symbolic", "Move the selected playlist items up or down one place, or to the start or end of the playlist, together and keeping their order.")
+    action("playlist.move", "Move Playlist Items", "go-up-symbolic", "Move the selected playlist items up or down one place, or to the start or end of the playlist, together and keeping their order.")
         .within(PLAYLIST, Scope::Playlist)
         .choosing(targets("Where", "up", &[("up", "Up"), ("down", "Down"), ("top", "To Start"), ("bottom", "To End")]))
         .keys(keys!["ctrl+up", "ctrl+down" => "down", "ctrl+home" => "top", "ctrl+end" => "bottom"]),
