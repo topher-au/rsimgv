@@ -1,5 +1,8 @@
 //! The IPC methods, run on the GTK thread against the window. Each takes JSON parameters and returns JSON.
 //!
+//! A "path" parameter takes a local path or a URI such as sftp://host/folder; results give local files as paths and
+//! everything else as URIs.
+//!
 //!   actions.list    {}                       -> {"actions": [{"name", "label", "description", "scope", "contexts", "icon", "defaults",
 //!                                                "value", "target"}, ...]}
 //!                   value is null unless the action takes a number from actions.run: {"label", "unit", "min", "max",

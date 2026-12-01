@@ -424,13 +424,14 @@ impl VfsFile {
 
 #[pymethods]
 impl VfsFile {
-    #[pyo3(signature = (size=-1))]
-    fn read<'py>(&self, py: Python<'py>, size: i64) -> PyResult<Bound<'py, PyBytes>> {
+    /// Reads `size` bytes, or fewer at the end. A negative size or `None` reads the rest.
+    #[pyo3(signature = (size=None))]
+    fn read<'py>(&self, py: Python<'py>, size: Option<i64>) -> PyResult<Bound<'py, PyBytes>> {
         let data = self.with(py, move |file| {
             let mut data = Vec::new();
-            match u64::try_from(size) {
-                Ok(size) => file.take(size).read_to_end(&mut data)?,
-                Err(_) => file.read_to_end(&mut data)?,
+            match size.and_then(|size| u64::try_from(size).ok()) {
+                Some(size) => file.take(size).read_to_end(&mut data)?,
+                None => file.read_to_end(&mut data)?,
             };
             Ok(data)
         })?;
@@ -607,6 +608,46 @@ class Memory:
         assert_eq!(provider.delete(&file), Err(VfsError::Unsupported));
         provider.retire();
         assert!(matches!(provider.stat(&file), Err(VfsError::Unavailable(_))));
+    }
+
+    /// The bundled zip plugin's filesystem, over a real archive holding a folder and an archive of its own.
+    #[test]
+    fn the_zip_plugin_reads_an_archive_through_the_virtual_filesystem() {
+        let archive = std::env::temp_dir().join(format!("rsimgv-zip-{}.zip", std::process::id()));
+        let provider = Python::attach(|py| {
+            api::install(py).unwrap();
+            let write = c"
+import io, zipfile
+def write(path):
+    inner = io.BytesIO()
+    with zipfile.ZipFile(inner, 'w') as z:
+        z.writestr('page.png', b'inside two')
+    with zipfile.ZipFile(path, 'w', zipfile.ZIP_DEFLATED) as z:
+        z.writestr('chapter/page.png', b'inside one')
+        z.writestr('nested.zip', inner.getvalue())
+";
+            let writer = PyModule::from_code(py, write, c"write.py", c"zip_writer").unwrap();
+            writer.getattr("write").unwrap().call1((archive.to_string_lossy().into_owned(),)).unwrap();
+            let source = std::ffi::CString::new(include_str!("../../../data/plugins/au.topher.zip-archives/plugin.py")).unwrap();
+            let plugin = PyModule::from_code(py, &source, c"plugin.py", c"zip_plugin").unwrap();
+            let object = plugin.getattr("ZipFilesystem").unwrap().call0().unwrap().unbind();
+            Arc::new(PythonProvider::new(py, "au.topher.zip-archives", 1, object).unwrap())
+        });
+        vfs::register("zip", provider.clone());
+
+        let root = Location::container("zip", &Location::local(&archive));
+        let mut names = Vec::new();
+        provider.list(&root, &Cancel::new(), &mut |batch| names.extend(batch.into_iter().map(|file| file.display_name))).unwrap();
+        assert_eq!(names, ["chapter", "nested.zip"]);
+        assert!(vfs::blocking::stat(&root).unwrap().is_dir());
+        assert_eq!(vfs::blocking::read(&root.join("chapter").join("page.png")).unwrap(), b"inside one");
+        // An archive inside the archive is read through the same filesystem, from within one of its own calls.
+        let nested = Location::container("zip", &root.join("nested.zip"));
+        assert_eq!(vfs::blocking::read(&nested.join("page.png")).unwrap(), b"inside two");
+
+        provider.retire();
+        vfs::unregister("zip");
+        let _ = std::fs::remove_file(&archive);
     }
 
     #[test]
