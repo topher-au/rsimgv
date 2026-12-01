@@ -220,18 +220,20 @@ impl ActionInfo {
     /// The group the editor lists the action under, from what its name says it acts on.
     pub fn group(&self) -> &'static str {
         match self.name.split_once('.').map_or(self.name, |(group, _)| group) {
+            "app" => "Application",
+            "win" => "Window",
             "nav" => "Navigation",
             "cursor" => "Lists",
             "search" => "Search",
             "browse" => "Browsing",
             "zoom" => "Zoom",
             "view" => "Viewer",
-            "image" => "Picture",
+            "image" => "Image",
             "video" => "Video",
             "playlist" => "Playlist",
             "tree" => "Folder Tree",
             "plugin" => "Plugins",
-            _ => "Window",
+            _ => "Other",
         }
     }
 }

@@ -65,16 +65,31 @@ mod imp {
             // Every action, to pick the one the add button binds.
             // The popup lists each action's name over its description; the button shows the name.
             // Each item's string holds the action's name, label, description and group, so the search matches any of
-            // them. The catalogue lists the actions group by group.
+            // them. The catalogue lists the actions group by group, so each group is one section with a header.
             let texts: Vec<String> = all()
                 .iter()
                 .map(|action| format!("{}\n{}\n{}\n{}", action.name, action.label, action.description, action.group()))
                 .collect();
             let texts: Vec<&str> = texts.iter().map(String::as_str).collect();
+            let groups = group_order();
+            // The sorter only tells the groups apart, ranked as the catalogue first lists them, so the order is kept.
+            let sorter = gtk::CustomSorter::new(move |a, b| {
+                let rank = |item: &glib::Object| {
+                    item.downcast_ref::<gtk::StringObject>().map_or(usize::MAX, |text| group_rank(&groups, group_of(&text.string())))
+                };
+                match rank(a).cmp(&rank(b)) {
+                    std::cmp::Ordering::Less => gtk::Ordering::Smaller,
+                    std::cmp::Ordering::Equal => gtk::Ordering::Equal,
+                    std::cmp::Ordering::Greater => gtk::Ordering::Larger,
+                }
+            });
+            let sections = gtk::SortListModel::new(Some(gtk::StringList::new(&texts)), None::<gtk::Sorter>);
+            sections.set_section_sorter(Some(&sorter));
             let actions = gtk::DropDown::new(
-                Some(gtk::StringList::new(&texts)),
+                Some(sections),
                 Some(gtk::PropertyExpression::new(gtk::StringObject::static_type(), None::<gtk::Expression>, "string")),
             );
+            actions.set_header_factory(Some(&group_headers()));
             actions.set_enable_search(true);
             actions.add_css_class("action-picker");
             actions.set_search_match_mode(gtk::StringFilterMatchMode::Substring);
@@ -343,6 +358,48 @@ mod imp {
 
     impl WidgetImpl for KeybindingList {}
     impl BoxImpl for KeybindingList {}
+
+    /// The groups the catalogue lists its actions under, in the order it first lists each.
+    fn group_order() -> Vec<&'static str> {
+        let mut groups: Vec<&'static str> = Vec::new();
+        for action in all() {
+            if !groups.contains(&action.group()) {
+                groups.push(action.group());
+            }
+        }
+        groups
+    }
+
+    /// The position of `group` in `groups`, so the groups sort in the order the catalogue lists them.
+    fn group_rank(groups: &[&str], group: &str) -> usize {
+        groups.iter().position(|candidate| *candidate == group).unwrap_or(usize::MAX)
+    }
+
+    /// The group a picker item's text ends with, since each item's text ends with its action's group.
+    fn group_of(text: &str) -> &str {
+        text.rsplit('\n').next().unwrap_or_default()
+    }
+
+    /// Makes each group's heading, which shows the group the section's first item belongs to.
+    fn group_headers() -> gtk::SignalListItemFactory {
+        let factory = gtk::SignalListItemFactory::new();
+        factory.connect_setup(|_, item| {
+            let Some(header) = item.downcast_ref::<gtk::ListHeader>() else { return };
+            let label = gtk::Label::new(None);
+            label.set_xalign(0.0);
+            label.set_margin_start(12);
+            label.set_margin_top(8);
+            label.add_css_class("heading");
+            header.set_child(Some(&label));
+        });
+        factory.connect_bind(|_, item| {
+            let Some(header) = item.downcast_ref::<gtk::ListHeader>() else { return };
+            let Some(label) = header.child().and_downcast::<gtk::Label>() else { return };
+            let Some(first) = header.item().and_downcast::<gtk::StringObject>() else { return };
+            label.set_label(group_of(&first.string()));
+        });
+        factory
+    }
 
     /// Makes each item an action's name, and with `described`, its icon to the left, its description below in
     /// dimmed text, and its scope with the scope's icon at the top right.
