@@ -750,6 +750,18 @@
                                     <property name="subtitle">Shows the folder's items in a random order, each once before any comes round again</property>
                                   </object>
                                 </child>
+                                <child>
+                                  <object class="AdwEntryRow" id="screenshot_directory_row">
+                                    <property name="title">Screenshot folder</property>
+                                    <property name="show-apply-button">true</property>
+                                  </object>
+                                </child>
+                                <child>
+                                  <object class="AdwEntryRow" id="screenshot_filename_row">
+                                    <property name="title">Screenshot file name</property>
+                                    <property name="show-apply-button">true</property>
+                                  </object>
+                                </child>
                               </object>
                             </child>
                           </object>

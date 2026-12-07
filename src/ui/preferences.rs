@@ -260,6 +260,10 @@ mod imp {
         #[template_child]
         pub mpv_args_row: TemplateChild<adw::EntryRow>,
         #[template_child]
+        pub screenshot_directory_row: TemplateChild<adw::EntryRow>,
+        #[template_child]
+        pub screenshot_filename_row: TemplateChild<adw::EntryRow>,
+        #[template_child]
         pub mpv_opengl_row: TemplateChild<adw::SwitchRow>,
         #[template_child]
         pub scaling_filter_row: TemplateChild<adw::ComboRow>,
@@ -485,6 +489,8 @@ impl PreferencesDialog {
         bind_port(settings, &imp.history_video_seconds_row, "history.video-seconds");
         bind_port(settings, &imp.history_video_percent_row, "history.video-percent");
         bind_port(settings, &imp.slideshow_delay_row, "viewer.slideshow-delay");
+        bind_text(settings, &imp.screenshot_directory_row, "screenshot.directory");
+        bind_text(settings, &imp.screenshot_filename_row, "screenshot.filename");
         // The history's options mean nothing while it is off, and each count's threshold means nothing while it is off.
         {
             let settings = settings.clone();
@@ -1802,6 +1808,15 @@ fn bind_thumbnail_size(settings: &Settings, row: &adw::ComboRow, key: &'static s
 }
 
 /// Keeps a port row in step with an integer setting, in both directions.
+/// Shows the string setting `key` in `row`, and saves the row's text to it when applied.
+fn bind_text(settings: &Settings, row: &adw::EntryRow, key: &'static str) {
+    row.set_text(&settings.string(key));
+    let settings = settings.clone();
+    row.connect_apply(move |row| {
+        let _ = settings.set_string(key, &row.text());
+    });
+}
+
 fn bind_port(settings: &Settings, row: &adw::SpinRow, key: &'static str) {
     row.set_value(f64::from(settings.int(key)));
     let settings = settings.clone();
