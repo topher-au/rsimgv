@@ -675,6 +675,13 @@ pub const ACTIONS: &[ActionInfo] = &[
     )
     .within(VIEWER, Scope::View)
     .keys(keys!["shift+n"]),
+    action(
+        "view.save-screenshot",
+        "Save Screenshot",
+        "camera-photo-symbolic",
+        "Save the picture, or the video's current frame, as a PNG in the screenshot folder, named by the screenshot file name template.",
+    )
+    .within(VIEWER, Scope::View),
     action("view.rotate", "Rotate", "object-rotate-right-symbolic", "Turn the picture or video by the angle bound: clockwise, or counter-clockwise with a negative angle.")
         .within(VIEWER, Scope::View)
         .taking(ValueInfo { label: "Degrees", unit: Unit::Degrees, min: -270.0, max: 270.0, step: 90.0, digits: 0, default: 90.0 }),

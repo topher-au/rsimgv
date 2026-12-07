@@ -1452,6 +1452,7 @@ impl Window {
             "view.toggle-slideshow-shuffle" => self.toggle_slideshow_shuffle(),
             "view.rotate" => {
                 let quarters = (value / 90.0).round() as i32;
+            "view.save-screenshot" => self.save_screenshot(),
                 viewer.reorient(move |orientation| (0..quarters.rem_euclid(4)).fold(orientation, |turned, _| turned.rotated_clockwise()));
             }
             "view.set-rotation" => viewer.reorient(|orientation| orientation.with_rotation(value)),
@@ -3528,6 +3529,26 @@ impl Window {
             if let Ok(view) = tabs.nth_page(index).child().downcast::<BrowseView>() {
                 view.set_covered(covered);
             }
+        }
+    }
+
+    /// Saves the viewer's picture or video frame as a PNG in the screenshot folder, and says where it went.
+    fn save_screenshot(&self) {
+        use crate::services::screenshot;
+        let (Some(texture), Some(item)) = (self.viewer_screenshot(), self.viewer_item()) else {
+            self.notify_error("There is no picture or video frame to save");
+            return;
+        };
+        let settings = crate::settings::app_settings();
+        let name = item.path.file_name().map(|name| std::path::Path::new(&name).file_stem().unwrap_or(&name).to_string_lossy().into_owned()).unwrap_or_default();
+        let now = glib::DateTime::now_local().expect("the local time");
+        let stem = screenshot::file_stem(&settings.string("screenshot.filename"), &name, &now);
+        let folder = screenshot::folder(&settings.string("screenshot.directory"));
+        let path = screenshot::free_path(&folder, &stem);
+        let saved = std::fs::create_dir_all(&folder).and_then(|()| std::fs::write(&path, texture.save_to_png_bytes()));
+        match saved {
+            Ok(()) => self.notify(&format!("Saved screenshot {}", path.display())),
+            Err(err) => self.notify_error(&format!("Cannot save the screenshot to {}: {err}", path.display())),
         }
     }
 
