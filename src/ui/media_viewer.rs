@@ -2163,6 +2163,11 @@ impl MediaViewer {
         }
     }
 
+    /// Whether the chapter list is open over the video. A press in it reaches the window as well, so it is not a click on the video.
+    pub fn chapters_open(&self) -> bool {
+        self.imp().controls.is_chapters_open()
+    }
+
     /// Goes to the start of the next chapter, or of the previous one, where there is one to go to; otherwise does nothing.
     pub fn seek_chapter(&self, forward: bool) {
         let imp = self.imp();

@@ -2735,7 +2735,8 @@ impl Window {
     /// `x` and `y` are where the press landed in the window.
     fn run_primary_button(&self, button: u32, x: f64, y: f64) {
         let Some(settings) = self.imp().settings.get() else { return };
-        if !self.over_viewer(x, y) {
+        // A press in the chapter list, or outside it to close it, is not a click on the video.
+        if !self.over_viewer(x, y) || self.imp().viewer.chapters_open() {
             return;
         }
         let setting = match button {
