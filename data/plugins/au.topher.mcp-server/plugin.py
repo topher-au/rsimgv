@@ -910,7 +910,7 @@ class Plugin:
                 result = {
                     "protocolVersion": version,
                     "capabilities": {"tools": {"listChanged": False}},
-                    "serverInfo": {"name": "rsimgv", "version": "0.1.2"},
+                    "serverInfo": {"name": "rsimgv", "version": rsimgv.__version__},
                     "instructions": "Controls the rsimgv media viewer and file explorer. Start with get_status. "
                                     "Use list_actions and run_action for anything without its own tool.",
                 }

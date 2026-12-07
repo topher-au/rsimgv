@@ -43,6 +43,7 @@ pub fn install(py: Python<'_>) -> PyResult<()> {
     }
 
     let module = PyModule::new(py, "rsimgv")?;
+    module.add("__version__", env!("CARGO_PKG_VERSION"))?;
     module.add_class::<Host>()?;
     module.add_class::<Ui>()?;
     module.add("host", Py::new(py, Host)?)?;
