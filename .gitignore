@@ -16,3 +16,4 @@
 # Editor files
 .idea/
 __pycache__/
+/opencode.json
