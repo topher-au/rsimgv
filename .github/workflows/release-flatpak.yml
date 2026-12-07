@@ -20,7 +20,7 @@ jobs:
         with:
           bundle: rsimgv.flatpak
           manifest-path: packaging/flatpak/au.topher.rsimgv.yml
-          cache-key: flatpak-${{ github.sha }}
+          cache-key: flatpak-${{ hashFiles('packaging/flatpak/au.topher.rsimgv.yml') }}
       - uses: actions/upload-artifact@v4
         with:
           name: flatpak

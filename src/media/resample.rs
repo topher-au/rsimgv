@@ -50,15 +50,9 @@ pub fn resample(picture: &Picture, area: Rect, width: i32, height: i32, quality:
 /// premultiplied pixels are never brighter than their alpha.
 fn sharpened(picture: &Mat) -> opencv::Result<Mat> {
     let mut blurred = Mat::default();
-    imgproc::gaussian_blur(
-        picture,
-        &mut blurred,
-        Size::new(0, 0),
-        SHARPEN_SIGMA,
-        SHARPEN_SIGMA,
-        core::BORDER_DEFAULT,
-        core::AlgorithmHint::ALGO_HINT_DEFAULT,
-    )?;
+    // The `_def` form leaves out the arguments that have defaults: the vertical sigma, which 0 makes follow the
+    // horizontal one, the border type, and from OpenCV 4.11 the algorithm hint, which 4.10 does not have.
+    imgproc::gaussian_blur_def(picture, &mut blurred, Size::new(0, 0), SHARPEN_SIGMA)?;
     let mut sharp = Mat::default();
     core::add_weighted(picture, 1.0 + SHARPEN_AMOUNT, &blurred, -SHARPEN_AMOUNT, 0.0, &mut sharp, -1)?;
 

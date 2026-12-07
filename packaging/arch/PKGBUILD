@@ -4,7 +4,7 @@
 #   scripts/dist.sh && cd packaging/arch && makepkg -si
 
 pkgname=rsimgv
-pkgver=0.1.0
+pkgver=0.1.2
 pkgrel=1
 pkgdesc='Integrated file explorer and media viewer for GNOME'
 arch=('x86_64')
