@@ -19,6 +19,8 @@ use crate::vfs::Location;
 /// Space between items horizontally and vertically, in pixels.
 const SPACING_X: i32 = 8;
 const SPACING_Y: i32 = 8;
+/// How far the cursor's glow reaches past its item, in pixels; see `_browse_view.scss`.
+const GLOW_ROOM: i32 = 14;
 /// The most layouts the view is put back after a reflow over, in case the rows never settle.
 const MAX_RESTORE_PASSES: u8 = 20;
 
@@ -339,6 +341,11 @@ mod imp {
             let obj = self.obj();
             obj.set_hexpand(true);
             obj.set_focusable(true);
+            // The cursor's glow reaches past its item, so the grid is inset to leave it room inside the scroller.
+            obj.set_margin_start(GLOW_ROOM);
+            obj.set_margin_end(GLOW_ROOM);
+            obj.set_margin_top(GLOW_ROOM);
+            obj.set_margin_bottom(GLOW_ROOM);
             // The scroller holds the grid in a viewport, which scrolls to whatever takes the focus. The grid is as tall as all
             // its rows and is what takes the focus, so that would scroll to its top whenever the focus came back to it, such as
             // when a dialog closes. The grid scrolls to the item selected itself.
@@ -680,8 +687,11 @@ impl ItemGrid {
         let table = self.table(width);
         let row = position as usize / columns.count as usize;
         let Some(&height) = table.heights.get(row) else { return };
+        // The scroller's coordinates start at the grid's margin, and the cursor's glow reaches that far beyond its item
+        // on each side. The glow is brought into view with the item, so the scroller's edge does not cut it off.
+        let room = f64::from(GLOW_ROOM);
         let top = f64::from(table.tops[row]);
-        let bottom = top + f64::from(height);
+        let bottom = top + f64::from(height) + 2.0 * room;
         let page = adjustment.page_size();
         if top < adjustment.value() {
             adjustment.set_value(top);

@@ -10,13 +10,13 @@
   background-color: color-mix(in srgb, currentColor 8%, transparent);
 }
 
-// The cursor's item, the primary selection: a thick ring with a glow around it. Marked items only get a tint, so the
+// The cursor's item, the primary selection: a ring with a glow around it. Marked items only get a tint, so the
 // two read differently even when the cursor is on a marked item.
 .rsimgv-item.selected {
-  background-color: color-mix(in srgb, var(--accent-color) 20%, transparent);
+  background-color: color-mix(in srgb, var(--accent-color) 16%, transparent);
   box-shadow:
-    0 0 0 3px var(--accent-color),
-    0 0 14px 3px color-mix(in srgb, var(--accent-color) 70%, transparent);
+    0 0 0 2px var(--accent-color),
+    0 0 12px 2px color-mix(in srgb, var(--accent-color) 55%, transparent);
 }
 
 // An item marked with others for acting on together.
