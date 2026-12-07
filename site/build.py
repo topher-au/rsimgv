@@ -10,6 +10,7 @@ A page is a file with `key: value` header lines, a line holding `---`, then HTML
   {{include _file.html}}         the fragment content/_file.html
   {{shot name "Caption"}}        a figure of assets/screenshots/name.webp that opens in a lightbox
   {{root}}                       the path from this page back to the site root
+  {{version}}                    the project version, from Cargo.toml
 """
 
 import html
@@ -24,6 +25,7 @@ CONTENT = ROOT / "content"
 OUT = ROOT / "public"
 SITE = "rsimgv"
 REPO = "https://github.com/topher-au/rsimgv"
+VERSION = re.search(r'^version = "(.*)"$', (ROOT.parent / "Cargo.toml").read_text(), re.M).group(1)
 
 # The documentation, in reading order: (slug, sidebar title) grouped under a heading.
 DOCS = [
@@ -86,7 +88,7 @@ def expand(body, root):
 
     body = re.sub(r"\{\{include ([\w./-]+)\}\}", include, body)
     body = re.sub(r'\{\{shot ([\w-]+) "([^"]*)"\}\}', shot, body)
-    return body.replace("{{root}}", root)
+    return body.replace("{{root}}", root).replace("{{version}}", VERSION)
 
 
 def add_ids(body):
