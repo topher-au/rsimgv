@@ -18,7 +18,6 @@ python3 site/build.py --serve    # builds, then serves http://localhost:8000
 
 ## Deployment
 
-- **Gitea:** `.gitea/workflows/deploy-site.yml` builds and rsyncs `site/public/` to the nginx web root.
 - **GitHub Pages:** `.github/workflows/pages.yml` builds and publishes `site/public/`. In the GitHub
   repository, set *Settings → Pages → Source* to *GitHub Actions* once.
 
