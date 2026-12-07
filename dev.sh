@@ -21,6 +21,13 @@ export RSIMGV_GRESOURCE="$PWD/builddir/rsimgv.gresource"
 export RSIMGV_SVP_PLUGINS="$PWD/builddir"
 export RSIMGV_PLUGINS="$PWD/data/plugins"
 
+# Linking dominates an incremental rebuild of the debug binary, and mold links it in less than half the time of the
+# default linker. It is used only here, so packaging builds are unaffected. CARGO_BUILD_RUSTFLAGS is used rather than
+# RUSTFLAGS, so the svpflow build keeps the flags of its own Cargo config.
+if command -v mold >/dev/null 2>&1 && [ -z "${CARGO_BUILD_RUSTFLAGS:-}" ]; then
+    export CARGO_BUILD_RUSTFLAGS="-C link-arg=-fuse-ld=mold"
+fi
+
 # Compiled every time, so a renamed or edited schema is never stale. It is exported before a Cargo command too, so
 # `cargo run` and `cargo test` use the schema beside the source rather than an installed one that may be older.
 mkdir -p builddir/data
