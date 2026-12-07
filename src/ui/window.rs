@@ -2846,10 +2846,14 @@ impl Window {
     }
 
     /// Whether a drag held with `gesture` may move the window: it starts over the media viewer while the viewer is
-    /// open, the Mouse setting turns window dragging on, and any key it needs is held.
+    /// open and not editing a crop, the Mouse setting turns window dragging on, and any key it needs is held.
     fn may_drag_window(&self, gesture: &gtk::GestureDrag) -> bool {
         let Some(settings) = self.imp().settings.get() else { return false };
         if !settings.boolean("mouse.drag-window") {
+            return false;
+        }
+        // The crop's edges are dragged with the same button, so the window must not take the drag from them.
+        if self.imp().viewer.is_crop_editing() {
             return false;
         }
         let Some((x, y)) = gesture.start_point() else { return false };
