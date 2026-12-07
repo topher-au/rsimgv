@@ -15,7 +15,7 @@ import sys
 import urllib.error
 import urllib.request
 
-DEFAULT_URL = "http://10.0.0.96:9008/ipc"
+DEFAULT_URL = "http://127.0.0.1:9780/ipc"
 TIMEOUT = 30
 
 
