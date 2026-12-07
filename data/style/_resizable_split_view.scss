@@ -3,15 +3,18 @@
   background-color: var(--window-bg-color);
 }
 
-// The sidebar that owns the active context: an accent gradient fades up from its bottom edge.
-.sidebar-pane.active-context,
-.overlay-pane.active-context {
-  background-image: linear-gradient(
-    to top,
-    color-mix(in srgb, var(--accent-bg-color) 65%, transparent) 0,
-    color-mix(in srgb, var(--accent-bg-color) 25%, transparent) 4px,
-    transparent 12px
-  );
+// The main window keeps its rounded top corners but has square bottom ones, so the panes run into the corners and
+// the line along their bottoms runs straight to them.
+window.rsimgv-window.csd,
+window.rsimgv-window.csd > decoration {
+  border-bottom-left-radius: 0;
+  border-bottom-right-radius: 0;
+}
+
+// The line along the bottom of the pane that owns the active context, a sidebar or the content. It is a layer over the
+// window, so it shows over whatever the pane holds.
+.context-line {
+  background-color: var(--accent-bg-color);
 }
 
 // Grip on the sidebar's inner edge, dragged to resize the sidebar.

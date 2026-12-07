@@ -154,9 +154,12 @@ mod imp {
         pub(super) playlist_shown: Cell<bool>,
         /// Whether the viewer made the window fullscreen when it opened, so closing it leaves fullscreen again.
         pub(super) viewer_fullscreened: Cell<bool>,
-        /// The sidebar whose context the bottom gradient marks. It is kept when the focus moves into the content, so
-        /// the gradient stays put rather than blinking with the focus.
-        pub(super) active_sidebar: Cell<Option<Scope>>,
+        /// The context the bottom gradient marks. It is kept when the focus moves somewhere that is none of them, such
+        /// as a popover, so the gradient stays put rather than blinking with the focus.
+        pub(super) active_context: Cell<Option<FocusPane>>,
+        /// The accent line over the bottom of the active context, and the pane it is laid along.
+        pub(super) context_line: std::cell::OnceCell<gtk::Box>,
+        pub(super) line_target: RefCell<Option<glib::WeakRef<gtk::Widget>>>,
         /// The keybinding handler, detached when the window closes.
         pub(super) key_handler: std::cell::OnceCell<ActionKeyHandler>,
         pub(super) settings: std::cell::OnceCell<Settings>,
@@ -381,6 +384,7 @@ impl Window {
         let _ = window.imp().playlist_panel.set(panel);
         window.setup_playlist_splits(settings);
         window.setup_chat_split(settings);
+        window.setup_context_line();
         GtkWindowExt::connect_focus_widget_notify(&window, |window| window.update_context_highlights());
         if settings.boolean("playlist.detached") {
             window.detach_playlist(settings);
@@ -1448,11 +1452,11 @@ impl Window {
             "view.toggle-thumbnail-bar-pin" => self.toggle_setting("viewer.thumbnail-bar.pinned"),
             "view.toggle-thumbnail-bar-overlay" => self.toggle_setting("viewer.thumbnail-bar.overlay"),
             "view.toggle-status-bar" => self.toggle_setting("viewer.status-bar.shown"),
+            "view.save-screenshot" => self.save_screenshot(),
             "view.toggle-slideshow" => viewer.toggle_auto_advance(),
             "view.toggle-slideshow-shuffle" => self.toggle_slideshow_shuffle(),
             "view.rotate" => {
                 let quarters = (value / 90.0).round() as i32;
-            "view.save-screenshot" => self.save_screenshot(),
                 viewer.reorient(move |orientation| (0..quarters.rem_euclid(4)).fold(orientation, |turned, _| turned.rotated_clockwise()));
             }
             "view.set-rotation" => viewer.reorient(|orientation| orientation.with_rotation(value)),
@@ -1482,11 +1486,11 @@ impl Window {
             "image.compare-upscaled" => self.compare_upscaled(),
             "video.play-pause" => viewer.toggle_playback(),
             "video.seek" => viewer.seek((value * 1_000_000.0) as i64),
+            "video.chapter" => viewer.seek_chapter(target == "next"),
             "video.frame-seek" => viewer.frame_seek(value.round() as i64),
             "video.set-speed" => viewer.set_speed(value),
             "video.adjust-speed" => viewer.adjust_speed(value / 100.0),
             "video.volume" => self.adjust_volume(value / 100.0, VolumeTarget::from_name(target).unwrap_or_default()),
-            "video.chapter" => viewer.seek_chapter(target == "next"),
             "video.mute" => viewer.toggle_mute(),
             "video.repeat" => viewer.toggle_repeat(),
             "video.toggle-svp" => self.toggle_setting("video.svp.enabled"),
@@ -1583,23 +1587,118 @@ impl Window {
         }
     }
 
-    /// Marks the sidebar that holds the focus as the active context.
+    /// Marks the context that holds the focus as the active one: a gradient stays along the bottom of it, and it
+    /// pulses when the context changes.
     fn update_context_highlights(&self) {
         let imp = self.imp();
-        // A sidebar keeps the gradient when the focus moves into the content; another sidebar taking the focus moves it.
+        let viewer = self.viewer_is_open();
+        let browse = self.active_browse();
+        let previous = imp.active_context.get();
         if self.focus_is_within(&*imp.tree) {
-            imp.active_sidebar.set(Some(Scope::Tree));
+            imp.active_context.set(Some(FocusPane::Tree));
         } else if imp.playlist_panel.get().is_some_and(PlaylistPanel::has_focus) {
-            imp.active_sidebar.set(Some(Scope::Playlist));
+            imp.active_context.set(Some(FocusPane::Playlist));
+        } else if self.focus_is_within(&*imp.viewer) || browse.as_ref().is_some_and(|browse| self.focus_is_within(browse)) {
+            imp.active_context.set(Some(FocusPane::Content));
         }
-        // The media player frame is its own context, so no sidebar is marked while it is open.
-        let active = if self.viewer_is_open() { None } else { imp.active_sidebar.get() };
-        let tree = active == Some(Scope::Tree) && imp.split.show_sidebar();
-        let playlist = active == Some(Scope::Playlist)
+        let active = imp.active_context.get();
+        // The media player frame covers the sidebars, so none is marked while it is open.
+        let tree = active == Some(FocusPane::Tree) && !viewer && imp.split.show_sidebar();
+        let playlist = active == Some(FocusPane::Playlist)
+            && !viewer
             && (imp.playlist_window.borrow().is_some() || self.active_playlist_split().show_sidebar());
         imp.split.set_sidebar_active(tree);
         imp.playlist_split.set_sidebar_active(playlist);
         imp.viewer.playlist_split().set_sidebar_active(false);
+        // The content is marked on the viewer while it is open, else on the selected tab's browse view.
+        let content = active == Some(FocusPane::Content);
+        mark_active(imp.viewer.upcast_ref(), content && viewer);
+        for position in 0..imp.tab_view.n_pages() {
+            let page = imp.tab_view.nth_page(position);
+            let selected = browse.as_ref().is_some_and(|browse| *browse.upcast_ref::<gtk::Widget>() == page.child());
+            mark_active(&page.child(), content && !viewer && selected);
+        }
+        let holder = self.context_widget(active).and_then(|widget| active_holder(&widget));
+        let before = imp.line_target.borrow().as_ref().and_then(|target| target.upgrade());
+        // The media frame does not keep the line: it only flashes when the frame is activated.
+        if let Some(line) = imp.context_line.get() {
+            let media = holder.as_ref().is_some_and(|holder| *holder == *imp.viewer.upcast_ref::<gtk::Widget>());
+            if media {
+                line.add_css_class("flash-only");
+            } else {
+                line.remove_css_class("flash-only");
+            }
+        }
+        let moved = holder.is_some() && before != holder;
+        *imp.line_target.borrow_mut() = holder.map(|holder| holder.downgrade());
+        if moved && previous.is_some() {
+            self.pulse_line();
+        }
+    }
+
+    /// Puts the accent line over the content, as a layer above the window's pages so nothing in the pane covers it.
+    fn setup_context_line(&self) {
+        let imp = self.imp();
+        let line = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        line.add_css_class("context-line");
+        line.set_halign(gtk::Align::Start);
+        line.set_valign(gtk::Align::Start);
+        line.set_can_target(false);
+        line.set_focusable(false);
+        line.set_visible(false);
+        imp.message_layer.add_overlay(&line);
+        let _ = imp.context_line.set(line);
+        let weak = self.downgrade();
+        imp.message_layer.add_tick_callback(move |_, _| {
+            if let Some(window) = weak.upgrade() {
+                window.place_context_line();
+            }
+            glib::ControlFlow::Continue
+        });
+    }
+
+    /// Lays the accent line along the bottom of the pane it marks, following the pane as it moves and resizes.
+    fn place_context_line(&self) {
+        let imp = self.imp();
+        let Some(line) = imp.context_line.get() else { return };
+        let target = imp.line_target.borrow().as_ref().and_then(|target| target.upgrade());
+        let bounds = target.filter(|target| target.is_mapped()).and_then(|target| target.compute_bounds(&*imp.message_layer));
+        match bounds {
+            Some(bounds) if bounds.width() >= 1.0 => {
+                let bottom = (bounds.y() + bounds.height()).round() as i32;
+                line.set_margin_start(bounds.x().round() as i32);
+                line.set_margin_top((bottom - CONTEXT_LINE_HEIGHT).max(0));
+                line.set_width_request(bounds.width().round() as i32);
+                line.set_height_request(CONTEXT_LINE_HEIGHT);
+                line.set_visible(true);
+            }
+            _ => line.set_visible(false),
+        }
+    }
+
+    /// Flashes the accent line brighter for a moment, which the style sheet fades back.
+    fn pulse_line(&self) {
+        let Some(line) = self.imp().context_line.get() else { return };
+        line.remove_css_class("focus-pulse");
+        line.add_css_class("focus-pulse");
+        let line = line.downgrade();
+        glib::timeout_add_local_once(FOCUS_PULSE, move || {
+            if let Some(line) = line.upgrade() {
+                line.remove_css_class("focus-pulse");
+            }
+        });
+    }
+
+    /// The widget the pulse for `pane` outlines.
+    fn context_widget(&self, pane: Option<FocusPane>) -> Option<gtk::Widget> {
+        let imp = self.imp();
+        match pane? {
+            FocusPane::Tree if !self.viewer_is_open() && imp.split.show_sidebar() => Some(imp.tree.clone().upcast()),
+            FocusPane::Tree => None,
+            FocusPane::Playlist => imp.playlist_panel.get().map(|panel| panel.content().clone().upcast()),
+            FocusPane::Content if self.viewer_is_open() => Some(imp.viewer.clone().upcast()),
+            FocusPane::Content => self.active_browse().map(|browse| browse.upcast()),
+        }
     }
 
     /// Where the keyboard focus is: in the folder tree, in the playlist, or else in the content, the browse view or the
@@ -1646,25 +1745,25 @@ impl Window {
     /// window.
     fn focus_pane(&self, pane: FocusPane) {
         let imp = self.imp();
-        let (widget, name): (gtk::Widget, &str) = match pane {
+        let name = match pane {
             FocusPane::Tree => {
                 self.set_show_sidebar(true);
-                (imp.tree.clone().upcast(), "Folder Tree")
+                "Folder Tree"
             }
             FocusPane::Playlist => {
-                let Some(panel) = imp.playlist_panel.get() else { return };
+                if imp.playlist_panel.get().is_none() {
+                    return;
+                }
                 let detached = imp.playlist_window.borrow().clone();
                 match detached {
                     Some(detached) => gtk::prelude::GtkWindowExt::present(&detached),
                     None => self.active_playlist_split().set_show_sidebar(true),
                 }
-                (panel.content().clone().upcast(), "Playlist")
+                "Playlist"
             }
-            FocusPane::Content if self.viewer_is_open() => (imp.viewer.clone().upcast(), "Viewer"),
-            FocusPane::Content => match self.active_browse() {
-                Some(browse) => (browse.upcast(), "Browser"),
-                None => return,
-            },
+            FocusPane::Content if self.viewer_is_open() => "Viewer",
+            FocusPane::Content if self.active_browse().is_some() => "Browser",
+            FocusPane::Content => return,
         };
         // A pane that was hidden may not be on screen yet, so the focus is tried again once it is.
         if !self.give_focus(pane) {
@@ -1675,7 +1774,7 @@ impl Window {
                 }
             });
         }
-        pulse(&widget);
+        self.pulse_line();
         self.messages().show(Message::notification(format!("Focus: {name}")).level(Level::Info).lasting(FOCUS_NOTICE));
     }
 
@@ -3476,6 +3575,26 @@ impl Window {
         self.imp().viewer.screenshot()
     }
 
+    /// Saves the viewer's picture or video frame as a PNG in the screenshot folder, and says where it went.
+    fn save_screenshot(&self) {
+        use crate::services::screenshot;
+        let (Some(texture), Some(item)) = (self.viewer_screenshot(), self.viewer_item()) else {
+            self.notify_error("There is no picture or video frame to save");
+            return;
+        };
+        let settings = crate::settings::app_settings();
+        let name = item.path.file_name().map(|name| std::path::Path::new(&name).file_stem().unwrap_or(&name).to_string_lossy().into_owned()).unwrap_or_default();
+        let now = glib::DateTime::now_local().expect("the local time");
+        let stem = screenshot::file_stem(&settings.string("screenshot.filename"), &name, &now);
+        let folder = screenshot::folder(&settings.string("screenshot.directory"));
+        let path = screenshot::free_path(&folder, &stem);
+        let saved = std::fs::create_dir_all(&folder).and_then(|()| std::fs::write(&path, texture.save_to_png_bytes()));
+        match saved {
+            Ok(()) => self.notify(&format!("Saved screenshot {}", path.display())),
+            Err(err) => self.notify_error(&format!("Cannot save the screenshot to {}: {err}", path.display())),
+        }
+    }
+
     /// The item the viewer shows, while the viewer is open. See `MediaViewer::shown_item`.
     pub fn viewer_item(&self) -> Option<ShownItem> {
         if !self.viewer_is_open() {
@@ -3572,26 +3691,6 @@ impl Window {
             if let Ok(view) = tabs.nth_page(index).child().downcast::<BrowseView>() {
                 view.set_covered(covered);
             }
-        }
-    }
-
-    /// Saves the viewer's picture or video frame as a PNG in the screenshot folder, and says where it went.
-    fn save_screenshot(&self) {
-        use crate::services::screenshot;
-        let (Some(texture), Some(item)) = (self.viewer_screenshot(), self.viewer_item()) else {
-            self.notify_error("There is no picture or video frame to save");
-            return;
-        };
-        let settings = crate::settings::app_settings();
-        let name = item.path.file_name().map(|name| std::path::Path::new(&name).file_stem().unwrap_or(&name).to_string_lossy().into_owned()).unwrap_or_default();
-        let now = glib::DateTime::now_local().expect("the local time");
-        let stem = screenshot::file_stem(&settings.string("screenshot.filename"), &name, &now);
-        let folder = screenshot::folder(&settings.string("screenshot.directory"));
-        let path = screenshot::free_path(&folder, &stem);
-        let saved = std::fs::create_dir_all(&folder).and_then(|()| std::fs::write(&path, texture.save_to_png_bytes()));
-        match saved {
-            Ok(()) => self.notify(&format!("Saved screenshot {}", path.display())),
-            Err(err) => self.notify_error(&format!("Cannot save the screenshot to {}: {err}", path.display())),
         }
     }
 
@@ -5533,19 +5632,30 @@ enum FocusPane {
 }
 
 /// How long the line along the bottom of a pane the focus moved to stays up, and how long its name does.
-const FOCUS_PULSE: std::time::Duration = std::time::Duration::from_millis(700);
+const FOCUS_PULSE: std::time::Duration = std::time::Duration::from_millis(350);
+/// The height of the accent line along the bottom of the active context, in pixels.
+const CONTEXT_LINE_HEIGHT: i32 = 3;
 const FOCUS_NOTICE: std::time::Duration = std::time::Duration::from_millis(1200);
 
-/// Outlines `widget` for a moment, which the style sheet fades out.
-fn pulse(widget: &gtk::Widget) {
-    widget.remove_css_class("focus-pulse");
-    widget.add_css_class("focus-pulse");
-    let widget = widget.downgrade();
-    glib::timeout_add_local_once(FOCUS_PULSE, move || {
-        if let Some(widget) = widget.upgrade() {
-            widget.remove_css_class("focus-pulse");
+/// Marks or unmarks `widget` as holding the active context, which the style sheet draws as a gradient along its bottom.
+fn mark_active(widget: &gtk::Widget, active: bool) {
+    if active {
+        widget.add_css_class("active-context");
+    } else {
+        widget.remove_css_class("active-context");
+    }
+}
+
+/// The widget that is marked as the active context: `widget` or the pane that holds it.
+fn active_holder(widget: &gtk::Widget) -> Option<gtk::Widget> {
+    let mut candidate = Some(widget.clone());
+    while let Some(current) = candidate {
+        if current.has_css_class("active-context") {
+            return Some(current);
         }
-    });
+        candidate = current.parent();
+    }
+    None
 }
 
 fn bound_action(map: &impl IsA<gio::ActionMap>, window: &glib::WeakRef<Window>, name: &str, run: fn(&Window)) {

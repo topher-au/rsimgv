@@ -10,20 +10,38 @@
 
 @import "content_pane";
 
-// The line that fades along the bottom of the pane the focus moved to.
+// The accent line along the bottom of the pane the focus moved to flashes brighter, then fades back to its steady color.
 @keyframes focus-pulse {
   from {
-    border-bottom-color: #{"var(--accent-bg-color)"};
+    background-color: #{"color-mix(in srgb, var(--accent-bg-color) 45%, white)"};
   }
 
   to {
-    border-bottom-color: #{"color-mix(in srgb, var(--accent-bg-color) 0%, transparent)"};
+    background-color: #{"var(--accent-bg-color)"};
   }
 }
 
-.focus-pulse {
-  border-bottom: 3px solid transparent;
-  animation: focus-pulse 700ms ease-out;
+// The media frame has no steady line: its flash fades to nothing.
+@keyframes focus-flash {
+  from {
+    background-color: #{"color-mix(in srgb, var(--accent-bg-color) 45%, white)"};
+  }
+
+  to {
+    background-color: #{"color-mix(in srgb, var(--accent-bg-color) 0%, transparent)"};
+  }
+}
+
+.context-line.flash-only {
+  background-color: transparent;
+}
+
+.context-line.flash-only.focus-pulse {
+  animation: focus-flash 350ms ease-out;
+}
+
+.context-line.focus-pulse {
+  animation: focus-pulse 350ms ease-out;
 }
 
 // The scope of an action in the keybindings editor's action picker.
