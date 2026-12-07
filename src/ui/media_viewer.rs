@@ -2163,6 +2163,13 @@ impl MediaViewer {
         }
     }
 
+    /// Whether `widget`, such as the one under a click, is the picture or video frame itself, not the controls or anything
+    /// else laid over it.
+    pub fn is_frame(&self, widget: &gtk::Widget) -> bool {
+        let pages = self.imp().pages.upcast_ref::<gtk::Widget>();
+        widget == pages || widget.is_ancestor(pages)
+    }
+
     /// Whether the chapter list is open over the video. A press in it reaches the window as well, so it is not a click on the video.
     pub fn chapters_open(&self) -> bool {
         self.imp().controls.is_chapters_open()
