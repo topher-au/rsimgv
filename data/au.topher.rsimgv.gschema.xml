@@ -819,6 +819,17 @@
       <default>'play-pause'</default>
       <summary>What the left button does when clicked on the media viewer: none, play-pause, mute, fullscreen or context-menu</summary>
     </key>
+    <key name="double-click" type="s">
+      <choices>
+        <choice value="none"/>
+        <choice value="play-pause"/>
+        <choice value="mute"/>
+        <choice value="fullscreen"/>
+        <choice value="context-menu"/>
+      </choices>
+      <default>'fullscreen'</default>
+      <summary>What double-clicking the left button on the media viewer does: none, play-pause, mute, fullscreen or context-menu</summary>
+    </key>
     <key name="primary-middle" type="s">
       <choices>
         <choice value="none"/>

@@ -276,6 +276,8 @@ mod imp {
         #[template_child]
         pub primary_middle_row: TemplateChild<adw::ComboRow>,
         #[template_child]
+        pub double_click_row: TemplateChild<adw::ComboRow>,
+        #[template_child]
         pub primary_right_row: TemplateChild<adw::ComboRow>,
         #[template_child]
         pub drag_window_row: TemplateChild<adw::SwitchRow>,
@@ -1053,7 +1055,7 @@ fn bind_switches(settings: &Settings, imp: &imp::PreferencesDialog) {
 
 /// Binds each combo row to a string setting whose value is one of `choices`, by position in the row.
 fn bind_choices(settings: &Settings, imp: &imp::PreferencesDialog) {
-    let combos: [(&str, &glib::Object, &[&str]); 28] = [
+    let combos: [(&str, &glib::Object, &[&str]); 29] = [
         ("browse.tree-monitoring", imp.tree_monitoring_row.upcast_ref(), &["off", "expanded", "visible"]),
         ("browse.video-frame-previews", imp.video_frame_previews_row.upcast_ref(), &["none", "frames", "embedded"]),
         ("thumbnails.aggression", imp.thumbnail_aggression_row.upcast_ref(), &["low", "standard", "increased", "high", "extreme"]),
@@ -1063,6 +1065,7 @@ fn bind_choices(settings: &Settings, imp: &imp::PreferencesDialog) {
         ("browse.sort.by", imp.default_sort_by_row.upcast_ref(), &["name", "modified", "size", "type"]),
         ("browse.sort.order", imp.default_sort_order_row.upcast_ref(), &["ascending", "descending"]),
         ("mouse.primary-left", imp.primary_left_row.upcast_ref(), &["none", "play-pause", "mute", "fullscreen", "context-menu"]),
+        ("mouse.double-click", imp.double_click_row.upcast_ref(), &["none", "play-pause", "mute", "fullscreen", "context-menu"]),
         ("mouse.primary-middle", imp.primary_middle_row.upcast_ref(), &["none", "play-pause", "mute", "fullscreen", "context-menu"]),
         ("mouse.primary-right", imp.primary_right_row.upcast_ref(), &["none", "play-pause", "mute", "fullscreen", "context-menu"]),
         ("mouse.drag-window-modifier", imp.drag_window_modifier_row.upcast_ref(), &["none", "ctrl", "shift", "alt", "super"]),

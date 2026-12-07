@@ -2681,10 +2681,10 @@ impl Window {
         buttons.set_button(0);
         buttons.connect_pressed({
             let weak = self.downgrade();
-            move |gesture, _, x, y| {
+            move |gesture, presses, x, y| {
                 let Some(window) = weak.upgrade() else { return };
                 match gesture.current_button() {
-                    button @ (1 | 2 | 3) => window.run_primary_button(button, x, y),
+                    button @ (1 | 2 | 3) => window.run_primary_button(button, presses, x, y),
                     8 => window.run_mouse_setting("mouse.back"),
                     9 => window.run_mouse_setting("mouse.forward"),
                     _ => {}
@@ -2732,8 +2732,8 @@ impl Window {
     }
 
     /// Runs what the primary button `button` does when it is pressed over the media viewer, as the Mouse settings say.
-    /// `x` and `y` are where the press landed in the window.
-    fn run_primary_button(&self, button: u32, x: f64, y: f64) {
+    /// `presses` counts the presses in a row, as for a double-click. `x` and `y` are where the press landed in the window.
+    fn run_primary_button(&self, button: u32, presses: i32, x: f64, y: f64) {
         let Some(settings) = self.imp().settings.get() else { return };
         // A press in the chapter list, or outside it to close it, is not a click on the video.
         // Only the frame itself counts, not the controls or anything else laid over it.
@@ -2841,10 +2841,26 @@ impl Window {
         let viewer = &self.imp().viewer;
         let speed = f64::from(settings.int("mouse.scroll.speed")) / 100.0;
         // A trackpad sends small amounts, so a notch counts as at most one.
+            // The second press of a double-click runs its own action; a third, or more, runs nothing.
+            1 if presses == 2 => "mouse.double-click",
+            1 if presses > 2 => return,
         let notch = dy.clamp(-1.0, 1.0);
         let used = if viewer.shows_video() {
             match settings.string("mouse.scroll.video").as_str() {
                 "volume" => self.run_action("video.volume", Some(-notch * WHEEL_VOLUME_STEP * speed)),
+        if setting == "mouse.double-click" {
+            // The first press of the double-click already ran the left button's action. Play or pause and mute are
+            // toggles, so they are toggled back, rather than leaving the double-click's action to be changed by them.
+            match settings.string("mouse.primary-left").as_str() {
+                "play-pause" => {
+                    self.perform("video.play-pause", Call::default());
+                }
+                "mute" => {
+                    self.perform("video.mute", Call::default());
+                }
+                _ => {}
+            }
+        }
                 "seek" => self.run_action("video.seek", Some(-notch * WHEEL_SEEK_STEP * speed)),
                 "step" => self.step_by_scroll(notch),
                 _ => false,
