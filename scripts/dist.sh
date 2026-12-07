@@ -28,7 +28,7 @@ if [ "$arch" = true ] && [ "$out" != packaging/arch ]; then
   exit 2
 fi
 
-version=$(sed -n "s/^  version: '\(.*\)',$/\1/p" meson.build)
+version=$(scripts/version.sh)
 prefix="rsimgv-$version"
 
 # `git submodule status` prints a leading space when the checkout matches the recorded commit, '+' when it

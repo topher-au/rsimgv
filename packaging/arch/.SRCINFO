@@ -5,6 +5,7 @@ pkgbase = rsimgv
 	arch = x86_64
 	license = GPL-3.0-or-later
 	makedepends = cargo
+	makedepends = clang
 	makedepends = meson
 	makedepends = ninja
 	makedepends = pkgconf
@@ -12,7 +13,9 @@ pkgbase = rsimgv
 	depends = gtk4>=4.14
 	depends = libadwaita>=1.6
 	depends = mpv
+	depends = opencv
 	depends = glib2
+	options = !lto
 	source = rsimgv-0.1.2.tar.gz
 	sha256sums = SKIP
 

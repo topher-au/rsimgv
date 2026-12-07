@@ -15,9 +15,9 @@ jobs:
           submodules: recursive
       - name: Check the tag matches the project version
         run: |
-          version=$(sed -n "s/^  version: '\(.*\)',$/\1/p" meson.build)
+          version=$(scripts/version.sh)
           if [ "v$version" != "$GITHUB_REF_NAME" ]; then
-            echo "error: tag $GITHUB_REF_NAME does not match meson.build version $version" >&2
+            echo "error: tag $GITHUB_REF_NAME does not match the Cargo.toml version $version" >&2
             exit 1
           fi
       - run: scripts/dist.sh dist

@@ -13,7 +13,7 @@ cd "$(dirname "$0")/../.."
 root=$PWD
 out=$(realpath -m "${1:-dist}")
 
-version=$(sed -n "s/^  version: '\(.*\)',$/\1/p" meson.build)
+version=$("$root/scripts/version.sh")
 work=${RSIMGV_APPIMAGE_WORK:-$root/build-appimage}
 # The build directory and the downloaded tools are kept between runs, so that only what changed is rebuilt: the
 # Rust build alone, with the OpenCV bindings, takes minutes from scratch. Only the bundle is made afresh.

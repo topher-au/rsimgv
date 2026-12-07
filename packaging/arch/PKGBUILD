@@ -2,9 +2,12 @@
 #
 # Build from the source archive that scripts/dist.sh writes beside this file:
 #   scripts/dist.sh && cd packaging/arch && makepkg -si
+#
+# The version comes from Cargo.toml, through scripts/version.sh. A copy of this file kept outside the repository, for
+# the AUR, needs a literal pkgver. Regenerate .SRCINFO with: makepkg --printsrcinfo > .SRCINFO
 
 pkgname=rsimgv
-pkgver=0.1.2
+pkgver=$("$startdir/../../scripts/version.sh")
 pkgrel=1
 pkgdesc='Integrated file explorer and media viewer for GNOME'
 arch=('x86_64')
