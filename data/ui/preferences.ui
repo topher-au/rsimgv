@@ -1402,6 +1402,23 @@
                                   </object>
                                 </child>
                                 <child>
+                                  <object class="AdwComboRow" id="double_click_row">
+                                    <property name="title">Double-click</property>
+                                    <property name="subtitle">What double-clicking the left button on the media viewer does, after the left button's own action</property>
+                                    <property name="model">
+                                      <object class="GtkStringList">
+                                        <items>
+                                          <item>Nothing</item>
+                                          <item>Play or pause</item>
+                                          <item>Toggle mute</item>
+                                          <item>Toggle fullscreen</item>
+                                          <item>Show context menu</item>
+                                        </items>
+                                      </object>
+                                    </property>
+                                  </object>
+                                </child>
+                                <child>
                                   <object class="AdwComboRow" id="primary_middle_row">
                                     <property name="title">Middle button</property>
                                     <property name="subtitle">What clicking the middle button on the media viewer does</property>
