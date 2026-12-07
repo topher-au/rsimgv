@@ -302,6 +302,7 @@ mod imp {
                 .child(&list)
                 .hscrollbar_policy(gtk::PolicyType::Never)
                 .propagate_natural_height(true)
+                .propagate_natural_width(true)
                 .max_content_height(360)
                 .min_content_width(260)
                 .build();
@@ -678,6 +679,7 @@ fn chapter_row(chapter: &Chapter) -> gtk::Box {
     title.set_xalign(0.0);
     title.set_hexpand(true);
     title.set_ellipsize(gtk::pango::EllipsizeMode::End);
+    title.set_width_chars(20);
     title.set_max_width_chars(40);
     row.append(&time);
     row.append(&title);
