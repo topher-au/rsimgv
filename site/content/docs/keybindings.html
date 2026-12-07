@@ -91,7 +91,7 @@ actions:
 </tbody>
 </table>
 <p>Each can be set to: nothing, play or pause, toggle mute, toggle fullscreen, show the context menu, seek back or forward 5 seconds, the previous or next chapter, the previous or next item, go back, go forward, or go up a folder. The ones that act on a video do nothing when no video is open.</p>
-<p>A single click acts at once, so the first click of a double-click has already run. For play or pause, mute, fullscreen and seeking, the double-click puts that back before running its own action. Where a button's double click is set to nothing, the second click is simply another single click.</p>
+<p>Where a button has a double-click action, its single click waits out the system's double-click time, so a double-click runs only its own action and not the single click's first. Where the double click is set to nothing, the single click acts at once, and a second click is simply another single click.</p>
 <p>Dragging the window by the picture or video is set under <em>Window</em>.</p>
 <h3>Scroll wheel</h3>
 <dl>
