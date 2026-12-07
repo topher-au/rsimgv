@@ -1,21 +1,20 @@
 #!/bin/bash
-# Builds rsimgv-VERSION-x86_64.AppImage. Run it inside an Arch Linux environment (CI uses the archlinux
-# container), as the build needs GTK >= 4.22 and libadwaita >= 1.9, which only current distributions ship.
-# The AppImage bundles GTK, libadwaita, mpv and OpenCV, but not glibc, so it runs only on systems whose
-# glibc is as new as the build environment's. Python plugins run on a CPython that is built here (see
+# Builds rsimgv-VERSION-x86_64.AppImage. Run it on Debian 13, as build-in-container.sh and the release workflow do;
+# install-deps.sh lists what it needs. rsimgv needs GTK 4.14 and libadwaita 1.6, which Debian 13 exceeds.
+# The AppImage bundles GTK, libadwaita, mpv and OpenCV, but not glibc, so it runs only on systems whose glibc is at
+# least as new as the build environment's: 2.41 on Debian 13. Python plugins run on a CPython that is built here (see
 # build-python.sh) and bundled with PyGObject and the GObject typelibs, so the AppImage needs no Python on the host.
 #
 #   packaging/appimage/build.sh [OUTPUT_DIR]     default: dist
 #
-# Needs: base-devel, cargo, clang, meson, ninja, sassc, gtk4, libadwaita, mpv, opencv, wget, file, patchelf,
-# desktop-file-utils, squashfs-tools, and what build-python.sh needs. Downloads linuxdeploy and its GTK plugin.
+# RSIMGV_APPIMAGE_WORK sets the build directory (default: build-appimage). Downloads linuxdeploy and its GTK plugin.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 root=$PWD
 out=$(realpath -m "${1:-dist}")
 
 version=$(sed -n "s/^  version: '\(.*\)',$/\1/p" meson.build)
-work=$root/build-appimage
+work=${RSIMGV_APPIMAGE_WORK:-$root/build-appimage}
 # The build directory and the downloaded tools are kept between runs, so that only what changed is rebuilt: the
 # Rust build alone, with the OpenCV bindings, takes minutes from scratch. Only the bundle is made afresh.
 rm -rf "$work/AppDir" "$work/tools/squashfs-root"
@@ -62,8 +61,12 @@ ln -sf "libpython$py_minor.so.1.0" "$lib/libpython$py_minor.so"
 # GTK would load and then misbehave, so the whole closure of what plugins use is copied.
 typelibs=$work/AppDir/usr/lib/girepository-1.0
 mkdir -p "$typelibs"
-girepository=$(pkg-config --variable=typelibdir gobject-introspection-1.0 2>/dev/null || true)
-girepository=${girepository:-/usr/lib/girepository-1.0}
+girepository=
+for module in girepository-2.0 gobject-introspection-1.0; do
+  girepository=$(pkg-config --variable=typelibdir "$module" 2>/dev/null || true)
+  [ -d "$girepository" ] && break
+done
+[ -d "$girepository" ] || { echo "could not find the GObject typelib directory" >&2; exit 1; }
 for name in Adw-1 cairo-1.0 freetype2-2.0 Gdk-4.0 GdkPixbuf-2.0 GdkX11-4.0 Gio-2.0 GioUnix-2.0 GLib-2.0 GLibUnix-2.0 \
   GModule-2.0 GObject-2.0 Graphene-1.0 Gsk-4.0 Gtk-4.0 HarfBuzz-0.0 Pango-1.0 PangoCairo-1.0 xlib-2.0; do
   install -m644 "$girepository/$name.typelib" "$typelibs/"

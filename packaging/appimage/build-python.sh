@@ -3,13 +3,15 @@
 #
 #   packaging/appimage/build-python.sh WORK
 #
-# The interpreter is built from a pinned tarball, not taken from the distribution: Arch moves to the newest CPython
-# before the GNOME runtime does, and the Flatpak runs on the runtime's CPython. PYTHON_VERSION must stay on the same
-# minor version as the runtime (the Flatpak workflow checks this). The result is kept between runs and only rebuilt
+# The interpreter is built from a pinned tarball, not taken from the distribution, so that its version does not change
+# with the build environment: the Flatpak runs on the GNOME runtime's CPython, and PYTHON_VERSION must stay on the
+# same minor version as that. The result is kept between runs and only rebuilt
 # when the pinned versions change.
 #
-# CPython 3.13 does not support OpenSSL 4, which Arch now ships, so it is built against the openssl-3 package.
-# Needs: base-devel, openssl-3, libffi, zlib, bzip2, xz, sqlite, expat, gobject-introspection, cairo, curl.
+# CPython 3.13 does not support OpenSSL 4, so where a distribution ships it beside OpenSSL 3 (Arch's openssl-3
+# package), the interpreter is built against that one. Debian 13 has OpenSSL 3.5 alone.
+# Needs what install-deps.sh installs: a compiler, curl, and the development files of OpenSSL, libffi, zlib, bzip2, xz,
+# sqlite, expat, cairo and GObject introspection.
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 work=$(realpath -m "${1:?usage: build-python.sh WORK}")
@@ -37,7 +39,7 @@ cd "Python-$python_version"
 
 # The rpath is quoted twice so that the Makefile passes a literal $ORIGIN to the linker. It lets libpython and the
 # extension modules find each other wherever the tree is placed, so the AppImage needs no LD_LIBRARY_PATH.
-PKG_CONFIG_PATH=/usr/lib/openssl-3/pkgconfig ./configure --prefix="$prefix" --enable-shared \
+PKG_CONFIG_PATH=/usr/lib/openssl-3/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH} ./configure --prefix="$prefix" --enable-shared \
   LDFLAGS='-Wl,-rpath,\$$ORIGIN/../lib' > "$work/python-configure.log"
 make -j"$(nproc)" > "$work/python-make.log"
 make install > "$work/python-install.log"
@@ -45,10 +47,22 @@ make install > "$work/python-install.log"
 python=$prefix/bin/python3
 "$python" -I -c 'import ssl, sqlite3, ctypes, zlib, bz2, lzma'
 
-# PyGObject and pycairo are built against this interpreter. Neither bundles a pkg-config file for itself.
+# PyGObject and pycairo are built against this interpreter. Neither installs a pkg-config file for itself. pycairo goes
+# first and on its own, because PyGObject's build needs its header, and pip prepares both packages before installing
+# either when they are given together.
 export PKG_CONFIG_PATH=$prefix/lib/pkgconfig
 "$python" -I -m pip install --quiet meson-python meson ninja
-"$python" -I -m pip install --quiet --no-build-isolation "pycairo==$pycairo_version" "pygobject==$pygobject_version"
+"$python" -I -m pip install --quiet --no-build-isolation "pycairo==$pycairo_version"
+cairo_include=$("$python" -I -c "import cairo, os; print(os.path.join(os.path.dirname(cairo.__file__), 'include'))")
+test -f "$cairo_include/py3cairo.h"
+cat > "$prefix/lib/pkgconfig/py3cairo.pc" <<EOF
+Name: py3cairo
+Description: Python bindings for cairo, as built for the AppImage
+Version: $pycairo_version
+Requires: cairo
+Cflags: -I$cairo_include
+EOF
+"$python" -I -m pip install --quiet --no-build-isolation "pygobject==$pygobject_version"
 
 # build.rs asks pkg-config for pygobject-3.0 to find pygobject.h, which pip installs but does not describe.
 header_dir=$("$python" -I -c "import sysconfig, os; print(os.path.join(sysconfig.get_paths()['include'], 'pygobject', 'pygobject-3.0'))")
