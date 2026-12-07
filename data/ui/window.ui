@@ -4,6 +4,7 @@
     <property name="default-width">960</property>
     <property name="default-height">640</property>
     <property name="title">rsimgv</property>
+    <style><class name="rsimgv-window"/></style>
     <child>
       <object class="AdwBreakpoint">
         <condition>max-width: 800px</condition>
