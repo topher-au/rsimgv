@@ -225,6 +225,8 @@ impl ActionInfo {
             ("playlist.step" | "view.step", Some("last")) => "go-last-symbolic",
             ("video.seek", _) if value < 0.0 => "media-seek-backward-symbolic",
             ("video.seek", _) => "media-seek-forward-symbolic",
+            ("video.chapter", Some("previous")) => "media-skip-backward-symbolic",
+            ("video.chapter", Some("next")) => "media-skip-forward-symbolic",
             ("video.frame-seek", _) if value < 0.0 => "media-skip-backward-symbolic",
             ("video.frame-seek", _) => "media-skip-forward-symbolic",
             ("video.volume", _) if value > 0.0 => "audio-volume-high-symbolic",
@@ -404,6 +406,8 @@ impl VolumeTarget {
 }
 
 /// The targets a binding of a volume action can choose between.
+/// The chapters `video.chapter` can go to.
+pub const CHAPTER_STEPS: &[(&str, &str)] = &[("previous", "Previous"), ("next", "Next")];
 pub const VOLUME_TARGETS: &[(&str, &str)] = &[(VolumeTarget::Video.name(), "Current Video"), (VolumeTarget::Application.name(), "Application")];
 
 /// The aspect ratios a binding of the set-aspect action can choose between, and that the cycle action steps through.
@@ -723,6 +727,9 @@ pub const ACTIONS: &[ActionInfo] = &[
     action("video.frame-seek", "Seek by Frames", "media-skip-forward-symbolic", "Step by the number of frames bound, forwards or back with a negative number.")
         .within(VIDEO, Scope::Video)
         .taking(ValueInfo { label: "Frames", unit: Unit::Frames, min: -1000.0, max: 1000.0, step: 1.0, digits: 0, default: 1.0 }),
+    action("video.chapter", "Seek by Chapter", "media-skip-forward-symbolic", "Go to the start of the next or previous chapter of the video. Nothing happens when the video has no chapter to go to.")
+        .within(VIDEO, Scope::Video)
+        .choosing(targets("Chapter", "next", CHAPTER_STEPS)),
     action("video.set-speed", "Set Speed", "power-profile-performance-symbolic", "Play at the speed bound, such as 2 for double speed or 0.5 for half; 1 is normal.")
         .within(VIDEO, Scope::Video)
         .taking(ValueInfo { label: "Speed", unit: Unit::Times, min: MIN_SPEED, max: MAX_SPEED, step: 0.25, digits: 2, default: 1.0 }),

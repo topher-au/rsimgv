@@ -11,12 +11,16 @@ use gtk::subclass::prelude::*;
 use gtk::glib;
 
 use super::media_viewer::{MAX_VOLUME, VOLUME_STEP};
+use crate::media::chapters::{self, Chapter};
+use crate::mpv::MpvStream;
 
 /// Microseconds in a second, the unit that media timestamps and durations use.
 const MICROS: f64 = 1_000_000.0;
 /// How long the position slider is left where the user put it after a seek, so a position that has not caught up with the seek
 /// does not pull it back while it is dragged.
 const SEEK_HOLD: Duration = Duration::from_millis(400);
+/// How close to a chapter, in pixels along the position slider, a seek with the pointer snaps to it.
+const SNAP_PIXELS: f64 = 8.0;
 /// How long the pointer may be off the volume button and its slider before the slider closes.
 const VOLUME_HIDE_DELAY: Duration = Duration::from_millis(250);
 
@@ -93,6 +97,8 @@ mod imp {
         #[template_child]
         pub position: TemplateChild<gtk::Scale>,
         #[template_child]
+        pub chapters_button: TemplateChild<gtk::MenuButton>,
+        #[template_child]
         pub volume_button: TemplateChild<gtk::Button>,
         #[template_child]
         pub volume_overlay: TemplateChild<gtk::Overlay>,
@@ -110,6 +116,14 @@ mod imp {
         pub(super) muted: Cell<bool>,
         /// When the user last moved the position slider.
         pub(super) seeked_at: Cell<Option<std::time::Instant>>,
+        /// The list in the chapters button's popover, and the chapters it and the slider's marks show, with the video and its
+        /// length they were made for, so they are made again when either changes.
+        pub(super) chapter_list: OnceCell<gtk::ListBox>,
+        pub(super) chapters: RefCell<Vec<Chapter>>,
+        pub(super) chapters_key: Cell<Option<(u64, i64)>>,
+        pub(super) current_chapter: Cell<Option<usize>>,
+        /// Whether the pointer is holding the position slider, so a seek is by the pointer and snaps to chapters.
+        pub(super) pointer_down: Cell<bool>,
         /// Whether playback times are shown as the time they take at the playback speed.
         pub(super) scale_times: Cell<bool>,
     }
@@ -232,13 +246,69 @@ mod imp {
             // Only the user's drags and key presses reach these handlers, not the values set in `refresh`.
             self.position.connect_change_value({
                 let weak = weak.clone();
-                move |_, _, seconds| {
-                    if let Some(controls) = weak.upgrade() {
-                        controls.seek_to(seconds);
+                move |scale, _, seconds| {
+                    let Some(controls) = weak.upgrade() else { return glib::Propagation::Proceed };
+                    let snapped = controls.snap_to_chapter(seconds);
+                    controls.seek_to(snapped);
+                    if snapped == seconds {
+                        return glib::Propagation::Proceed;
                     }
-                    glib::Propagation::Proceed
+                    scale.set_value(snapped);
+                    glib::Propagation::Stop
                 }
             });
+            // Only a seek by the pointer snaps to a chapter; the arrow keys step by their own amount.
+            let press = gtk::GestureClick::new();
+            press.set_propagation_phase(gtk::PropagationPhase::Capture);
+            let release = |controls: &super::MediaControls| controls.imp().pointer_down.set(false);
+            press.connect_pressed({
+                let weak = weak.clone();
+                move |_, _, _, _| {
+                    if let Some(controls) = weak.upgrade() {
+                        controls.imp().pointer_down.set(true);
+                    }
+                }
+            });
+            press.connect_released({
+                let weak = weak.clone();
+                move |_, _, _, _| weak.upgrade().iter().for_each(release)
+            });
+            press.connect_stopped({
+                let weak = weak.clone();
+                move |_| weak.upgrade().iter().for_each(release)
+            });
+            press.connect_cancel({
+                let weak = weak.clone();
+                move |_, _| weak.upgrade().iter().for_each(release)
+            });
+            self.position.add_controller(press);
+
+            // The chapters button pops up the list of chapters, which the controls fill in when a video has some.
+            let list = gtk::ListBox::new();
+            list.add_css_class("navigation-sidebar");
+            list.set_selection_mode(gtk::SelectionMode::Single);
+            list.connect_row_activated({
+                let weak = weak.clone();
+                move |_, row| {
+                    let Some(controls) = weak.upgrade() else { return };
+                    let start = controls.imp().chapters.borrow().get(row.index() as usize).map(|chapter| chapter.start);
+                    if let Some(start) = start {
+                        controls.seek_to(start as f64 / MICROS);
+                    }
+                    controls.imp().chapters_button.popdown();
+                }
+            });
+            let scroller = gtk::ScrolledWindow::builder()
+                .child(&list)
+                .hscrollbar_policy(gtk::PolicyType::Never)
+                .propagate_natural_height(true)
+                .max_content_height(360)
+                .min_content_width(260)
+                .build();
+            let popover = gtk::Popover::new();
+            popover.set_child(Some(&scroller));
+            self.chapters_button.set_popover(Some(&popover));
+            let _ = self.chapter_list.set(list);
             scale.connect_change_value({
                 let weak = weak.clone();
                 move |_, _, volume| {
@@ -282,6 +352,7 @@ impl MediaControls {
     /// Drives `media` from these controls and shows its state. `None` clears them.
     pub fn set_media(&self, media: Option<&gtk::MediaStream>) {
         self.imp().media.replace(media.cloned());
+        self.imp().chapters_key.set(None);
         if let Some(media) = media {
             // Any change to the media, such as its position or play state, updates the controls.
             let weak = self.downgrade();
@@ -296,6 +367,12 @@ impl MediaControls {
         } else {
             self.refresh();
         }
+    }
+
+    /// The video's chapters, in order; none when it has none or there is no video.
+    pub fn chapters(&self) -> Vec<Chapter> {
+        let media = self.imp().media.borrow();
+        media.as_ref().and_then(|media| media.downcast_ref::<MpvStream>()).map(MpvStream::chapters).unwrap_or_default()
     }
 
     /// Calls `callback` when the auto-advance button is pressed.
@@ -392,6 +469,19 @@ impl MediaControls {
         Some(target)
     }
 
+    /// `seconds` moved onto the chapter start within reach of it, when the pointer is holding the slider.
+    fn snap_to_chapter(&self, seconds: f64) -> f64 {
+        let imp = self.imp();
+        let width = imp.position.width();
+        let upper = imp.position.adjustment().upper();
+        if !imp.pointer_down.get() || width <= 0 || upper <= 0.0 {
+            return seconds;
+        }
+        let tolerance = SNAP_PIXELS * upper / f64::from(width);
+        let snapped = chapters::snap(&imp.chapters.borrow(), (seconds * MICROS) as i64, (tolerance * MICROS) as i64);
+        if snapped == (seconds * MICROS) as i64 { seconds } else { snapped as f64 / MICROS }
+    }
+
     /// Seeks to `seconds` into the video, as the position slider was dragged to.
     fn seek_to(&self, seconds: f64) {
         self.imp().seeked_at.set(Some(std::time::Instant::now()));
@@ -479,6 +569,8 @@ impl MediaControls {
             imp.position.set_value(position as f64 / MICROS);
         }
 
+        self.sync_chapters(position, duration);
+
         let (volume, muted) = (imp.volume.get(), imp.muted.get());
         set_button(&imp.volume_button, volume_icon(volume, muted), if muted { "Unmute" } else { "Mute" });
         imp.volume_button.set_sensitive(media.as_ref().is_none_or(|media| media.has_audio()));
@@ -495,6 +587,47 @@ impl MediaControls {
                 } else {
                     scale.remove_css_class("boosted");
                 }
+            }
+        }
+    }
+
+    /// Shows the video's chapters: marks on the position slider, the list in the chapters button's popover, and the chapter
+    /// `position` is in. They are made again only when the video or its length changes.
+    fn sync_chapters(&self, position: i64, duration: i64) {
+        let imp = self.imp();
+        let Some(list) = imp.chapter_list.get() else { return };
+        let generation = imp
+            .media
+            .borrow()
+            .as_ref()
+            .and_then(|media| media.downcast_ref::<MpvStream>())
+            .map_or(0, MpvStream::chapters_generation);
+        if imp.chapters_key.get() != Some((generation, duration)) {
+            imp.chapters_key.set(Some((generation, duration)));
+            let chapters = self.chapters();
+            imp.position.clear_marks();
+            while let Some(row) = list.first_child() {
+                list.remove(&row);
+            }
+            for chapter in &chapters {
+                if chapter.start > 0 && duration > 0 {
+                    imp.position.add_mark(chapter.start as f64 / MICROS, gtk::PositionType::Bottom, None);
+                }
+                list.append(&chapter_row(chapter));
+            }
+            imp.chapters_button.set_visible(!chapters.is_empty());
+            if chapters.is_empty() {
+                imp.chapters_button.popdown();
+            }
+            imp.chapters.replace(chapters);
+            imp.current_chapter.set(None);
+            list.unselect_all();
+        }
+        let current = chapters::current(&imp.chapters.borrow(), position);
+        if imp.current_chapter.replace(current) != current {
+            match current.and_then(|index| list.row_at_index(index as i32)) {
+                Some(row) => list.select_row(Some(&row)),
+                None => list.unselect_all(),
             }
         }
     }
@@ -526,6 +659,24 @@ impl MediaControls {
             source.remove();
         }
     }
+}
+
+/// A row of the chapter list: where the chapter starts, and its title.
+fn chapter_row(chapter: &Chapter) -> gtk::Box {
+    let row = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+    let time = gtk::Label::new(Some(&format_time(chapter.start)));
+    time.add_css_class("numeric");
+    time.add_css_class("dim-label");
+    time.set_xalign(1.0);
+    time.set_width_chars(7);
+    let title = gtk::Label::new(Some(if chapter.title.is_empty() { "Untitled" } else { &chapter.title }));
+    title.set_xalign(0.0);
+    title.set_hexpand(true);
+    title.set_ellipsize(gtk::pango::EllipsizeMode::End);
+    title.set_max_width_chars(40);
+    row.append(&time);
+    row.append(&title);
+    row
 }
 
 #[cfg(test)]

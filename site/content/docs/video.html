@@ -37,6 +37,10 @@ desc: Video playback in rsimgv with libmpv or GStreamer: controls, seeking, spee
 <p>The volume actions also take a <strong>target</strong>: <em>Current Video</em> (the default) changes the video shown or the next one, and <em>Application</em> changes rsimgv's own volume, which videos without a stored volume start at. The application volume is also <code>video.app-volume</code>, from 0 to 2. Mute has no target and always acts on the video shown. The volume display and button dim for a video with no sound, and the part above 100% is drawn darker.</p>
 <p>The same speed is reported by <code>view.info</code> in the <a href="remote-control.html">remote control interface</a>, along with the position, duration and frame rate.</p>
 
+<h2>Chapters</h2>
+<p>A video with chapters shows a tick on the position slider where each one starts, and a chapters button in the controls opens a list of them; choosing one goes to its start, and the chapter being played is marked. When you drag the position slider with the pointer, it snaps to a chapter's start when you come close to it.</p>
+<p><code>video.chapter</code> goes to the start of the <em>next</em> or <em>previous</em> chapter, chosen by the binding's target. A few seconds into a chapter, previous returns to the start of that chapter; sooner than that, it goes to the one before. Where there is no chapter to go to, nothing happens. It has no default key.</p>
+
 <h2>Starting and timing</h2>
 <ul>
   <li><em>Start delay</em> (<code>video.start-delay</code>) waits this many milliseconds before starting a video reached with next or previous, so a quick step past it does not start it. 0 starts at once.</li>

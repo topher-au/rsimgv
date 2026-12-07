@@ -1486,6 +1486,7 @@ impl Window {
             "video.set-speed" => viewer.set_speed(value),
             "video.adjust-speed" => viewer.adjust_speed(value / 100.0),
             "video.volume" => self.adjust_volume(value / 100.0, VolumeTarget::from_name(target).unwrap_or_default()),
+            "video.chapter" => viewer.seek_chapter(target == "next"),
             "video.mute" => viewer.toggle_mute(),
             "video.repeat" => viewer.toggle_repeat(),
             "video.toggle-svp" => self.toggle_setting("video.svp.enabled"),
