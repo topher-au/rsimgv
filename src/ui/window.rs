@@ -2750,17 +2750,39 @@ impl Window {
         }
         let click = settings.string(&format!("mouse.{name}-click"));
         let double_click = settings.string(&format!("mouse.{name}-double-click"));
-        // With nothing set for the double-click, its second press is another click.
-        if presses % 2 == 1 || double_click == "none" {
+        // A click held back to see whether a second press follows is run now when another button is pressed, so it
+        // is not lost; or dropped, when this is the second press that makes it a double-click.
+        let held = PENDING_CLICK.with(|pending| pending.take());
+        let second_press = presses % 2 == 0 && double_click != "none";
+        if let Some(held) = held {
+            held.source.remove();
+            if held.button != button || !second_press {
+                self.run_mouse_action(&held.action, held.x, held.y);
+            }
+        }
+        if second_press {
+            self.run_mouse_action(&double_click, x, y);
+        } else if double_click == "none" {
+            // Nothing to wait for: with no double-click action, every press is a click.
             self.run_mouse_action(&click, x, y);
-            return;
+        } else {
+            self.hold_click(button, click.to_string(), x, y);
         }
-        // The first press of the double-click already ran the click's action. A toggle or a seek is put back, so the
-        // double-click's action is not left changed by it.
-        if let Some(undo) = mouse_action_undo(&click) {
-            self.run_mouse_action(undo, x, y);
-        }
-        self.run_mouse_action(&double_click, x, y);
+    }
+
+    /// Holds the click of `button`, which runs `action`, until the time for a double-click has passed without a second
+    /// press, so a double-click does not also run the click's action.
+    fn hold_click(&self, button: u32, action: String, x: f64, y: f64) {
+        let wait = gtk::Settings::default().map_or(400, |settings| settings.gtk_double_click_time());
+        let weak = self.downgrade();
+        let source = glib::timeout_add_local_once(std::time::Duration::from_millis(wait.max(0) as u64), move || {
+            // Taken first, so a press that comes later finds nothing left to remove.
+            let Some(held) = PENDING_CLICK.with(|pending| pending.take()) else { return };
+            if let Some(window) = weak.upgrade() {
+                window.run_mouse_action(&held.action, held.x, held.y);
+            }
+        });
+        PENDING_CLICK.with(|pending| pending.replace(Some(HeldClick { button, action, x, y, source })));
     }
 
     /// Runs the mouse action `action`, one of the ids the Mouse settings choose from, or nothing for `none`. The actions
@@ -4538,17 +4560,19 @@ fn modifier_mask(name: &str) -> gtk::gdk::ModifierType {
     }
 }
 
-/// The mouse action that puts back what `action` did, for the click before a double-click: a toggle toggles again and a
-/// seek seeks the other way. Others, such as stepping to another item, cannot be put back.
-fn mouse_action_undo(action: &str) -> Option<&'static str> {
-    match action {
-        "play-pause" => Some("play-pause"),
-        "mute" => Some("mute"),
-        "fullscreen" => Some("fullscreen"),
-        "seek-back" => Some("seek-forward"),
-        "seek-forward" => Some("seek-back"),
-        _ => None,
-    }
+/// A mouse click waiting out the time for a double-click: the button, what it does, where it landed, and the timer that
+/// runs it.
+struct HeldClick {
+    button: u32,
+    action: String,
+    x: f64,
+    y: f64,
+    source: glib::SourceId,
+}
+
+thread_local! {
+    /// The click being held back, if any. There is one, as a press of another button runs it at once.
+    static PENDING_CLICK: std::cell::RefCell<Option<HeldClick>> = const { std::cell::RefCell::new(None) };
 }
 
 /// How far the pointer must go, in pixels, with the primary button held over the media frame before the window moves.
