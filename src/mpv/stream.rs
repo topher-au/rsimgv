@@ -692,6 +692,23 @@ impl MpvStream {
         self.invalidate_contents();
     }
 
+    /// Looks for the picture within the bars of the frame being shown, once, and calls `done` with the crop it finds, or `None`
+    /// when it finds none. The measurement is of the whole frame, whatever crop is in use.
+    pub fn detect_crop(&self, done: impl FnOnce(Option<CropRect>) + 'static) {
+        let imp = self.imp();
+        let size = imp.player.borrow().as_ref().and_then(|player| player.source_size());
+        let Some((width, height)) = size else {
+            done(None);
+            return;
+        };
+        let path = imp.path.borrow().clone();
+        let seconds = imp.position.get() as f64 / MICROS;
+        glib::spawn_future_local(async move {
+            let rect = gio::spawn_blocking(move || measure_frames(CropMethod::Edges, &path, seconds, width, height)).await.ok().flatten();
+            done(rect);
+        });
+    }
+
     /// Whether the crop in use is held rather than looked for again.
     pub fn crop_locked(&self) -> bool {
         self.imp().crop_locked.get()

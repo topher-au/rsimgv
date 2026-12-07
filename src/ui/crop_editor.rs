@@ -139,8 +139,9 @@ fn over_entry(entries: &Entries, fixed: &gtk::Fixed, x: f64, y: f64) -> bool {
     entries.all().iter().any(|spin| spin.compute_bounds(fixed).is_some_and(|bounds| bounds.contains_point(&point)))
 }
 
-/// Puts each edge's value box at the middle of that edge of the crop.
-fn position_entries(fixed: &gtk::Fixed, entries: &Entries, state: &State, width: i32, height: i32) {
+/// Puts each edge's value box at the middle of that edge of the crop, kept in view and `clear_below` pixels above the
+/// bottom of the area.
+fn position_entries(fixed: &gtk::Fixed, entries: &Entries, state: &State, width: i32, height: i32, clear_below: i32) {
     let picture = framing::fitted(f64::from(width), f64::from(height), f64::from(state.source.0.max(1)), f64::from(state.source.1.max(1)));
     let (left, top, crop_width, crop_height) = crop_pixels(state.rect, picture);
     let (right, bottom) = (left + crop_width, top + crop_height);
@@ -149,7 +150,7 @@ fn position_entries(fixed: &gtk::Fixed, entries: &Entries, state: &State, width:
         f64::from(entries.left.measure(gtk::Orientation::Vertical, -1).1),
     );
     let most_x = (f64::from(width) - box_width).max(0.0);
-    let most_y = (f64::from(height) - box_height).max(0.0);
+    let most_y = (f64::from(height - clear_below) - box_height).max(0.0);
     let place = |spin: &gtk::SpinButton, x: f64, y: f64| {
         fixed.move_(spin, x.clamp(0.0, most_x).round(), y.clamp(0.0, most_y).round());
     };
@@ -182,11 +183,50 @@ fn adjust_edge(pixels: &mut CropRect, edge: Edge, value: i32, source: (i32, i32)
     }
 }
 
-fn connect_edge(entry: &gtk::SpinButton, edge: Edge, state: &Rc<RefCell<State>>, entries: &Entries, area: &gtk::DrawingArea) {
+/// Like `adjust_edge`, but the opposite edge moves to match: both are the same distance from their sides of the video.
+fn adjust_edge_mirrored(pixels: &mut CropRect, edge: Edge, value: i32, source: (i32, i32)) {
+    let (size, is_start) = match edge {
+        Edge::Left => (source.0, true),
+        Edge::Right => (source.0, false),
+        Edge::Top => (source.1, true),
+        Edge::Bottom => (source.1, false),
+    };
+    // The most each side may take, leaving the crop at least two pixels, and even so every offset stays even.
+    let most = ((size - 2) / 2) & !1;
+    let offset = if is_start { value } else { size - value }.clamp(0, most) & !1;
+    match edge {
+        Edge::Left | Edge::Right => {
+            pixels.left = offset;
+            pixels.width = size - 2 * offset;
+        }
+        Edge::Top | Edge::Bottom => {
+            pixels.top = offset;
+            pixels.height = size - 2 * offset;
+        }
+    }
+}
+
+fn connect_edge(
+    entry: &gtk::SpinButton,
+    edge: Edge,
+    state: &Rc<RefCell<State>>,
+    entries: &Entries,
+    area: &gtk::DrawingArea,
+    shift: &Rc<Cell<bool>>,
+) {
+    // A press on the box's arrows carries the keys held, which the key controller does not see when focus is elsewhere.
+    let press = gtk::GestureClick::new();
+    press.set_propagation_phase(gtk::PropagationPhase::Capture);
+    press.connect_pressed({
+        let shift = shift.clone();
+        move |gesture, _, _, _| shift.set(gesture.current_event_state().contains(gdk::ModifierType::SHIFT_MASK))
+    });
+    entry.add_controller(press);
     entry.connect_value_changed({
         let state = state.clone();
         let entries = entries.clone();
         let area = area.clone();
+        let shift = shift.clone();
         move |spin| {
             if entries.syncing.get() {
                 return;
@@ -195,7 +235,12 @@ fn connect_edge(entry: &gtk::SpinButton, edge: Edge, state: &Rc<RefCell<State>>,
                 let state = state.borrow();
                 (state.source, state.rect.to_rect(state.source))
             };
-            adjust_edge(&mut pixels, edge, (spin.value().round() as i32) & !1, source);
+            let value = (spin.value().round() as i32) & !1;
+            if shift.get() {
+                adjust_edge_mirrored(&mut pixels, edge, value, source);
+            } else {
+                adjust_edge(&mut pixels, edge, value, source);
+            }
             {
                 let mut state = state.borrow_mut();
                 state.rect = CropFraction::from_rect(pixels, source);
@@ -211,6 +256,7 @@ impl CropEditor {
         source: (i32, i32),
         rect: CropFraction,
         on_apply: impl Fn(CropFraction) + 'static,
+        on_detect: impl Fn(Box<dyn FnOnce(Option<CropRect>)>) + 'static,
         on_cancel: impl Fn() + 'static,
     ) -> Self {
         let state = Rc::new(RefCell::new(State { source, rect, grab: None, start: (0.0, 0.0), start_rect: rect }));
@@ -225,18 +271,24 @@ impl CropEditor {
         for entry in entries.all() {
             fixed.put(entry, 0.0, 0.0);
         }
-        connect_edge(&entries.left, Edge::Left, &state, &entries, &area);
-        connect_edge(&entries.top, Edge::Top, &state, &entries, &area);
-        connect_edge(&entries.right, Edge::Right, &state, &entries, &area);
-        connect_edge(&entries.bottom, Edge::Bottom, &state, &entries, &area);
+        // Whether Shift is held, which makes an edge's opposite follow it.
+        let shift = Rc::new(Cell::new(false));
+        connect_edge(&entries.left, Edge::Left, &state, &entries, &area, &shift);
+        connect_edge(&entries.top, Edge::Top, &state, &entries, &area, &shift);
+        connect_edge(&entries.right, Edge::Right, &state, &entries, &area, &shift);
+        connect_edge(&entries.bottom, Edge::Bottom, &state, &entries, &area, &shift);
+        let bar = gtk::Box::new(gtk::Orientation::Vertical, 8);
 
         area.set_draw_func({
             let state = state.clone();
             let entries = entries.clone();
             let fixed = fixed.clone();
+            let bar = bar.clone();
             move |area, cr, width, height| {
                 let state = state.borrow();
-                position_entries(&fixed, &entries, &state, width, height);
+                // The boxes stay above the action bar, which would hide any under it.
+                let clear = bar.height() + bar.margin_bottom() + 4;
+                position_entries(&fixed, &entries, &state, width, height, clear);
                 draw(&state, area, cr, width, height);
             }
         });
@@ -265,14 +317,17 @@ impl CropEditor {
             let state = state.clone();
             let entries = entries.clone();
             let area = area.clone();
-            move |_, dx, dy| {
+            let shift = shift.clone();
+            move |gesture, dx, dy| {
+                let mirror = gesture.current_event_state().contains(gdk::ModifierType::SHIFT_MASK);
+                shift.set(mirror);
                 let mut state = state.borrow_mut();
                 let Some(grab) = state.grab else { return };
                 let picture = picture_rect(&area, state.source);
                 if picture.2 <= 0.0 || picture.3 <= 0.0 {
                     return;
                 }
-                state.rect = drag_rect(grab, state.start_rect, dx / picture.2, dy / picture.3);
+                state.rect = drag_rect(grab, state.start_rect, dx / picture.2, dy / picture.3, mirror);
                 sync_entries(&entries, state.rect, state.source);
                 area.queue_draw();
             }
@@ -306,15 +361,72 @@ impl CropEditor {
         let apply = gtk::Button::with_label("Apply");
         apply.add_css_class("suggested-action");
         let cancel = gtk::Button::with_label("Cancel");
-        let bar = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        let detect = gtk::Button::with_label("Auto-detect");
+        detect.set_tooltip_text(Some("Look for the picture within the black bars of the frame shown"));
+        let reset = gtk::Button::with_label("Reset");
+        reset.set_tooltip_text(Some("Go back to the crop the video had when editing began"));
+        let clear = gtk::Button::with_label("Clear");
+        clear.set_tooltip_text(Some("Select the whole frame, so nothing is cropped"));
         bar.add_css_class("osd");
         bar.add_css_class("crop-actions");
         bar.set_halign(gtk::Align::Center);
         bar.set_valign(gtk::Align::End);
         bar.set_margin_bottom(24);
-        bar.append(&gtk::Label::new(Some("Drag the crop or type its edges")));
-        bar.append(&cancel);
-        bar.append(&apply);
+        let hint = gtk::Label::new(Some("Drag the crop or type its edges. Hold Shift to move the opposite edge to match."));
+        let buttons = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        buttons.set_halign(gtk::Align::Center);
+        for button in [&detect, &reset, &clear] {
+            buttons.append(button);
+        }
+        let spacer = gtk::Separator::new(gtk::Orientation::Vertical);
+        spacer.set_margin_start(4);
+        spacer.set_margin_end(4);
+        buttons.append(&spacer);
+        buttons.append(&cancel);
+        buttons.append(&apply);
+        bar.append(&hint);
+        bar.append(&buttons);
+
+        let set_rect = {
+            let state = state.clone();
+            let entries = entries.clone();
+            let area = area.clone();
+            move |rect: CropFraction| {
+                let source = {
+                    let mut state = state.borrow_mut();
+                    state.rect = rect;
+                    state.source
+                };
+                sync_entries(&entries, rect, source);
+                area.queue_draw();
+            }
+        };
+        reset.connect_clicked({
+            let set_rect = set_rect.clone();
+            move |_| set_rect(rect)
+        });
+        clear.connect_clicked({
+            let set_rect = set_rect.clone();
+            move |_| set_rect(CropFraction::full())
+        });
+        let on_detect = Rc::new(on_detect);
+        detect.connect_clicked({
+            let set_rect = set_rect.clone();
+            move |button| {
+                // The frame takes a moment to measure, so the button waits for it.
+                button.set_sensitive(false);
+                button.set_label("Detecting…");
+                let button = button.clone();
+                let set_rect = set_rect.clone();
+                (*on_detect)(Box::new(move |found| {
+                    if let Some(found) = found {
+                        set_rect(CropFraction::from_rect(found, source));
+                    }
+                    button.set_label("Auto-detect");
+                    button.set_sensitive(true);
+                }));
+            }
+        });
 
         let on_apply = Rc::new(on_apply);
         let on_cancel = Rc::new(on_cancel);
@@ -354,6 +466,13 @@ impl CropEditor {
                     glib::Propagation::Stop
                 }
                 _ => glib::Propagation::Proceed,
+            }
+        });
+        keys.connect_modifiers({
+            let shift = shift.clone();
+            move |_, state| {
+                shift.set(state.contains(gdk::ModifierType::SHIFT_MASK));
+                glib::Propagation::Proceed
             }
         });
         root.add_controller(keys);
@@ -412,7 +531,9 @@ fn cursor(grab: Option<Grab>) -> Option<&'static str> {
     }
 }
 
-fn drag_rect(grab: Grab, start: CropFraction, dx: f64, dy: f64) -> CropFraction {
+/// `start` with the grab dragged by `dx` and `dy`, as shares of the picture. With `mirror`, the edges opposite the ones
+/// dragged move to match them, staying the same distance from their sides.
+fn drag_rect(grab: Grab, start: CropFraction, dx: f64, dy: f64, mirror: bool) -> CropFraction {
     let right = start.left + start.width;
     let bottom = start.top + start.height;
     let mut rect = start;
@@ -439,6 +560,38 @@ fn drag_rect(grab: Grab, start: CropFraction, dx: f64, dy: f64) -> CropFraction 
         Grab::Bottom | Grab::BottomLeft | Grab::BottomRight => {
             let bottom = (bottom + dy).clamp(start.top + MIN_SHARE, 1.0);
             rect.height = bottom - start.top;
+        }
+        _ => {}
+    }
+    if mirror {
+        rect = mirrored(grab, rect);
+    }
+    rect
+}
+
+/// `rect` with the edges opposite the ones `grab` holds made to match them, so each pair is equally far from the picture's
+/// sides.
+fn mirrored(grab: Grab, mut rect: CropFraction) -> CropFraction {
+    let most = (1.0 - MIN_SHARE) / 2.0;
+    match grab {
+        Grab::Left | Grab::TopLeft | Grab::BottomLeft => {
+            rect.left = rect.left.clamp(0.0, most);
+            rect.width = 1.0 - 2.0 * rect.left;
+        }
+        Grab::Right | Grab::TopRight | Grab::BottomRight => {
+            rect.left = (1.0 - rect.left - rect.width).clamp(0.0, most);
+            rect.width = 1.0 - 2.0 * rect.left;
+        }
+        _ => {}
+    }
+    match grab {
+        Grab::Top | Grab::TopLeft | Grab::TopRight => {
+            rect.top = rect.top.clamp(0.0, most);
+            rect.height = 1.0 - 2.0 * rect.top;
+        }
+        Grab::Bottom | Grab::BottomLeft | Grab::BottomRight => {
+            rect.top = (1.0 - rect.top - rect.height).clamp(0.0, most);
+            rect.height = 1.0 - 2.0 * rect.top;
         }
         _ => {}
     }
@@ -493,9 +646,9 @@ mod tests {
     #[test]
     fn moving_and_resizing_stay_inside_the_picture() {
         let start = CropFraction { left: 0.25, top: 0.25, width: 0.5, height: 0.5 };
-        let moved = drag_rect(Grab::Move, start, 10.0, -10.0);
+        let moved = drag_rect(Grab::Move, start, 10.0, -10.0, false);
         assert_eq!(moved, CropFraction { left: 0.5, top: 0.0, width: 0.5, height: 0.5 });
-        let resized = drag_rect(Grab::Left, start, -0.1, 0.0);
+        let resized = drag_rect(Grab::Left, start, -0.1, 0.0, false);
         assert_eq!(resized, CropFraction { left: 0.15, top: 0.25, width: 0.6, height: 0.5 });
     }
 
@@ -510,5 +663,28 @@ mod tests {
         assert_eq!(pixels.top, 0);
         adjust_edge(&mut pixels, Edge::Bottom, 100, (800, 600));
         assert_eq!(pixels.height, 100, "the bottom cannot pass the top");
+    }
+
+    #[test]
+    fn a_dragged_edge_can_take_its_opposite_with_it() {
+        let start = CropFraction { left: 0.1, top: 0.0, width: 0.7, height: 1.0 };
+        let left = drag_rect(Grab::Left, start, 0.1, 0.0, true);
+        assert!((left.left - 0.2).abs() < 1e-9 && (left.width - 0.6).abs() < 1e-9, "the right edge follows the left");
+        let right = drag_rect(Grab::Right, start, 0.1, 0.0, true);
+        assert!(right.left.abs() < 1e-9 && (right.width - 1.0).abs() < 1e-9, "the right edge stops at the picture, and the left matches it");
+        let corner = drag_rect(Grab::TopLeft, start, 0.05, 0.1, true);
+        assert!((corner.left - 0.15).abs() < 1e-9 && (corner.top - 0.1).abs() < 1e-9 && (corner.height - 0.8).abs() < 1e-9);
+    }
+
+    #[test]
+    fn typed_edges_can_take_their_opposite_with_them() {
+        let source = (800, 600);
+        let mut pixels = CropRect { width: 800, height: 600, left: 0, top: 0 };
+        adjust_edge_mirrored(&mut pixels, Edge::Left, 100, source);
+        assert_eq!(pixels, CropRect { width: 600, height: 600, left: 100, top: 0 });
+        adjust_edge_mirrored(&mut pixels, Edge::Bottom, 500, source);
+        assert_eq!(pixels, CropRect { width: 600, height: 400, left: 100, top: 100 });
+        adjust_edge_mirrored(&mut pixels, Edge::Right, 0, source);
+        assert!(pixels.width >= 2 && pixels.left == 398, "an edge cannot pass the middle");
     }
 }

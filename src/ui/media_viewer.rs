@@ -1249,6 +1249,20 @@ impl MediaViewer {
                     });
                 }
             },
+            {
+                let (viewer, stream) = (weak.clone(), stream.clone());
+                move |done| {
+                    let viewer = viewer.clone();
+                    stream.detect_crop(move |found| {
+                        if found.is_none() {
+                            if let Some(viewer) = viewer.upgrade() {
+                                viewer.announce("No crop found", true);
+                            }
+                        }
+                        done(found);
+                    });
+                }
+            },
             move || {
                 if let Some(viewer) = cancel_weak.upgrade() {
                     let weak = viewer.downgrade();
