@@ -2736,7 +2736,9 @@ impl Window {
     fn run_primary_button(&self, button: u32, x: f64, y: f64) {
         let Some(settings) = self.imp().settings.get() else { return };
         // A press in the chapter list, or outside it to close it, is not a click on the video.
-        if !self.over_viewer(x, y) || self.imp().viewer.chapters_open() {
+        // Only the frame itself counts, not the controls or anything else laid over it.
+        let viewer = &self.imp().viewer;
+        if !self.over_viewer(x, y) || viewer.chapters_open() || !self.pick(x, y, gtk::PickFlags::DEFAULT).is_some_and(|widget| viewer.is_frame(&widget)) {
             return;
         }
         let setting = match button {
