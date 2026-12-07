@@ -244,7 +244,7 @@ SECTIONS = [
         "playlist.window.width", "playlist.window.height", "playlist.window.headerbar",
     ]),
     ("Mouse and scrolling", [
-        "mouse.back", "mouse.forward", "mouse.scroll.image", "mouse.scroll.video", "mouse.scroll.speed",
+        "mouse.left-click", "mouse.left-double-click", "mouse.right-click", "mouse.right-double-click", "mouse.middle-click", "mouse.middle-double-click", "mouse.back-click", "mouse.back-double-click", "mouse.forward-click", "mouse.forward-double-click", "mouse.drag-window", "mouse.drag-window-modifier", "mouse.scroll.image", "mouse.scroll.zoom-modifier", "mouse.scroll.zoom-at-cursor", "mouse.scroll.video", "mouse.scroll.speed",
     ]),
     ("Remote control", [
         "remote.socket.enabled", "remote.socket.path", "remote.external-access",

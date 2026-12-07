@@ -1811,9 +1811,10 @@ impl MediaViewer {
         self.imp().canvas.set_zoom_step(percent);
     }
 
-    /// Zooms the picture by `notches` of the scroll wheel, keeping the point under the pointer in place.
-    pub fn zoom_wheel(&self, notches: f64) {
-        self.imp().canvas.zoom_wheel(notches);
+    /// Zooms the picture by `notches` of the scroll wheel, keeping the point under the pointer in place, or zooming about
+    /// the centre when `at_pointer` is off.
+    pub fn zoom_wheel(&self, notches: f64, at_pointer: bool) {
+        self.imp().canvas.zoom_wheel(notches, at_pointer);
     }
 
     /// Limits how much fitting to the window enlarges a small picture, to `factor` times its size; 0 has no limit.
