@@ -85,8 +85,9 @@ See the [documentation](https://topher-au.github.io/rsimgv/docs/index.html) for 
 ### Prebuilt packages
 
 AppImage and Flatpak builds are attached to each version on the
-[releases page](https://github.com/topher-au/rsimgv/releases). They are built without Python plugin support, so the
-plugins, including the MCP server, are only available in a build from source or the Arch package.
+[releases page](https://github.com/topher-au/rsimgv/releases). Both include Python plugin support, so the
+bundled plugins, including the MCP server, work in them. The Flatpak cannot run programs installed on the host, so
+plugins that start them, such as AI Upscale, do not work there.
 
 ### Arch Linux
 

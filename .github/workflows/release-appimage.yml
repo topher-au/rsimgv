@@ -9,21 +9,25 @@ permissions:
 jobs:
   appimage:
     runs-on: ubuntu-latest
-    container: archlinux:latest
+    container: debian:trixie
+    env:
+      CARGO_HOME: /opt/cargo
+      RUSTUP_HOME: /opt/rustup
     steps:
-      - name: Install build dependencies
-        run: |
-          pacman -Syu --noconfirm base-devel git cargo clang meson ninja sassc pkgconf wget file patchelf \
-            desktop-file-utils squashfs-tools gtk4 libadwaita mpv opencv glib2 librsvg \
-            openssl-3 libffi sqlite xz zlib bzip2 expat gobject-introspection cairo curl
+      - name: Install git
+        run: apt-get update && apt-get install -y --no-install-recommends ca-certificates curl git
       - uses: actions/checkout@v4
         with:
           submodules: recursive
+      - name: Install build dependencies
+        run: |
+          packaging/appimage/install-deps.sh
+          echo /opt/cargo/bin >> "$GITHUB_PATH"
       - uses: actions/cache@v4
         with:
           path: |
-            ~/.cargo/registry
-            ~/.cargo/git
+            /opt/cargo/registry
+            /opt/cargo/git
             build-appimage/build
             build-appimage/python
           key: appimage-${{ hashFiles('Cargo.lock', 'third_party/open-svpflow/Cargo.lock') }}

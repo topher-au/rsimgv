@@ -1,0 +1,8 @@
+# The AppImage's build environment: Debian 13, so the bundle needs glibc 2.41 or newer on the host.
+# Built and run by build-in-container.sh.
+FROM docker.io/library/debian:trixie
+ARG RUST_TOOLCHAINS
+COPY install-deps.sh /tmp/install-deps.sh
+ENV CARGO_HOME=/opt/cargo RUSTUP_HOME=/opt/rustup PATH=/opt/cargo/bin:$PATH
+# The build runs as an ordinary user, which cannot install a toolchain, so every one a build asks for is installed here.
+RUN /tmp/install-deps.sh && for toolchain in $RUST_TOOLCHAINS; do rustup toolchain install "$toolchain" --profile minimal; done

@@ -2,7 +2,7 @@
 /builddir/
 /target/
 /build/
-/build-appimage/
+/build-appimage*/
 /dist/
 # Packaging outputs
 /packaging/arch/src/

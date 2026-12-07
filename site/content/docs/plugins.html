@@ -5,7 +5,7 @@ desc: Python plugins in rsimgv: discovery, the manifest, the Python API, actions
 
 {{shot prefs-plugins "The Plugins page under Integration"}}
 
-<div class="callout"><strong>Python support is a build option</strong><p>Python plugin support is built by default when <code>python3-embed</code> and <code>pygobject-3.0</code> are available. Configure with <code>-Dpython=auto</code>, <code>-Dpython=enabled</code> or <code>-Dpython=disabled</code>. The AppImage and Flatpak are built with it disabled, so they have no plugins.</p></div>
+<div class="callout"><strong>Python support is a build option</strong><p>Python plugin support is built by default when <code>python3-embed</code> and <code>pygobject-3.0</code> are available. Configure with <code>-Dpython=auto</code>, <code>-Dpython=enabled</code> or <code>-Dpython=disabled</code>. The AppImage and Flatpak are built with it enabled and carry their own Python.</p></div>
 
 <h2>Writing your first plugin</h2>
 <p>This builds a plugin that shows a notification naming the picture or video in the viewer, and logs each item the viewer changes to.</p>

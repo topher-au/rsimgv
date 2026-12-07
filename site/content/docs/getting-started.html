@@ -10,7 +10,7 @@ desc: Requirements, building and installing rsimgv, and what happens the first t
 
 flatpak install --user rsimgv.flatpak
 flatpak run au.topher.rsimgv ~/Pictures</code></pre>
-<p>The AppImage bundles GTK, libadwaita, mpv and OpenCV but not glibc, so it runs only on systems whose glibc is as new as the build environment's. The Flatpak uses the GNOME 50 runtime and can read the whole filesystem. <strong>Neither includes Python plugin support</strong>: to use plugins, build from source or install the Arch package.</p>
+<p>The AppImage bundles GTK, libadwaita, mpv, OpenCV and the Python that runs plugins, but not glibc, so it needs glibc 2.41 or newer, as in Debian 13, where it is built. The Flatpak uses the GNOME 50 runtime and can read the whole filesystem, but cannot start programs installed on the host. Both run Python plugins.</p>
 
 
 <h2>Requirements for building</h2>
