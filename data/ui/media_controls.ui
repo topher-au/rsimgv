@@ -87,6 +87,14 @@
           </object>
         </child>
         <child>
+          <object class="GtkMenuButton" id="chapters_button">
+            <property name="icon-name">view-list-symbolic</property>
+            <property name="tooltip-text">Chapters</property>
+            <property name="visible">false</property>
+            <style><class name="flat"/></style>
+          </object>
+        </child>
+        <child>
           <object class="GtkToggleButton" id="auto_advance_button">
             <property name="icon-name">media-playlist-consecutive-symbolic</property>
             <property name="tooltip-text">Slideshow: go to the next item when a video ends or a picture has been up for the slideshow delay</property>

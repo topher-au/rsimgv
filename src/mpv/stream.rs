@@ -20,6 +20,7 @@ use gtk::{gdk, gio, glib};
 use super::framing::{self, Backdrop, CropMethod, CropRect, Framing};
 use super::render::FrameImage;
 use super::{config_generation, gl, Event, Player, RenderedFrame};
+use crate::media::chapters::Chapter;
 use crate::media::orientation::Orientation;
 use crate::media::zoom::Zoom;
 
@@ -242,6 +243,9 @@ mod imp {
         pub(super) backdrop_busy: Cell<bool>,
         pub(super) backdrop_again: Cell<bool>,
         pub(super) duration: Cell<i64>,
+        /// The video's chapters, read once its file has loaded, and a count of how many times they were read.
+        pub(super) chapters: RefCell<Vec<Chapter>>,
+        pub(super) chapters_read: Cell<u64>,
         /// The speed and frame rate mpv last reported, so they are read without asking the mpv core, which can be busy. The
         /// frame rate is the container's, or the one measured while playing when it declares none.
         pub(super) speed: Cell<Option<f64>>,
@@ -944,6 +948,16 @@ impl MpvStream {
         Some(gdk::MemoryTexture::new(frame.width, frame.height, gdk::MemoryFormat::B8g8r8a8, &bytes, frame.stride).upcast())
     }
 
+    /// The video's chapters, in order; none when the file has none or has not loaded.
+    pub fn chapters(&self) -> Vec<Chapter> {
+        self.imp().chapters.borrow().clone()
+    }
+
+    /// How many times the chapters have been read, which changes when a file's have been, so a view of them can tell.
+    pub fn chapters_generation(&self) -> u64 {
+        self.imp().chapters_read.get()
+    }
+
     /// The speed it plays at, as a multiple of normal.
     pub fn speed(&self) -> Option<f64> {
         self.imp().player.borrow().as_ref()?;
@@ -1049,6 +1063,10 @@ impl MpvStream {
                     None => return,
                 };
                 imp.duration.set(duration);
+                if let Some(player) = imp.player.borrow().as_ref() {
+                    imp.chapters.replace(player.chapters());
+                    imp.chapters_read.set(imp.chapters_read.get() + 1);
+                }
                 if let Some(player) = imp.player.borrow().as_ref() {
                     imp.container_fps.set(player.get_double("container-fps"));
                 }

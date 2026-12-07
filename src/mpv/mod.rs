@@ -27,6 +27,7 @@ use std::time::Duration;
 use gtk::gio;
 use gtk::gio::prelude::*;
 
+use crate::media::chapters::Chapter;
 use crate::media::orientation::Orientation;
 use crate::media::zoom::Zoom;
 use render::{RenderGate, RenderThread};
@@ -688,6 +689,33 @@ impl Player {
         // SAFETY: a double is written into `value`.
         let code = unsafe { sys::mpv_get_property(self.handle, name.as_ptr(), sys::MPV_FORMAT_DOUBLE, &mut value as *mut f64 as *mut c_void) };
         (code >= 0).then_some(value)
+    }
+
+    pub fn get_string(&self, name: &str) -> Option<String> {
+        let name = CString::new(name).ok()?;
+        let mut value: *mut c_char = std::ptr::null_mut();
+        // SAFETY: libmpv writes a string it owns into `value`, which is copied and then freed.
+        unsafe {
+            let code = sys::mpv_get_property(self.handle, name.as_ptr(), sys::MPV_FORMAT_STRING, &mut value as *mut *mut c_char as *mut c_void);
+            if code < 0 || value.is_null() {
+                return None;
+            }
+            let text = CStr::from_ptr(value).to_string_lossy().into_owned();
+            sys::mpv_free(value as *mut c_void);
+            Some(text)
+        }
+    }
+
+    /// The chapters of the file loaded, in order, as the container lists them.
+    pub fn chapters(&self) -> Vec<Chapter> {
+        let count = self.get_i64("chapter-list/count").unwrap_or(0).max(0);
+        (0..count)
+            .filter_map(|index| {
+                let seconds = self.get_double(&format!("chapter-list/{index}/time"))?;
+                let title = self.get_string(&format!("chapter-list/{index}/title")).unwrap_or_default();
+                Some(Chapter { start: (seconds * 1_000_000.0).round() as i64, title })
+            })
+            .collect()
     }
 
     pub fn get_i64(&self, name: &str) -> Option<i64> {

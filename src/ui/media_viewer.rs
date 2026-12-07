@@ -23,6 +23,7 @@ use crate::media::orientation::Orientation;
 use crate::fs::metadata::MediaInfo;
 use crate::fs::thumbnail::Pixels;
 use super::media_controls::{scaled_time, MediaControls};
+use crate::media::chapters;
 use super::crop_editor::{CropEditor, CropFraction};
 use super::overlay_split_view::OverlaySplitView;
 use crate::mpv::framing::{CropRect, Framing};
@@ -2159,6 +2160,19 @@ impl MediaViewer {
             self.note_change(Trigger::Seek);
             self.imp().seek_forward.set(micros >= 0);
             self.refresh_overlay();
+        }
+    }
+
+    /// Goes to the start of the next chapter, or of the previous one, where there is one to go to; otherwise does nothing.
+    pub fn seek_chapter(&self, forward: bool) {
+        let imp = self.imp();
+        let Some(media) = imp.media.borrow().clone() else { return };
+        let chapters = imp.controls.chapters();
+        let seeking = media.is_seeking();
+        let from = imp.seek_landing.get().filter(|_| seeking).map_or_else(|| media.timestamp(), |(target, _)| target);
+        let target = if forward { chapters::next_start(&chapters, from) } else { chapters::previous_start(&chapters, from) };
+        if let Some(target) = target {
+            self.seek(target - from);
         }
     }
 
