@@ -676,9 +676,15 @@ impl ImageCanvas {
         self.zoom_at_pointer(1.0 / self.imp().zoom_step.get());
     }
 
-    /// Zooms by `notches` of the scroll wheel, keeping the point of the picture under the pointer where it is.
-    pub fn zoom_wheel(&self, notches: f64) {
-        self.zoom_at_pointer(self.imp().zoom_step.get().powf(-notches));
+    /// Zooms by `notches` of the scroll wheel, keeping the point of the picture under the pointer where it is, or zooming about
+    /// the centre when `at_pointer` is off.
+    pub fn zoom_wheel(&self, notches: f64, at_pointer: bool) {
+        let factor = self.imp().zoom_step.get().powf(-notches);
+        if at_pointer {
+            self.zoom_at_pointer(factor);
+        } else {
+            self.zoom_by(factor);
+        }
     }
 
     /// Zooms by `factor`, keeping the point of the picture under the pointer where it is.

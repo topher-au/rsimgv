@@ -76,12 +76,27 @@ actions:
 <p>Chords are written as modifiers joined with <code>+</code> to a key name, such as <code>ctrl+shift+equal</code>, <code>alt+left</code>, <code>page_down</code>, <code>bracketright</code> or <code>f6</code>. Modifiers are <code>ctrl</code>, <code>alt</code>, <code>shift</code> and <code>super</code>, in any order and case. The <code>context</code> of a binding is one of <code>global</code>, <code>browse</code>, <code>view</code>, <code>image</code>, <code>video</code>, <code>playlist</code> or <code>tree</code>; leave it out for the action's own. The <code>target</code>, for an action that takes one, is left out for the action's default. The editor writes this file for you.</p>
 
 <h2>Mouse and scroll wheel</h2>
-<p>The <em>Mouse</em> tab of <em>Controls</em> sets what the side buttons and the wheel do.</p>
+<p>The <em>Mouse</em> tab of <em>Controls</em> sets what each mouse button and the wheel do.</p>
 {{shot prefs-mouse "Mouse and scrolling preferences"}}
+<h3>Buttons</h3>
+<p>Each button has a <em>single click</em> and a <em>double click</em> action. The left, right and middle buttons act only when the picture or video itself is clicked, not the controls or anything else laid over it. The back and forward buttons (buttons 4 and 5) act anywhere in the window.</p>
+<table>
+<thead><tr><th>Button</th><th>Single click</th><th>Double click</th></tr></thead>
+<tbody>
+<tr><td>Left</td><td>Play or pause</td><td>Toggle fullscreen</td></tr>
+<tr><td>Right</td><td>Show context menu</td><td>Nothing</td></tr>
+<tr><td>Middle</td><td>Toggle mute</td><td>Nothing</td></tr>
+<tr><td>Back</td><td>Seek back 5 seconds</td><td>Previous item</td></tr>
+<tr><td>Forward</td><td>Seek forward 5 seconds</td><td>Next item</td></tr>
+</tbody>
+</table>
+<p>Each can be set to: nothing, play or pause, toggle mute, toggle fullscreen, show the context menu, seek back or forward 5 seconds, the previous or next chapter, the previous or next item, go back, go forward, or go up a folder. The ones that act on a video do nothing when no video is open.</p>
+<p>A single click acts at once, so the first click of a double-click has already run. For play or pause, mute, fullscreen and seeking, the double-click puts that back before running its own action. Where a button's double click is set to nothing, the second click is simply another single click.</p>
+<p>Dragging the window by the picture or video is set under <em>Window</em>.</p>
+<h3>Scroll wheel</h3>
 <dl>
-  <dt>Back button, Forward button</dt><dd>One of <code>back</code>, <code>up</code>, <code>previous</code>, <code>next</code>, <code>forward</code> or <code>none</code>. By default back and forward go through the folder history.</dd>
-  <dt>Scrolling on images</dt><dd><code>ctrl-zoom</code> (the default) zooms while <kbd>Ctrl</kbd> is held, <code>zoom</code> zooms always, <code>step</code> steps between items, <code>none</code> does nothing.</dd>
-  <dt>Scrolling on videos</dt><dd><code>volume</code>, <code>seek</code>, <code>step</code> between items, or <code>none</code> (the default).</dd>
+  <dt>Scroll on video</dt><dd><code>volume</code>, <code>seek</code>, <code>chapter</code> (previous and next), <code>step</code> between items, or <code>none</code> (the default).</dd>
+  <dt>Scroll on images</dt><dd><code>zoom</code> (the default), <code>step</code> between items, or <code>none</code>. Zooming needs the key set by <em>Hold to zoom</em>, <kbd>Ctrl</kbd> by default, or none. <em>Zoom at the cursor</em>, on by default, keeps the point under the pointer in place; off, the picture zooms about its centre.</dd>
   <dt>Scroll speed</dt><dd>How far each notch of the wheel moves, as a percentage of the normal amount, from 10 to 400.</dd>
 </dl>
 

@@ -784,73 +784,205 @@
   </schema>
   <schema id="au.topher.rsimgv.mouse" path="/au/topher/rsimgv/mouse/">
     <child name="scroll" schema="au.topher.rsimgv.mouse.scroll"/>
-    <key name="back" type="s">
-      <choices>
-        <choice value="back"/>
-        <choice value="up"/>
-        <choice value="previous"/>
-        <choice value="next"/>
-        <choice value="forward"/>
-        <choice value="none"/>
-      </choices>
-      <default>'back'</default>
-      <summary>What the mouse's back button does: back, up, previous, next, forward, or none</summary>
-    </key>
-    <key name="forward" type="s">
-      <choices>
-        <choice value="back"/>
-        <choice value="up"/>
-        <choice value="previous"/>
-        <choice value="next"/>
-        <choice value="forward"/>
-        <choice value="none"/>
-      </choices>
-      <default>'forward'</default>
-      <summary>What the mouse's forward button does: back, up, previous, next, forward, or none</summary>
-    </key>
-    <key name="primary-left" type="s">
+    <key name="left-click" type="s">
       <choices>
         <choice value="none"/>
         <choice value="play-pause"/>
         <choice value="mute"/>
         <choice value="fullscreen"/>
         <choice value="context-menu"/>
+        <choice value="seek-back"/>
+        <choice value="seek-forward"/>
+        <choice value="previous-chapter"/>
+        <choice value="next-chapter"/>
+        <choice value="previous"/>
+        <choice value="next"/>
+        <choice value="back"/>
+        <choice value="forward"/>
+        <choice value="up"/>
       </choices>
       <default>'play-pause'</default>
-      <summary>What the left button does when clicked on the media viewer: none, play-pause, mute, fullscreen or context-menu</summary>
+      <summary>What happens when the left button is clicked, over the media viewer: none, play-pause, mute, fullscreen, context-menu, seek-back, seek-forward, previous-chapter, next-chapter, previous, next, back, forward or up</summary>
     </key>
-    <key name="double-click" type="s">
+    <key name="left-double-click" type="s">
       <choices>
         <choice value="none"/>
         <choice value="play-pause"/>
         <choice value="mute"/>
         <choice value="fullscreen"/>
         <choice value="context-menu"/>
+        <choice value="seek-back"/>
+        <choice value="seek-forward"/>
+        <choice value="previous-chapter"/>
+        <choice value="next-chapter"/>
+        <choice value="previous"/>
+        <choice value="next"/>
+        <choice value="back"/>
+        <choice value="forward"/>
+        <choice value="up"/>
       </choices>
       <default>'fullscreen'</default>
-      <summary>What double-clicking the left button on the media viewer does: none, play-pause, mute, fullscreen or context-menu</summary>
+      <summary>What happens when the left button is double-clicked, over the media viewer: none, play-pause, mute, fullscreen, context-menu, seek-back, seek-forward, previous-chapter, next-chapter, previous, next, back, forward or up</summary>
     </key>
-    <key name="primary-middle" type="s">
+    <key name="right-click" type="s">
       <choices>
         <choice value="none"/>
         <choice value="play-pause"/>
         <choice value="mute"/>
         <choice value="fullscreen"/>
         <choice value="context-menu"/>
-      </choices>
-      <default>'mute'</default>
-      <summary>What the middle button does when clicked on the media viewer: none, play-pause, mute, fullscreen or context-menu</summary>
-    </key>
-    <key name="primary-right" type="s">
-      <choices>
-        <choice value="none"/>
-        <choice value="play-pause"/>
-        <choice value="mute"/>
-        <choice value="fullscreen"/>
-        <choice value="context-menu"/>
+        <choice value="seek-back"/>
+        <choice value="seek-forward"/>
+        <choice value="previous-chapter"/>
+        <choice value="next-chapter"/>
+        <choice value="previous"/>
+        <choice value="next"/>
+        <choice value="back"/>
+        <choice value="forward"/>
+        <choice value="up"/>
       </choices>
       <default>'context-menu'</default>
-      <summary>What the right button does when clicked on the media viewer: none, play-pause, mute, fullscreen or context-menu</summary>
+      <summary>What happens when the right button is clicked, over the media viewer: none, play-pause, mute, fullscreen, context-menu, seek-back, seek-forward, previous-chapter, next-chapter, previous, next, back, forward or up</summary>
+    </key>
+    <key name="right-double-click" type="s">
+      <choices>
+        <choice value="none"/>
+        <choice value="play-pause"/>
+        <choice value="mute"/>
+        <choice value="fullscreen"/>
+        <choice value="context-menu"/>
+        <choice value="seek-back"/>
+        <choice value="seek-forward"/>
+        <choice value="previous-chapter"/>
+        <choice value="next-chapter"/>
+        <choice value="previous"/>
+        <choice value="next"/>
+        <choice value="back"/>
+        <choice value="forward"/>
+        <choice value="up"/>
+      </choices>
+      <default>'none'</default>
+      <summary>What happens when the right button is double-clicked, over the media viewer: none, play-pause, mute, fullscreen, context-menu, seek-back, seek-forward, previous-chapter, next-chapter, previous, next, back, forward or up</summary>
+    </key>
+    <key name="middle-click" type="s">
+      <choices>
+        <choice value="none"/>
+        <choice value="play-pause"/>
+        <choice value="mute"/>
+        <choice value="fullscreen"/>
+        <choice value="context-menu"/>
+        <choice value="seek-back"/>
+        <choice value="seek-forward"/>
+        <choice value="previous-chapter"/>
+        <choice value="next-chapter"/>
+        <choice value="previous"/>
+        <choice value="next"/>
+        <choice value="back"/>
+        <choice value="forward"/>
+        <choice value="up"/>
+      </choices>
+      <default>'mute'</default>
+      <summary>What happens when the middle button is clicked, over the media viewer: none, play-pause, mute, fullscreen, context-menu, seek-back, seek-forward, previous-chapter, next-chapter, previous, next, back, forward or up</summary>
+    </key>
+    <key name="middle-double-click" type="s">
+      <choices>
+        <choice value="none"/>
+        <choice value="play-pause"/>
+        <choice value="mute"/>
+        <choice value="fullscreen"/>
+        <choice value="context-menu"/>
+        <choice value="seek-back"/>
+        <choice value="seek-forward"/>
+        <choice value="previous-chapter"/>
+        <choice value="next-chapter"/>
+        <choice value="previous"/>
+        <choice value="next"/>
+        <choice value="back"/>
+        <choice value="forward"/>
+        <choice value="up"/>
+      </choices>
+      <default>'none'</default>
+      <summary>What happens when the middle button is double-clicked, over the media viewer: none, play-pause, mute, fullscreen, context-menu, seek-back, seek-forward, previous-chapter, next-chapter, previous, next, back, forward or up</summary>
+    </key>
+    <key name="back-click" type="s">
+      <choices>
+        <choice value="none"/>
+        <choice value="play-pause"/>
+        <choice value="mute"/>
+        <choice value="fullscreen"/>
+        <choice value="context-menu"/>
+        <choice value="seek-back"/>
+        <choice value="seek-forward"/>
+        <choice value="previous-chapter"/>
+        <choice value="next-chapter"/>
+        <choice value="previous"/>
+        <choice value="next"/>
+        <choice value="back"/>
+        <choice value="forward"/>
+        <choice value="up"/>
+      </choices>
+      <default>'seek-back'</default>
+      <summary>What happens when the back button (button 4) is clicked, anywhere in the window: none, play-pause, mute, fullscreen, context-menu, seek-back, seek-forward, previous-chapter, next-chapter, previous, next, back, forward or up</summary>
+    </key>
+    <key name="back-double-click" type="s">
+      <choices>
+        <choice value="none"/>
+        <choice value="play-pause"/>
+        <choice value="mute"/>
+        <choice value="fullscreen"/>
+        <choice value="context-menu"/>
+        <choice value="seek-back"/>
+        <choice value="seek-forward"/>
+        <choice value="previous-chapter"/>
+        <choice value="next-chapter"/>
+        <choice value="previous"/>
+        <choice value="next"/>
+        <choice value="back"/>
+        <choice value="forward"/>
+        <choice value="up"/>
+      </choices>
+      <default>'previous'</default>
+      <summary>What happens when the back button (button 4) is double-clicked, anywhere in the window: none, play-pause, mute, fullscreen, context-menu, seek-back, seek-forward, previous-chapter, next-chapter, previous, next, back, forward or up</summary>
+    </key>
+    <key name="forward-click" type="s">
+      <choices>
+        <choice value="none"/>
+        <choice value="play-pause"/>
+        <choice value="mute"/>
+        <choice value="fullscreen"/>
+        <choice value="context-menu"/>
+        <choice value="seek-back"/>
+        <choice value="seek-forward"/>
+        <choice value="previous-chapter"/>
+        <choice value="next-chapter"/>
+        <choice value="previous"/>
+        <choice value="next"/>
+        <choice value="back"/>
+        <choice value="forward"/>
+        <choice value="up"/>
+      </choices>
+      <default>'seek-forward'</default>
+      <summary>What happens when the forward button (button 5) is clicked, anywhere in the window: none, play-pause, mute, fullscreen, context-menu, seek-back, seek-forward, previous-chapter, next-chapter, previous, next, back, forward or up</summary>
+    </key>
+    <key name="forward-double-click" type="s">
+      <choices>
+        <choice value="none"/>
+        <choice value="play-pause"/>
+        <choice value="mute"/>
+        <choice value="fullscreen"/>
+        <choice value="context-menu"/>
+        <choice value="seek-back"/>
+        <choice value="seek-forward"/>
+        <choice value="previous-chapter"/>
+        <choice value="next-chapter"/>
+        <choice value="previous"/>
+        <choice value="next"/>
+        <choice value="back"/>
+        <choice value="forward"/>
+        <choice value="up"/>
+      </choices>
+      <default>'next'</default>
+      <summary>What happens when the forward button (button 5) is double-clicked, anywhere in the window: none, play-pause, mute, fullscreen, context-menu, seek-back, seek-forward, previous-chapter, next-chapter, previous, next, back, forward or up</summary>
     </key>
     <key name="drag-window" type="b">
       <default>false</default>
@@ -871,23 +1003,38 @@
   <schema id="au.topher.rsimgv.mouse.scroll" path="/au/topher/rsimgv/mouse/scroll/">
     <key name="image" type="s">
       <choices>
-        <choice value="ctrl-zoom"/>
         <choice value="zoom"/>
         <choice value="step"/>
         <choice value="none"/>
       </choices>
-      <default>'ctrl-zoom'</default>
-      <summary>What the scroll wheel does over a picture: zoom with Ctrl, zoom, step between items, or nothing</summary>
+      <default>'zoom'</default>
+      <summary>What the scroll wheel does over a picture: zoom, step between items, or nothing</summary>
+    </key>
+    <key name="zoom-modifier" type="s">
+      <choices>
+        <choice value="none"/>
+        <choice value="ctrl"/>
+        <choice value="shift"/>
+        <choice value="alt"/>
+        <choice value="super"/>
+      </choices>
+      <default>'ctrl'</default>
+      <summary>The key to hold to zoom a picture with the scroll wheel: none, ctrl, shift, alt or super</summary>
+    </key>
+    <key name="zoom-at-cursor" type="b">
+      <default>true</default>
+      <summary>Keep the point of the picture under the pointer in place while zooming with the scroll wheel, rather than zooming about the centre</summary>
     </key>
     <key name="video" type="s">
       <choices>
         <choice value="volume"/>
         <choice value="seek"/>
+        <choice value="chapter"/>
         <choice value="step"/>
         <choice value="none"/>
       </choices>
       <default>'none'</default>
-      <summary>What the scroll wheel does over a video: volume, seek, step between items, or nothing</summary>
+      <summary>What the scroll wheel does over a video: volume, seek, go to the previous or next chapter, step between items, or nothing</summary>
     </key>
     <key name="speed" type="i">
       <range min="10" max="400"/>

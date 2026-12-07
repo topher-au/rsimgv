@@ -272,25 +272,37 @@ mod imp {
         #[template_child]
         pub keybindings_page: TemplateChild<gtk::Box>,
         #[template_child]
-        pub primary_left_row: TemplateChild<adw::ComboRow>,
+        pub left_click_row: TemplateChild<adw::ComboRow>,
         #[template_child]
-        pub primary_middle_row: TemplateChild<adw::ComboRow>,
+        pub left_double_click_row: TemplateChild<adw::ComboRow>,
         #[template_child]
-        pub double_click_row: TemplateChild<adw::ComboRow>,
+        pub right_click_row: TemplateChild<adw::ComboRow>,
         #[template_child]
-        pub primary_right_row: TemplateChild<adw::ComboRow>,
+        pub right_double_click_row: TemplateChild<adw::ComboRow>,
+        #[template_child]
+        pub middle_click_row: TemplateChild<adw::ComboRow>,
+        #[template_child]
+        pub middle_double_click_row: TemplateChild<adw::ComboRow>,
+        #[template_child]
+        pub back_click_row: TemplateChild<adw::ComboRow>,
+        #[template_child]
+        pub back_double_click_row: TemplateChild<adw::ComboRow>,
+        #[template_child]
+        pub forward_click_row: TemplateChild<adw::ComboRow>,
+        #[template_child]
+        pub forward_double_click_row: TemplateChild<adw::ComboRow>,
         #[template_child]
         pub drag_window_row: TemplateChild<adw::SwitchRow>,
         #[template_child]
         pub drag_window_modifier_row: TemplateChild<adw::ComboRow>,
         #[template_child]
-        pub back_button_row: TemplateChild<adw::ComboRow>,
-        #[template_child]
-        pub forward_button_row: TemplateChild<adw::ComboRow>,
-        #[template_child]
         pub scroll_image_row: TemplateChild<adw::ComboRow>,
         #[template_child]
         pub scroll_video_row: TemplateChild<adw::ComboRow>,
+        #[template_child]
+        pub scroll_zoom_modifier_row: TemplateChild<adw::ComboRow>,
+        #[template_child]
+        pub scroll_zoom_cursor_row: TemplateChild<adw::SwitchRow>,
         #[template_child]
         pub scroll_speed_row: TemplateChild<adw::SpinRow>,
         #[template_child]
@@ -542,6 +554,14 @@ impl PreferencesDialog {
         }
         settings.bind("window.sidebar.animations", &*imp.sidebar_animation_ms_row, "sensitive").get_only().build();
         settings.bind("mouse.drag-window", &*imp.drag_window_modifier_row, "sensitive").get_only().build();
+        // The zoom options mean nothing unless the wheel zooms pictures.
+        let zoom_options = [imp.scroll_zoom_modifier_row.get().upcast::<gtk::Widget>(), imp.scroll_zoom_cursor_row.get().upcast()];
+        let sync_zoom_options = move |settings: &Settings| {
+            let zooms = settings.string("mouse.scroll.image") == "zoom";
+            zoom_options.iter().for_each(|row| row.set_sensitive(zooms));
+        };
+        sync_zoom_options(settings);
+        settings.connect_changed("mouse.scroll.image", move |settings, _| sync_zoom_options(settings));
         bind_port(settings, &imp.video_start_delay_row, "video.start-delay");
         bind_port(settings, &imp.scroll_speed_row, "mouse.scroll.speed");
         bind_port(settings, &imp.thumbnail_bar_size_row, "viewer.thumbnail-bar.size");
@@ -1033,6 +1053,7 @@ fn bind_switches(settings: &Settings, imp: &imp::PreferencesDialog) {
         ("video.controls.locked", &imp.controls_locked_row),
         ("window.sidebar.animations", &imp.sidebar_animations_row),
         ("mouse.drag-window", &imp.drag_window_row),
+        ("mouse.scroll.zoom-at-cursor", &imp.scroll_zoom_cursor_row),
         ("image.keep-fit", &imp.keep_fit_mode_row),
         ("image.unlock-minimum-zoom", &imp.unlock_minimum_zoom_row),
         ("image.smooth-upscaling", &imp.smooth_upscaling_row),
@@ -1054,8 +1075,11 @@ fn bind_switches(settings: &Settings, imp: &imp::PreferencesDialog) {
 }
 
 /// Binds each combo row to a string setting whose value is one of `choices`, by position in the row.
+/// The ids of what a mouse button's click can do, in the order the Mouse page lists them.
+const MOUSE_ACTIONS: &[&str] = &["none", "play-pause", "mute", "fullscreen", "context-menu", "seek-back", "seek-forward", "previous-chapter", "next-chapter", "previous", "next", "back", "forward", "up"];
+
 fn bind_choices(settings: &Settings, imp: &imp::PreferencesDialog) {
-    let combos: [(&str, &glib::Object, &[&str]); 29] = [
+    let combos: [(&str, &glib::Object, &[&str]); 34] = [
         ("browse.tree-monitoring", imp.tree_monitoring_row.upcast_ref(), &["off", "expanded", "visible"]),
         ("browse.video-frame-previews", imp.video_frame_previews_row.upcast_ref(), &["none", "frames", "embedded"]),
         ("thumbnails.aggression", imp.thumbnail_aggression_row.upcast_ref(), &["low", "standard", "increased", "high", "extreme"]),
@@ -1064,15 +1088,20 @@ fn bind_choices(settings: &Settings, imp: &imp::PreferencesDialog) {
         ("viewer.folder-end", imp.folder_end_row.upcast_ref(), &["stop", "loop", "next-folder"]),
         ("browse.sort.by", imp.default_sort_by_row.upcast_ref(), &["name", "modified", "size", "type"]),
         ("browse.sort.order", imp.default_sort_order_row.upcast_ref(), &["ascending", "descending"]),
-        ("mouse.primary-left", imp.primary_left_row.upcast_ref(), &["none", "play-pause", "mute", "fullscreen", "context-menu"]),
-        ("mouse.double-click", imp.double_click_row.upcast_ref(), &["none", "play-pause", "mute", "fullscreen", "context-menu"]),
-        ("mouse.primary-middle", imp.primary_middle_row.upcast_ref(), &["none", "play-pause", "mute", "fullscreen", "context-menu"]),
-        ("mouse.primary-right", imp.primary_right_row.upcast_ref(), &["none", "play-pause", "mute", "fullscreen", "context-menu"]),
+        ("mouse.left-click", imp.left_click_row.upcast_ref(), MOUSE_ACTIONS),
+        ("mouse.left-double-click", imp.left_double_click_row.upcast_ref(), MOUSE_ACTIONS),
+        ("mouse.right-click", imp.right_click_row.upcast_ref(), MOUSE_ACTIONS),
+        ("mouse.right-double-click", imp.right_double_click_row.upcast_ref(), MOUSE_ACTIONS),
+        ("mouse.middle-click", imp.middle_click_row.upcast_ref(), MOUSE_ACTIONS),
+        ("mouse.middle-double-click", imp.middle_double_click_row.upcast_ref(), MOUSE_ACTIONS),
+        ("mouse.back-click", imp.back_click_row.upcast_ref(), MOUSE_ACTIONS),
+        ("mouse.back-double-click", imp.back_double_click_row.upcast_ref(), MOUSE_ACTIONS),
+        ("mouse.forward-click", imp.forward_click_row.upcast_ref(), MOUSE_ACTIONS),
+        ("mouse.forward-double-click", imp.forward_double_click_row.upcast_ref(), MOUSE_ACTIONS),
+        ("mouse.scroll.image", imp.scroll_image_row.upcast_ref(), &["zoom", "step", "none"]),
+        ("mouse.scroll.video", imp.scroll_video_row.upcast_ref(), &["volume", "seek", "chapter", "step", "none"]),
+        ("mouse.scroll.zoom-modifier", imp.scroll_zoom_modifier_row.upcast_ref(), &["none", "ctrl", "shift", "alt", "super"]),
         ("mouse.drag-window-modifier", imp.drag_window_modifier_row.upcast_ref(), &["none", "ctrl", "shift", "alt", "super"]),
-        ("mouse.back", imp.back_button_row.upcast_ref(), &["back", "up", "previous", "next", "forward", "none"]),
-        ("mouse.forward", imp.forward_button_row.upcast_ref(), &["back", "up", "previous", "next", "forward", "none"]),
-        ("mouse.scroll.image", imp.scroll_image_row.upcast_ref(), &["ctrl-zoom", "zoom", "step", "none"]),
-        ("mouse.scroll.video", imp.scroll_video_row.upcast_ref(), &["volume", "seek", "step", "none"]),
         ("video.backend", imp.video_backend_row.upcast_ref(), &["mpv", "gtk"]),
         ("viewer.thumbnail-bar.side", imp.thumbnail_bar_row.upcast_ref(), &["top", "left", "bottom", "right"]),
         ("start.location", imp.start_location_row.upcast_ref(), &["last", "root", "home", "specific"]),

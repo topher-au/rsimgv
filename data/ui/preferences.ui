@@ -1383,11 +1383,11 @@
                             <property name="icon-name">input-mouse-symbolic</property>
                             <child>
                               <object class="AdwPreferencesGroup">
-                                <property name="title">Primary buttons</property>
+                                <property name="title">Left button</property>
                                 <child>
-                                  <object class="AdwComboRow" id="primary_left_row">
-                                    <property name="title">Left button</property>
-                                    <property name="subtitle">What clicking the left button on the media viewer does</property>
+                                  <object class="AdwComboRow" id="left_click_row">
+                                    <property name="title">Single click</property>
+                                    <property name="subtitle">What clicking the left button does, over the media viewer</property>
                                     <property name="model">
                                       <object class="GtkStringList">
                                         <items>
@@ -1396,15 +1396,24 @@
                                           <item>Toggle mute</item>
                                           <item>Toggle fullscreen</item>
                                           <item>Show context menu</item>
+                                          <item>Seek back 5 seconds</item>
+                                          <item>Seek forward 5 seconds</item>
+                                          <item>Previous chapter</item>
+                                          <item>Next chapter</item>
+                                          <item>Previous item</item>
+                                          <item>Next item</item>
+                                          <item>Go back</item>
+                                          <item>Go forward</item>
+                                          <item>Go up a folder</item>
                                         </items>
                                       </object>
                                     </property>
                                   </object>
                                 </child>
                                 <child>
-                                  <object class="AdwComboRow" id="double_click_row">
-                                    <property name="title">Double-click</property>
-                                    <property name="subtitle">What double-clicking the left button on the media viewer does, after the left button's own action</property>
+                                  <object class="AdwComboRow" id="left_double_click_row">
+                                    <property name="title">Double click</property>
+                                    <property name="subtitle">What double-clicking the left button does, over the media viewer. With Nothing, the second click is another single click</property>
                                     <property name="model">
                                       <object class="GtkStringList">
                                         <items>
@@ -1413,15 +1422,29 @@
                                           <item>Toggle mute</item>
                                           <item>Toggle fullscreen</item>
                                           <item>Show context menu</item>
+                                          <item>Seek back 5 seconds</item>
+                                          <item>Seek forward 5 seconds</item>
+                                          <item>Previous chapter</item>
+                                          <item>Next chapter</item>
+                                          <item>Previous item</item>
+                                          <item>Next item</item>
+                                          <item>Go back</item>
+                                          <item>Go forward</item>
+                                          <item>Go up a folder</item>
                                         </items>
                                       </object>
                                     </property>
                                   </object>
                                 </child>
+                              </object>
+                            </child>
+                            <child>
+                              <object class="AdwPreferencesGroup">
+                                <property name="title">Right button</property>
                                 <child>
-                                  <object class="AdwComboRow" id="primary_middle_row">
-                                    <property name="title">Middle button</property>
-                                    <property name="subtitle">What clicking the middle button on the media viewer does</property>
+                                  <object class="AdwComboRow" id="right_click_row">
+                                    <property name="title">Single click</property>
+                                    <property name="subtitle">What clicking the right button does, over the media viewer</property>
                                     <property name="model">
                                       <object class="GtkStringList">
                                         <items>
@@ -1430,15 +1453,24 @@
                                           <item>Toggle mute</item>
                                           <item>Toggle fullscreen</item>
                                           <item>Show context menu</item>
+                                          <item>Seek back 5 seconds</item>
+                                          <item>Seek forward 5 seconds</item>
+                                          <item>Previous chapter</item>
+                                          <item>Next chapter</item>
+                                          <item>Previous item</item>
+                                          <item>Next item</item>
+                                          <item>Go back</item>
+                                          <item>Go forward</item>
+                                          <item>Go up a folder</item>
                                         </items>
                                       </object>
                                     </property>
                                   </object>
                                 </child>
                                 <child>
-                                  <object class="AdwComboRow" id="primary_right_row">
-                                    <property name="title">Right button</property>
-                                    <property name="subtitle">What clicking the right button on the media viewer does</property>
+                                  <object class="AdwComboRow" id="right_double_click_row">
+                                    <property name="title">Double click</property>
+                                    <property name="subtitle">What double-clicking the right button does, over the media viewer. With Nothing, the second click is another single click</property>
                                     <property name="model">
                                       <object class="GtkStringList">
                                         <items>
@@ -1447,11 +1479,196 @@
                                           <item>Toggle mute</item>
                                           <item>Toggle fullscreen</item>
                                           <item>Show context menu</item>
+                                          <item>Seek back 5 seconds</item>
+                                          <item>Seek forward 5 seconds</item>
+                                          <item>Previous chapter</item>
+                                          <item>Next chapter</item>
+                                          <item>Previous item</item>
+                                          <item>Next item</item>
+                                          <item>Go back</item>
+                                          <item>Go forward</item>
+                                          <item>Go up a folder</item>
                                         </items>
                                       </object>
                                     </property>
                                   </object>
                                 </child>
+                              </object>
+                            </child>
+                            <child>
+                              <object class="AdwPreferencesGroup">
+                                <property name="title">Middle button</property>
+                                <child>
+                                  <object class="AdwComboRow" id="middle_click_row">
+                                    <property name="title">Single click</property>
+                                    <property name="subtitle">What clicking the middle button does, over the media viewer</property>
+                                    <property name="model">
+                                      <object class="GtkStringList">
+                                        <items>
+                                          <item>Nothing</item>
+                                          <item>Play or pause</item>
+                                          <item>Toggle mute</item>
+                                          <item>Toggle fullscreen</item>
+                                          <item>Show context menu</item>
+                                          <item>Seek back 5 seconds</item>
+                                          <item>Seek forward 5 seconds</item>
+                                          <item>Previous chapter</item>
+                                          <item>Next chapter</item>
+                                          <item>Previous item</item>
+                                          <item>Next item</item>
+                                          <item>Go back</item>
+                                          <item>Go forward</item>
+                                          <item>Go up a folder</item>
+                                        </items>
+                                      </object>
+                                    </property>
+                                  </object>
+                                </child>
+                                <child>
+                                  <object class="AdwComboRow" id="middle_double_click_row">
+                                    <property name="title">Double click</property>
+                                    <property name="subtitle">What double-clicking the middle button does, over the media viewer. With Nothing, the second click is another single click</property>
+                                    <property name="model">
+                                      <object class="GtkStringList">
+                                        <items>
+                                          <item>Nothing</item>
+                                          <item>Play or pause</item>
+                                          <item>Toggle mute</item>
+                                          <item>Toggle fullscreen</item>
+                                          <item>Show context menu</item>
+                                          <item>Seek back 5 seconds</item>
+                                          <item>Seek forward 5 seconds</item>
+                                          <item>Previous chapter</item>
+                                          <item>Next chapter</item>
+                                          <item>Previous item</item>
+                                          <item>Next item</item>
+                                          <item>Go back</item>
+                                          <item>Go forward</item>
+                                          <item>Go up a folder</item>
+                                        </items>
+                                      </object>
+                                    </property>
+                                  </object>
+                                </child>
+                              </object>
+                            </child>
+                            <child>
+                              <object class="AdwPreferencesGroup">
+                                <property name="title">Back button (button 4)</property>
+                                <child>
+                                  <object class="AdwComboRow" id="back_click_row">
+                                    <property name="title">Single click</property>
+                                    <property name="subtitle">What clicking the back button does, anywhere in the window</property>
+                                    <property name="model">
+                                      <object class="GtkStringList">
+                                        <items>
+                                          <item>Nothing</item>
+                                          <item>Play or pause</item>
+                                          <item>Toggle mute</item>
+                                          <item>Toggle fullscreen</item>
+                                          <item>Show context menu</item>
+                                          <item>Seek back 5 seconds</item>
+                                          <item>Seek forward 5 seconds</item>
+                                          <item>Previous chapter</item>
+                                          <item>Next chapter</item>
+                                          <item>Previous item</item>
+                                          <item>Next item</item>
+                                          <item>Go back</item>
+                                          <item>Go forward</item>
+                                          <item>Go up a folder</item>
+                                        </items>
+                                      </object>
+                                    </property>
+                                  </object>
+                                </child>
+                                <child>
+                                  <object class="AdwComboRow" id="back_double_click_row">
+                                    <property name="title">Double click</property>
+                                    <property name="subtitle">What double-clicking the back button does, anywhere in the window. With Nothing, the second click is another single click</property>
+                                    <property name="model">
+                                      <object class="GtkStringList">
+                                        <items>
+                                          <item>Nothing</item>
+                                          <item>Play or pause</item>
+                                          <item>Toggle mute</item>
+                                          <item>Toggle fullscreen</item>
+                                          <item>Show context menu</item>
+                                          <item>Seek back 5 seconds</item>
+                                          <item>Seek forward 5 seconds</item>
+                                          <item>Previous chapter</item>
+                                          <item>Next chapter</item>
+                                          <item>Previous item</item>
+                                          <item>Next item</item>
+                                          <item>Go back</item>
+                                          <item>Go forward</item>
+                                          <item>Go up a folder</item>
+                                        </items>
+                                      </object>
+                                    </property>
+                                  </object>
+                                </child>
+                              </object>
+                            </child>
+                            <child>
+                              <object class="AdwPreferencesGroup">
+                                <property name="title">Forward button (button 5)</property>
+                                <child>
+                                  <object class="AdwComboRow" id="forward_click_row">
+                                    <property name="title">Single click</property>
+                                    <property name="subtitle">What clicking the forward button does, anywhere in the window</property>
+                                    <property name="model">
+                                      <object class="GtkStringList">
+                                        <items>
+                                          <item>Nothing</item>
+                                          <item>Play or pause</item>
+                                          <item>Toggle mute</item>
+                                          <item>Toggle fullscreen</item>
+                                          <item>Show context menu</item>
+                                          <item>Seek back 5 seconds</item>
+                                          <item>Seek forward 5 seconds</item>
+                                          <item>Previous chapter</item>
+                                          <item>Next chapter</item>
+                                          <item>Previous item</item>
+                                          <item>Next item</item>
+                                          <item>Go back</item>
+                                          <item>Go forward</item>
+                                          <item>Go up a folder</item>
+                                        </items>
+                                      </object>
+                                    </property>
+                                  </object>
+                                </child>
+                                <child>
+                                  <object class="AdwComboRow" id="forward_double_click_row">
+                                    <property name="title">Double click</property>
+                                    <property name="subtitle">What double-clicking the forward button does, anywhere in the window. With Nothing, the second click is another single click</property>
+                                    <property name="model">
+                                      <object class="GtkStringList">
+                                        <items>
+                                          <item>Nothing</item>
+                                          <item>Play or pause</item>
+                                          <item>Toggle mute</item>
+                                          <item>Toggle fullscreen</item>
+                                          <item>Show context menu</item>
+                                          <item>Seek back 5 seconds</item>
+                                          <item>Seek forward 5 seconds</item>
+                                          <item>Previous chapter</item>
+                                          <item>Next chapter</item>
+                                          <item>Previous item</item>
+                                          <item>Next item</item>
+                                          <item>Go back</item>
+                                          <item>Go forward</item>
+                                          <item>Go up a folder</item>
+                                        </items>
+                                      </object>
+                                    </property>
+                                  </object>
+                                </child>
+                              </object>
+                            </child>
+                            <child>
+                              <object class="AdwPreferencesGroup">
+                                <property name="title">Window</property>
                                 <child>
                                   <object class="AdwSwitchRow" id="drag_window_row">
                                     <property name="title">Drag the window by the media frame</property>
@@ -1479,56 +1696,31 @@
                             </child>
                             <child>
                               <object class="AdwPreferencesGroup">
-                                <property name="title">Side buttons</property>
+                                <property name="title">Scroll wheel</property>
                                 <child>
-                                  <object class="AdwComboRow" id="back_button_row">
-                                    <property name="title">Back button</property>
-                                    <property name="subtitle">What the mouse's back button does</property>
+                                  <object class="AdwComboRow" id="scroll_video_row">
+                                    <property name="title">Scroll on video</property>
+                                    <property name="subtitle">What the scroll wheel does over a video</property>
                                     <property name="model">
                                       <object class="GtkStringList">
                                         <items>
-                                          <item>Go back</item>
-                                          <item>Go up a folder</item>
-                                          <item>Previous item</item>
-                                          <item>Next item</item>
-                                          <item>Go forward</item>
+                                          <item>Volume</item>
+                                          <item>Seek</item>
+                                          <item>Previous and next chapter</item>
+                                          <item>Previous and next item</item>
                                           <item>Nothing</item>
                                         </items>
                                       </object>
                                     </property>
                                   </object>
                                 </child>
-                                <child>
-                                  <object class="AdwComboRow" id="forward_button_row">
-                                    <property name="title">Forward button</property>
-                                    <property name="subtitle">What the mouse's forward button does</property>
-                                    <property name="model">
-                                      <object class="GtkStringList">
-                                        <items>
-                                          <item>Go back</item>
-                                          <item>Go up a folder</item>
-                                          <item>Previous item</item>
-                                          <item>Next item</item>
-                                          <item>Go forward</item>
-                                          <item>Nothing</item>
-                                        </items>
-                                      </object>
-                                    </property>
-                                  </object>
-                                </child>
-                              </object>
-                            </child>
-                            <child>
-                              <object class="AdwPreferencesGroup">
-                                <property name="title">Scrolling</property>
                                 <child>
                                   <object class="AdwComboRow" id="scroll_image_row">
-                                    <property name="title">Scrolling on images</property>
+                                    <property name="title">Scroll on images</property>
                                     <property name="subtitle">What the scroll wheel does over a picture</property>
                                     <property name="model">
                                       <object class="GtkStringList">
                                         <items>
-                                          <item>Zoom with Ctrl</item>
                                           <item>Zoom</item>
                                           <item>Previous and next item</item>
                                           <item>Nothing</item>
@@ -1538,19 +1730,26 @@
                                   </object>
                                 </child>
                                 <child>
-                                  <object class="AdwComboRow" id="scroll_video_row">
-                                    <property name="title">Scrolling on videos</property>
-                                    <property name="subtitle">What the scroll wheel does over a video</property>
+                                  <object class="AdwComboRow" id="scroll_zoom_modifier_row">
+                                    <property name="title">Hold to zoom</property>
+                                    <property name="subtitle">A key to hold while scrolling to zoom, or nothing to zoom without one</property>
                                     <property name="model">
                                       <object class="GtkStringList">
                                         <items>
-                                          <item>Volume</item>
-                                          <item>Seek</item>
-                                          <item>Previous and next item</item>
                                           <item>Nothing</item>
+                                          <item>Ctrl</item>
+                                          <item>Shift</item>
+                                          <item>Alt</item>
+                                          <item>Super</item>
                                         </items>
                                       </object>
                                     </property>
+                                  </object>
+                                </child>
+                                <child>
+                                  <object class="AdwSwitchRow" id="scroll_zoom_cursor_row">
+                                    <property name="title">Zoom at the cursor</property>
+                                    <property name="subtitle">Keep the point under the pointer in place while zooming, rather than zooming about the centre</property>
                                   </object>
                                 </child>
                                 <child>

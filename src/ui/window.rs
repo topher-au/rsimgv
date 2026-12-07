@@ -2674,7 +2674,7 @@ impl Window {
         self.notify_error(problem);
     }
 
-    /// Makes the side buttons run what their Mouse settings say, and the scroll wheel over the viewer do what its
+    /// Makes the mouse buttons run what their Mouse settings say, and the scroll wheel over the viewer do what its
     /// settings say.
     fn bind_pointer(&self) {
         let buttons = gtk::GestureClick::new();
@@ -2684,9 +2684,7 @@ impl Window {
             move |gesture, presses, x, y| {
                 let Some(window) = weak.upgrade() else { return };
                 match gesture.current_button() {
-                    button @ (1 | 2 | 3) => window.run_primary_button(button, presses, x, y),
-                    8 => window.run_mouse_setting("mouse.back"),
-                    9 => window.run_mouse_setting("mouse.forward"),
+                    button @ (1 | 2 | 3 | 8 | 9) => window.run_mouse_button(button, presses, x, y),
                     _ => {}
                 }
             }
@@ -2714,8 +2712,7 @@ impl Window {
             let weak = self.downgrade();
             move |controller, _, dy| {
                 let Some(window) = weak.upgrade() else { return glib::Propagation::Proceed };
-                let ctrl = controller.current_event_state().contains(gtk::gdk::ModifierType::CONTROL_MASK);
-                window.scroll_viewer(dy, ctrl)
+                window.scroll_viewer(dy, controller.current_event_state())
             }
         });
         self.imp().viewer.add_controller(wheel);
@@ -2731,34 +2728,69 @@ impl Window {
                 .is_some_and(|bounds| bounds.contains_point(&gtk::graphene::Point::new(x as f32, y as f32)))
     }
 
-    /// Runs what the primary button `button` does when it is pressed over the media viewer, as the Mouse settings say.
-    /// `presses` counts the presses in a row, as for a double-click. `x` and `y` are where the press landed in the window.
-    fn run_primary_button(&self, button: u32, presses: i32, x: f64, y: f64) {
+    /// Runs what the mouse button `button` does, as the Mouse settings say. `presses` counts the presses in a row: an odd
+    /// one is a click, and an even one is the second of a double-click. The left, middle and right buttons act only on
+    /// the media frame itself, not the controls or anything else laid over it; the back and forward buttons act anywhere.
+    /// `x` and `y` are where the press landed in the window.
+    fn run_mouse_button(&self, button: u32, presses: i32, x: f64, y: f64) {
         let Some(settings) = self.imp().settings.get() else { return };
-        // A press in the chapter list, or outside it to close it, is not a click on the video.
-        // Only the frame itself counts, not the controls or anything else laid over it.
-        let viewer = &self.imp().viewer;
-        if !self.over_viewer(x, y) || viewer.chapters_open() || !self.pick(x, y, gtk::PickFlags::DEFAULT).is_some_and(|widget| viewer.is_frame(&widget)) {
+        let name = match button {
+            1 => "left",
+            2 => "middle",
+            3 => "right",
+            8 => "back",
+            _ => "forward",
+        };
+        if button <= 3 {
+            let viewer = &self.imp().viewer;
+            // A press in the chapter list, or outside it to close it, is not a click on the video.
+            if !self.over_viewer(x, y) || viewer.chapters_open() || !self.pick(x, y, gtk::PickFlags::DEFAULT).is_some_and(|widget| viewer.is_frame(&widget)) {
+                return;
+            }
+        }
+        let click = settings.string(&format!("mouse.{name}-click"));
+        let double_click = settings.string(&format!("mouse.{name}-double-click"));
+        // With nothing set for the double-click, its second press is another click.
+        if presses % 2 == 1 || double_click == "none" {
+            self.run_mouse_action(&click, x, y);
             return;
         }
-        let setting = match button {
-            1 => "mouse.primary-left",
-            2 => "mouse.primary-middle",
-            _ => "mouse.primary-right",
-        };
-        match settings.string(setting).as_str() {
-            "play-pause" => {
-                self.perform("video.play-pause", Call::default());
-            }
-            "mute" => {
-                self.perform("video.mute", Call::default());
-            }
-            "fullscreen" => {
-                self.perform("win.toggle-fullscreen", Call::default());
-            }
-            "context-menu" => self.show_viewer_menu(x, y),
-            _ => {}
+        // The first press of the double-click already ran the click's action. A toggle or a seek is put back, so the
+        // double-click's action is not left changed by it.
+        if let Some(undo) = mouse_action_undo(&click) {
+            self.run_mouse_action(undo, x, y);
         }
+        self.run_mouse_action(&double_click, x, y);
+    }
+
+    /// Runs the mouse action `action`, one of the ids the Mouse settings choose from, or nothing for `none`. The actions
+    /// on the video need the viewer open; `x` and `y` are where a context menu opens.
+    fn run_mouse_action(&self, action: &str, x: f64, y: f64) {
+        let viewing = self.viewer_is_open();
+        let (name, call) = match action {
+            "context-menu" => {
+                if self.over_viewer(x, y) {
+                    self.show_viewer_menu(x, y);
+                }
+                return;
+            }
+            "play-pause" if viewing => ("video.play-pause", Call::default()),
+            "mute" if viewing => ("video.mute", Call::default()),
+            "fullscreen" => ("win.toggle-fullscreen", Call::default()),
+            "seek-back" if viewing => ("video.seek", Call { value: Some(-MOUSE_SEEK_SECONDS), ..Call::default() }),
+            "seek-forward" if viewing => ("video.seek", Call { value: Some(MOUSE_SEEK_SECONDS), ..Call::default() }),
+            "previous-chapter" if viewing => ("video.chapter", Call { target: Some("previous"), ..Call::default() }),
+            "next-chapter" if viewing => ("video.chapter", Call { target: Some("next"), ..Call::default() }),
+            "previous" | "next" if viewing => ("view.step", Call { target: Some(action), ..Call::default() }),
+            // Browsing, the cursor moves instead.
+            "previous" => ("cursor.move", Call { target: Some("left"), context: Some(Scope::Browse), ..Call::default() }),
+            "next" => ("cursor.move", Call { target: Some("right"), context: Some(Scope::Browse), ..Call::default() }),
+            "back" => ("nav.back", Call::default()),
+            "forward" => ("nav.forward", Call::default()),
+            "up" => ("nav.up", Call::default()),
+            _ => return,
+        };
+        self.perform(name, call);
     }
 
     /// Shows the media viewer's context menu at (`x`, `y`) in the window, with the controls a click can reach.
@@ -2799,13 +2831,7 @@ impl Window {
             return false;
         }
         let Some((x, y)) = gesture.start_point() else { return false };
-        let modifier = match settings.string("mouse.drag-window-modifier").as_str() {
-            "ctrl" => gtk::gdk::ModifierType::CONTROL_MASK,
-            "shift" => gtk::gdk::ModifierType::SHIFT_MASK,
-            "alt" => gtk::gdk::ModifierType::ALT_MASK,
-            "super" => gtk::gdk::ModifierType::SUPER_MASK,
-            _ => gtk::gdk::ModifierType::empty(),
-        };
+        let modifier = modifier_mask(&settings.string("mouse.drag-window-modifier"));
         self.over_viewer(x, y) && gesture.current_event_state().contains(modifier)
     }
 
@@ -2818,57 +2844,27 @@ impl Window {
         toplevel.begin_move(&device, gesture.current_button() as i32, x, y, event.time());
     }
 
-    /// Runs the window or viewer action that the mouse setting `setting` names, or nothing for `none`.
-    fn run_mouse_setting(&self, setting: &str) {
-        let Some(settings) = self.imp().settings.get() else { return };
-        let (action, target) = match settings.string(setting).as_str() {
-            "back" => ("nav.back", None),
-            "up" => ("nav.up", None),
-            "forward" => ("nav.forward", None),
-            "previous" if self.viewer_is_open() => ("view.step", Some("previous")),
-            "previous" => ("cursor.move", Some("left")),
-            "next" if self.viewer_is_open() => ("view.step", Some("next")),
-            "next" => ("cursor.move", Some("right")),
-            _ => return,
-        };
-        self.perform(action, Call { target, context: (action == "cursor.move").then_some(Scope::Browse), ..Call::default() });
-    }
-
     /// Runs what the scroll wheel does over the viewer's picture or video, as the Mouse settings say, scaled by the
-    /// scroll speed. Returns whether it used the scroll, so nothing else scrolls too.
-    fn scroll_viewer(&self, dy: f64, ctrl: bool) -> glib::Propagation {
+    /// scroll speed. `modifiers` are the keys held. Returns whether it used the scroll, so nothing else scrolls too.
+    fn scroll_viewer(&self, dy: f64, modifiers: gtk::gdk::ModifierType) -> glib::Propagation {
         let Some(settings) = self.imp().settings.get() else { return glib::Propagation::Proceed };
         let viewer = &self.imp().viewer;
         let speed = f64::from(settings.int("mouse.scroll.speed")) / 100.0;
         // A trackpad sends small amounts, so a notch counts as at most one.
-            // The second press of a double-click runs its own action; a third, or more, runs nothing.
-            1 if presses == 2 => "mouse.double-click",
-            1 if presses > 2 => return,
         let notch = dy.clamp(-1.0, 1.0);
         let used = if viewer.shows_video() {
             match settings.string("mouse.scroll.video").as_str() {
                 "volume" => self.run_action("video.volume", Some(-notch * WHEEL_VOLUME_STEP * speed)),
-        if setting == "mouse.double-click" {
-            // The first press of the double-click already ran the left button's action. Play or pause and mute are
-            // toggles, so they are toggled back, rather than leaving the double-click's action to be changed by them.
-            match settings.string("mouse.primary-left").as_str() {
-                "play-pause" => {
-                    self.perform("video.play-pause", Call::default());
-                }
-                "mute" => {
-                    self.perform("video.mute", Call::default());
-                }
-                _ => {}
-            }
-        }
                 "seek" => self.run_action("video.seek", Some(-notch * WHEEL_SEEK_STEP * speed)),
+                "chapter" if notch != 0.0 => self.run_action_with("video.chapter", None, Some(if notch < 0.0 { "previous" } else { "next" })),
                 "step" => self.step_by_scroll(notch),
                 _ => false,
             }
         } else {
             match settings.string("mouse.scroll.image").as_str() {
-                "ctrl-zoom" if ctrl => self.zoom_by_scroll(notch * speed),
-                "zoom" => self.zoom_by_scroll(notch * speed),
+                "zoom" if modifiers.contains(modifier_mask(&settings.string("mouse.scroll.zoom-modifier"))) => {
+                    self.zoom_by_scroll(notch * speed, settings.boolean("mouse.scroll.zoom-at-cursor"))
+                }
                 "step" => self.step_by_scroll(notch),
                 _ => false,
             }
@@ -2876,9 +2872,10 @@ impl Window {
         if used { glib::Propagation::Stop } else { glib::Propagation::Proceed }
     }
 
-    /// Zooms the picture by `notches` of the scroll wheel. Always returns true, since the zoom uses the scroll.
-    fn zoom_by_scroll(&self, notches: f64) -> bool {
-        self.imp().viewer.zoom_wheel(notches);
+    /// Zooms the picture by `notches` of the scroll wheel, about the pointer or the centre. Always returns true, since the
+    /// zoom uses the scroll.
+    fn zoom_by_scroll(&self, notches: f64, at_pointer: bool) -> bool {
+        self.imp().viewer.zoom_wheel(notches, at_pointer);
         true
     }
 
@@ -4526,6 +4523,33 @@ impl Window {
 /// How far one notch of the scroll wheel moves a video's volume, in percent, and its position, in seconds.
 const WHEEL_VOLUME_STEP: f64 = 5.0;
 const WHEEL_SEEK_STEP: f64 = 5.0;
+/// How far the mouse buttons' seek actions go, in seconds.
+const MOUSE_SEEK_SECONDS: f64 = 5.0;
+
+/// The key a Mouse setting names, `ctrl`, `shift`, `alt` or `super`, as a modifier mask; empty for `none`, which any
+/// held keys satisfy.
+fn modifier_mask(name: &str) -> gtk::gdk::ModifierType {
+    match name {
+        "ctrl" => gtk::gdk::ModifierType::CONTROL_MASK,
+        "shift" => gtk::gdk::ModifierType::SHIFT_MASK,
+        "alt" => gtk::gdk::ModifierType::ALT_MASK,
+        "super" => gtk::gdk::ModifierType::SUPER_MASK,
+        _ => gtk::gdk::ModifierType::empty(),
+    }
+}
+
+/// The mouse action that puts back what `action` did, for the click before a double-click: a toggle toggles again and a
+/// seek seeks the other way. Others, such as stepping to another item, cannot be put back.
+fn mouse_action_undo(action: &str) -> Option<&'static str> {
+    match action {
+        "play-pause" => Some("play-pause"),
+        "mute" => Some("mute"),
+        "fullscreen" => Some("fullscreen"),
+        "seek-back" => Some("seek-forward"),
+        "seek-forward" => Some("seek-back"),
+        _ => None,
+    }
+}
 
 /// How far the pointer must go, in pixels, with the primary button held over the media frame before the window moves.
 const WINDOW_DRAG_DISTANCE: f64 = 4.0;
