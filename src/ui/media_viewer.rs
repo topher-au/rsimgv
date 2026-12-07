@@ -3503,7 +3503,7 @@ impl MediaViewer {
         };
         self.reveal_header(pointer);
         // Unlocked, the controls stay up to be dragged.
-        imp.controls_revealer.set_reveal_child(bottom || imp.controls.is_volume_open() || !layout.locked);
+        imp.controls_revealer.set_reveal_child(bottom || imp.controls.is_volume_open() || imp.controls.is_chapters_open() || !layout.locked);
 
         if !imp.bar_overlay.get() {
             // Beside the picture, the bar is always shown.
