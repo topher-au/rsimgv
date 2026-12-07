@@ -25,7 +25,7 @@ rsimgv puts a folder tree, a thumbnail grid, a full picture and video viewer and
 can move through a large library of media without leaving it. Everything is an action you can bind to a key,
 script, or drive from another program.
 
-> **Status:** early development (version 0.1.1). Browsing, viewing, playlists, plugins and remote control work
+> **Status:** early development (version 0.1.2). Browsing, viewing, playlists, plugins and remote control work
 > today. General file operations such as copy and move are not built yet, and the project is still changing quickly.
 
 ![rsimgv showing the folder tree, the home folder, and the navigation and path bar](docs/screenshots/main-window.png)
