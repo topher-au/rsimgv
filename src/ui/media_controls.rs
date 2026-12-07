@@ -442,6 +442,11 @@ impl MediaControls {
         self.imp().volume_revealer.reveals_child()
     }
 
+    /// Whether the chapter list is open, which keeps the controls shown while it is used.
+    pub fn is_chapters_open(&self) -> bool {
+        self.imp().chapters_button.popover().is_some_and(|popover| popover.is_visible())
+    }
+
     /// Calls `callback` when the previous button is clicked.
     pub fn connect_previous_requested<F: Fn(&Self) + 'static>(&self, callback: F) -> glib::SignalHandlerId {
         self.connect_local("previous-requested", false, move |values| {
