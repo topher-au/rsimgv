@@ -2541,6 +2541,13 @@ impl BrowseView {
         model.item(model.selected()).and_downcast::<FileEntry>().map(|entry| entry.name())
     }
 
+    /// Where the selected item is. In a folder that lists files from elsewhere, such as the favourites, this is not
+    /// the folder's path joined with the item's name.
+    pub fn selected_location(&self) -> Option<Location> {
+        let model = self.imp().grid.model()?;
+        model.item(model.selected()).and_downcast::<FileEntry>().map(|entry| entry.location().clone())
+    }
+
     /// Selects the item whose name or path is `file`, and returns the name of the item selected.
     pub fn select_named(&self, file: &str) -> Option<String> {
         let model = self.imp().grid.model()?;

@@ -934,10 +934,10 @@ impl Window {
         let Some(browse) = self.active_browse() else { return Vec::new() };
         let marked = browse.marked_paths();
         if !marked.is_empty() {
-            return marked;
+            return marked.iter().map(crate::vfs::favourite_target).collect();
         }
-        match (browse.path(), browse.selected_name()) {
-            (Some(folder), Some(name)) => vec![folder.join(name)],
+        match (browse.path(), browse.selected_location()) {
+            (_, Some(file)) => vec![crate::vfs::favourite_target(&file)],
             (Some(folder), None) => vec![folder],
             _ => Vec::new(),
         }
@@ -3777,13 +3777,14 @@ impl Window {
         self.messages().show(Message::notification(text).level(Level::Error));
     }
 
-    /// The item a script is run on: the one the viewer shows, or while browsing, the one under the cursor.
+    /// The item a script is run on: the one the viewer shows, or while browsing, the one under the cursor. An item in
+    /// the favourites folder is the file it stands for.
     fn script_target(&self) -> Option<Location> {
-        if let Some(item) = self.viewer_item() {
-            return Some(item.path);
-        }
-        let browse = self.active_browse()?;
-        Some(browse.path()?.join(browse.selected_name()?))
+        let location = match self.viewer_item() {
+            Some(item) => item.path,
+            None => self.active_browse()?.selected_location()?,
+        };
+        Some(crate::vfs::favourite_target(&location))
     }
 
     /// Runs the script called `name` on the item in front of the user. A script that waits is followed to its end,
