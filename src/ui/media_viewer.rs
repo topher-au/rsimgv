@@ -164,9 +164,9 @@ const POSITION_MARGIN: f64 = 2.0;
 
 /// How long after a skip the overlay shows where it went, rather than where the video is, which lags behind it.
 const SEEK_SETTLE: std::time::Duration = std::time::Duration::from_millis(400);
-/// How much a part of a video heats up each time it is watched through at normal speed, and the heat that is shown as red.
+/// How much a part of a video heats up each time it is watched through at normal speed, and the most heat it has.
 const HEAT_PER_PLAY: f64 = 10.0;
-const HEAT_RED: f64 = 30.0;
+const HEAT_MAX: f64 = 100.0;
 /// How long the video controls stay up after a skip.
 const SKIP_PEEK: std::time::Duration = std::time::Duration::from_millis(2000);
 /// How long the playback speed has to stay put before SVP is rebuilt for it, as each rebuild holds up the video.
@@ -2480,10 +2480,10 @@ impl MediaViewer {
         });
     }
 
-    /// How much each equal part of the video shown has been watched, from 0 to 255, counting this visit as well as the
+    /// How much each equal part of the video shown has been watched, from 0 to 100, counting this visit as well as the
     /// history. A part's heat is 1 once it has been watched at all, and grows by `HEAT_PER_PLAY` for each time it is
     /// watched through, so more for a part watched in slow motion, which takes longer, and less for one played faster.
-    /// The heat that is as red as the slider goes is `HEAT_RED`, so one play through never reaches it.
+    /// The most heat is `HEAT_MAX`, which takes many plays through, and the controls colour it by band.
     fn watch_heat_levels(&self, duration_seconds: f64) -> Vec<u8> {
         let imp = self.imp();
         let stored = imp.watch_heat_stored.borrow();
@@ -2499,8 +2499,7 @@ impl MediaViewer {
                 if seconds <= 0.0 {
                     return 0;
                 }
-                let heat = (1.0 + seconds / part_seconds * HEAT_PER_PLAY).min(HEAT_RED);
-                (heat / HEAT_RED * 255.0).ceil().clamp(1.0, 255.0) as u8
+                (1.0 + seconds / part_seconds * HEAT_PER_PLAY).round().clamp(1.0, HEAT_MAX) as u8
             })
             .collect()
     }

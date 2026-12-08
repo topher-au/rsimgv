@@ -25,17 +25,14 @@ const SNAP_PIXELS: f64 = 8.0;
 /// How long the pointer may be off the volume button and its slider before the slider closes.
 const VOLUME_HIDE_DELAY: Duration = Duration::from_millis(250);
 
-/// How many steps of colour the heat of a part of the video is told in, so the slider is not restyled for every second watched.
-const HEAT_STEPS: u8 = 32;
-
-/// The stylesheet that colours the position slider with `class` by `steps`, each from 0 (never watched) to `HEAT_STEPS`.
-fn heat_css(class: &str, steps: &[u8]) -> String {
-    let count = steps.len() as f64;
-    let stops: Vec<String> = steps
+/// The stylesheet that colours the position slider with `class` by `heat`, each part's from 0 (never watched) to 100.
+fn heat_css(class: &str, heat: &[u8]) -> String {
+    let count = heat.len() as f64;
+    let stops: Vec<String> = heat
         .iter()
         .enumerate()
         // A part's colour is at its middle and blends into its neighbours', so the heat reads as a smooth gradient.
-        .map(|(index, &step)| format!("{} {:.3}%", heat_colour(step), (index as f64 + 0.5) / count * 100.0))
+        .map(|(index, &heat)| format!("{} {:.3}%", heat_colour(heat), (index as f64 + 0.5) / count * 100.0))
         .collect();
     format!(
         "scale.{class} trough {{ background-image: linear-gradient(to right, {}); }}\n\
@@ -44,16 +41,16 @@ fn heat_css(class: &str, steps: &[u8]) -> String {
     )
 }
 
-/// The colour for a part of the video watched `step` of `HEAT_STEPS`: grey for none, then green, yellow and red.
-fn heat_colour(step: u8) -> String {
-    if step == 0 {
-        return "rgba(140, 140, 140, 0.55)".to_owned();
+/// The colour of a part of the video with `heat`, from 0 to 100: grey for none, green up to 30, yellow up to 65, orange up
+/// to 85, and red above that.
+fn heat_colour(heat: u8) -> &'static str {
+    match heat {
+        0 => "rgba(140, 140, 140, 0.55)",
+        1..=30 => "rgb(60, 190, 80)",
+        31..=65 => "rgb(240, 210, 50)",
+        66..=85 => "rgb(240, 140, 40)",
+        _ => "rgb(225, 55, 50)",
     }
-    let t = f64::from(step - 1) / f64::from(HEAT_STEPS - 1);
-    let (green, yellow, red) = ([60.0, 190.0, 80.0], [240.0, 210.0, 50.0], [225.0, 55.0, 50.0]);
-    let (from, to, along) = if t < 0.5 { (green, yellow, t * 2.0) } else { (yellow, red, (t - 0.5) * 2.0) };
-    let mix = |index: usize| (from[index] + (to[index] - from[index]) * along).round() as u8;
-    format!("rgb({}, {}, {})", mix(0), mix(1), mix(2))
 }
 
 /// The time shown for `micros`, as `M:SS`, or `H:MM:SS` once it is an hour or more.
@@ -466,18 +463,17 @@ impl MediaControls {
     }
 
     /// Colours the position slider's trough by how much each equal part of the video has been watched, from 0 (never) to
-    /// 255 (the most): grey where it never was, then green, yellow and red as it was watched more. The part already played
+    /// 100 (the most): grey where it never was, then green, yellow, orange and red as it was watched more. The part already played
     /// is veiled in white so the heat shows through it. An empty `heat` leaves the slider as it is.
     pub fn set_heat(&self, heat: &[u8]) {
         let imp = self.imp();
-        let steps: Vec<u8> = heat.iter().map(|&level| if level == 0 { 0 } else { 1 + (u16::from(level) * u16::from(HEAT_STEPS - 1) / 256) as u8 }).collect();
         let mut held = imp.heat.borrow_mut();
-        if held.0 == steps {
+        if held.0 == heat {
             return;
         }
         let class = imp.heat_class.get().map_or("", String::as_str);
-        held.1 = (steps.iter().any(|&step| step > 0)).then(|| Sheet::new(&heat_css(class, &steps)));
-        held.0 = steps;
+        held.1 = heat.iter().any(|&heat| heat > 0).then(|| Sheet::new(&heat_css(class, heat)));
+        held.0 = heat.to_vec();
     }
 
     /// Sets whether the time and length are shown as the time they take at the playback speed.
@@ -772,11 +768,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn heat_runs_from_grey_through_green_and_yellow_to_red() {
-        assert!(heat_colour(0).starts_with("rgba(140"));
-        assert_eq!(heat_colour(1), "rgb(60, 190, 80)");
-        assert_eq!(heat_colour(HEAT_STEPS), "rgb(225, 55, 50)");
-        let css = heat_css("position-heat-0", &[0, 1, HEAT_STEPS]);
+    fn heat_is_coloured_by_band() {
+        let bands = [(0, "rgba(140"), (1, "rgb(60, 190"), (30, "rgb(60, 190"), (31, "rgb(240, 210"), (65, "rgb(240, 210"), (66, "rgb(240, 140"), (85, "rgb(240, 140"), (86, "rgb(225, 55"), (100, "rgb(225, 55")];
+        for (heat, colour) in bands {
+            assert!(heat_colour(heat).starts_with(colour), "heat {heat}");
+        }
+        let css = heat_css("position-heat-0", &[0, 50, 100]);
         assert!(css.contains("to right") && css.contains("rgb(225, 55, 50) 83.333%") && css.contains("scale.position-heat-0 trough"));
     }
 
