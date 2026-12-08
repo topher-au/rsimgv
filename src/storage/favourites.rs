@@ -39,13 +39,16 @@ impl Favourites {
 
     /// Whether the file at `path` is a favourite. A file in the favourites folder is the favourite it stands for.
     pub fn contains(&self, path: &Location) -> rusqlite::Result<bool> {
-        self.lock().is_favourite(&target(path))
+        // Resolved before the lock is taken: resolving reads the favourites, which takes the lock itself.
+        let file = target(path);
+        self.lock().is_favourite(&file)
     }
 
     /// Makes the file at `path` a favourite, or takes it back. A file in the favourites folder is the favourite it
     /// stands for.
     pub fn set(&self, path: &Location, favourite: bool) -> rusqlite::Result<()> {
-        self.lock().set_favourite(&target(path), favourite)
+        let file = target(path);
+        self.lock().set_favourite(&file, favourite)
     }
 
     /// Every favourite, in the order they were made.
