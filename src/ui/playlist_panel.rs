@@ -98,6 +98,8 @@ pub struct PlaylistPanel {
     /// The number of the latest request to put the scroll position back, so an older request stops when a newer one
     /// starts.
     scroll_revision: Rc<Cell<u64>>,
+    /// The row a scroll to the current item is still waiting to bring into view, until the view has laid its rows out.
+    scroll_target: Rc<Cell<Option<u32>>>,
 }
 
 impl PlaylistPanel {
@@ -259,6 +261,7 @@ impl PlaylistPanel {
             search,
             entry,
             scroll_revision: Rc::new(Cell::new(0)),
+            scroll_target: Rc::new(Cell::new(None)),
         };
         panel.refresh();
         panel
@@ -331,6 +334,7 @@ impl PlaylistPanel {
         let revision = self.scroll_revision.clone();
         let this = revision.get() + 1;
         revision.set(this);
+        self.scroll_target.set(None);
         let view = self.view.downgrade();
         self.view.add_tick_callback(move |_, _| {
             if revision.get() != this {
@@ -434,25 +438,38 @@ impl PlaylistPanel {
                 set_label_if_changed(&number, &number_text(position));
             }
         }
-        let Some(row) = current.filter(|_| moved).and_then(|current| self.view_position(current)) else { return false };
+        // A rebuild of the model while the scroll waits for the view to lay out must scroll again, as it undoes the scroll.
+        let Some(row) = current.filter(|_| moved || self.scroll_target.get().is_some()).and_then(|current| self.view_position(current)) else {
+            return false;
+        };
         self.scroll_to_row(row);
         true
     }
 
-    /// Scrolls the list to bring `row` into view. The view lays its rows out on the next frame after its model or the
-    /// current item changes, and a scroll asked for before that lands on rows that are not there yet, so it is asked for
-    /// on the frame after, when the row can be reached. A newer scroll of either kind replaces an older one.
+    /// Scrolls the list to bring `row` into view. The view lays its rows out over the frames after its model or the
+    /// current item changes, and a scroll asked for before that lands on rows that are not there yet, so it is asked
+    /// for again over the next few frames. A newer scroll of either kind replaces an older one.
     fn scroll_to_row(&self, row: u32) {
+        const FRAMES: u32 = 4;
         let revision = self.scroll_revision.clone();
         let this = revision.get() + 1;
         revision.set(this);
+        self.scroll_target.set(Some(row));
+        let target = self.scroll_target.clone();
+        let frames = Cell::new(0u32);
         let view = self.view.downgrade();
         self.view.add_tick_callback(move |_, _| {
-            if revision.get() == this {
-                if let Some(view) = view.upgrade() {
-                    view.scroll_to(row, None::<&gtk::ColumnViewColumn>, gtk::ListScrollFlags::NONE, None);
-                }
+            if revision.get() != this {
+                return glib::ControlFlow::Break;
             }
+            frames.set(frames.get() + 1);
+            if let Some(view) = view.upgrade() {
+                view.scroll_to(row, None::<&gtk::ColumnViewColumn>, gtk::ListScrollFlags::NONE, None);
+            }
+            if frames.get() < FRAMES {
+                return glib::ControlFlow::Continue;
+            }
+            target.set(None);
             glib::ControlFlow::Break
         });
     }
