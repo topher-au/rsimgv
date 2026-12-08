@@ -791,6 +791,13 @@ pub const ACTIONS: &[ActionInfo] = &[
         .keys(keys!["l", "j" => "previous"]),
     action("video.set-thumbnail-frame", "Set Current Frame as Thumbnail", "filmgrain", "Make the frame the video shows now the one its thumbnail is made from.")
         .within(VIDEO, Scope::Video),
+    action(
+        "item.toggle-favourite",
+        "Toggle Favourite",
+        "emblem-favorite-symbolic",
+        "Make the item the viewer shows, or the item under the cursor while browsing, a favourite, or take it back. Favourites have a red heart on their item in the browse view.",
+    )
+    .keys(keys!["h"]),
     // The playlist, from anywhere.
     action(
         "playlist.toggle",
@@ -1060,7 +1067,7 @@ mod tests {
 
     #[test]
     fn window_actions_can_be_bound_anywhere() {
-        for name in ["win.toggle-fullscreen", "nav.folder", "playlist.step", "playlist.toggle", "app.quit", "script", "browse.toggle-hidden", "win.focus"] {
+        for name in ["win.toggle-fullscreen", "nav.folder", "playlist.step", "playlist.toggle", "item.toggle-favourite", "app.quit", "script", "browse.toggle-hidden", "win.focus"] {
             assert_eq!(contexts(name), Scope::ALL, "{name}");
         }
         assert_eq!(find("script").unwrap().default_context(), Scope::Global);

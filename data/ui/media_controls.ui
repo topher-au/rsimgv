@@ -95,6 +95,13 @@
           </object>
         </child>
         <child>
+          <object class="GtkToggleButton" id="favourite_button">
+            <property name="icon-name">emblem-favorite-symbolic</property>
+            <property name="tooltip-text">Add to favourites</property>
+            <style><class name="flat"/><class name="favourite-button"/></style>
+          </object>
+        </child>
+        <child>
           <object class="GtkToggleButton" id="auto_advance_button">
             <property name="icon-name">media-playlist-consecutive-symbolic</property>
             <property name="tooltip-text">Slideshow: go to the next item when a video ends or a picture has been up for the slideshow delay</property>

@@ -1024,6 +1024,11 @@ impl ItemGrid {
         }
     }
 
+    /// The widgets showing items now.
+    pub fn shown_cells(&self) -> Vec<gtk::Widget> {
+        self.imp().shown.borrow().values().cloned().collect()
+    }
+
     /// Sets the `selected`, `marked` and `in-playlist` classes of a widget showing the item at `position`. A reused
     /// widget may still have the classes of the item it showed before, so all are set either way.
     fn set_item_classes(&self, widget: &gtk::Widget, position: u32) {

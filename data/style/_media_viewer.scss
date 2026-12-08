@@ -146,3 +146,8 @@ scale.boosted trough highlight {
 scale trough fill {
   background-color: #{"alpha(@accent_bg_color, 0.5)"};
 }
+
+// The favourite button in the video controls turns red while the item is a favourite.
+.favourite-button:checked {
+  color: #e01b24;
+}

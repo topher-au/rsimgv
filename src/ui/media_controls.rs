@@ -95,6 +95,8 @@ mod imp {
         #[template_child]
         pub auto_advance_button: TemplateChild<gtk::ToggleButton>,
         #[template_child]
+        pub favourite_button: TemplateChild<gtk::ToggleButton>,
+        #[template_child]
         pub position: TemplateChild<gtk::Scale>,
         #[template_child]
         pub chapters_button: TemplateChild<gtk::MenuButton>,
@@ -215,6 +217,14 @@ mod imp {
                     }
                 }
             });
+            self.favourite_button.connect_clicked({
+                let weak = weak.clone();
+                move |_| {
+                    if let Some(controls) = weak.upgrade() {
+                        controls.emit_by_name::<()>("favourite-requested", &[]);
+                    }
+                }
+            });
             // Scrolling over the volume button turns the volume up or down a step.
             let scroll = gtk::EventControllerScroll::new(gtk::EventControllerScrollFlags::VERTICAL);
             scroll.connect_scroll({
@@ -332,6 +342,7 @@ mod imp {
                     Signal::builder("previous-requested").build(),
                     Signal::builder("next-requested").build(),
                     Signal::builder("auto-advance-requested").build(),
+                    Signal::builder("favourite-requested").build(),
                     Signal::builder("audio-adjusted").build(),
                 ]
             });
@@ -385,6 +396,15 @@ impl MediaControls {
         })
     }
 
+    /// Calls `callback` when the favourite button is pressed.
+    pub fn connect_favourite_requested<F: Fn(&Self) + 'static>(&self, callback: F) -> glib::SignalHandlerId {
+        self.connect_local("favourite-requested", false, move |values| {
+            let controls = values[0].get::<MediaControls>().expect("controls argument");
+            callback(&controls);
+            None
+        })
+    }
+
     /// Calls `callback` when the user changes the volume or mute state, rather than the viewer setting it.
     pub fn connect_audio_adjusted<F: Fn(&Self) + 'static>(&self, callback: F) -> glib::SignalHandlerId {
         self.connect_local("audio-adjusted", false, move |values| {
@@ -397,6 +417,13 @@ impl MediaControls {
     /// Shows whether the viewer auto-advances, on the auto-advance button.
     pub fn set_auto_advance(&self, on: bool) {
         self.imp().auto_advance_button.set_active(on);
+    }
+
+    /// Shows whether the item shown is a favourite, on the favourite button.
+    pub fn set_favourite(&self, on: bool) {
+        let button = &self.imp().favourite_button;
+        button.set_active(on);
+        button.set_tooltip_text(Some(if on { "Remove from favourites" } else { "Add to favourites" }));
     }
 
     /// Sets whether the time and length are shown as the time they take at the playback speed.

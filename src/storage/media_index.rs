@@ -98,7 +98,7 @@ const SCHEMA: &str = "
         WHERE name.kind NOT IN (0, 1);
 ";
 
-/// The viewing history and the still frame chosen for each file, which outlive the metadata. A file's history is not
+/// The viewing history, the still frame chosen for each file and whether it is a favourite, which outlive the metadata. A file's history is not
 /// dropped when its row is replaced or the layout changes. The history is keyed by content hash, so it follows a file
 /// that is moved or renamed, and indexed by path so the browse view can look a file up without reading it to find its
 /// hash. The thumbnail frame is keyed by path, which is what the thumbnail maker has.
@@ -123,6 +123,9 @@ const WATCH_SCHEMA: &str = "
         height INTEGER NOT NULL,
         left INTEGER NOT NULL,
         top INTEGER NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS favourite (
+        path BLOB PRIMARY KEY
     );
 ";
 
@@ -482,6 +485,22 @@ impl MediaIndex {
             None => {
                 self.connection.execute("DELETE FROM video_crop WHERE path = ?1", params![key])?;
             }
+        }
+        Ok(())
+    }
+
+    /// Whether the file at `path` is a favourite.
+    pub fn is_favourite(&self, path: &Location) -> rusqlite::Result<bool> {
+        self.connection.query_row("SELECT EXISTS (SELECT 1 FROM favourite WHERE path = ?1)", params![path.key_bytes()], |row| row.get(0))
+    }
+
+    /// Makes the file at `path` a favourite, or takes it back.
+    pub fn set_favourite(&self, path: &Location, favourite: bool) -> rusqlite::Result<()> {
+        let key = path.key_bytes();
+        if favourite {
+            self.connection.execute("INSERT OR IGNORE INTO favourite (path) VALUES (?1)", params![key])?;
+        } else {
+            self.connection.execute("DELETE FROM favourite WHERE path = ?1", params![key])?;
         }
         Ok(())
     }

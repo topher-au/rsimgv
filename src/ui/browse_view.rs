@@ -16,6 +16,7 @@ use gtk::subclass::prelude::*;
 use gtk::{gio, glib};
 
 use crate::fs::thumbnail::{Media as ThumbnailMedia, Size as ThumbnailSize, Thumbnails};
+use crate::storage::favourites::is_favourite;
 use crate::storage::video_crops::VideoCrops;
 use crate::storage::watch_history::{format_duration, WatchHistory};
 use super::drag;
@@ -398,6 +399,17 @@ fn wanted_at(view: &BrowseView, cell: &gtk::Box, path: &Location, size: i32) -> 
 /// The image in a cell's visual part.
 fn icon_of(cell: &gtk::Box) -> Option<gtk::Image> {
     cell.first_child().and_then(|visual| visual.first_child()).and_downcast::<gtk::Image>()
+}
+
+/// The heart in a cell's visual part, which shows while the item is a favourite.
+fn heart_of(cell: &gtk::Box) -> Option<gtk::Image> {
+    cell.first_child().and_then(|visual| visual.first_child()).and_then(|icon| icon.next_sibling()).and_downcast::<gtk::Image>()
+}
+
+/// Shows the heart on `cell` if `entry` is a favourite. A folder is never one.
+fn update_favourite(cell: &gtk::Box, entry: &FileEntry) {
+    let Some(heart) = heart_of(cell) else { return };
+    heart.set_visible(!entry.is_dir() && is_favourite(entry.location()));
 }
 
 /// The picture in a cell's visual part, where an embedded video preview is shown.
@@ -1701,6 +1713,7 @@ fn style_item(view: &BrowseView, cell: &gtk::Box, entry: &FileEntry) {
     info.set_wrap_mode(gtk::pango::WrapMode::WordChar);
 
     update_info(view, cell, entry, &info);
+    update_favourite(cell, entry);
 }
 
 /// The label under `cell`'s name, which shows the info fields.
@@ -2379,6 +2392,22 @@ impl BrowseView {
     /// Shows again which of the items are in the playlist, as it has changed.
     pub fn refresh_playlist_marks(&self) {
         self.imp().grid.update_selected_classes();
+    }
+
+    /// Shows again which of the items are favourites, as one has changed.
+    pub fn refresh_favourites(&self) {
+        for cell in self.imp().grid.shown_cells() {
+            let Some(cell) = cell.downcast_ref::<gtk::Box>() else { continue };
+            if let Some(entry) = entry_in(self, cell) {
+                update_favourite(cell, &entry);
+            }
+        }
+    }
+
+    /// Whether the item under the cursor is a folder.
+    pub fn selected_is_dir(&self) -> bool {
+        let Some(model) = self.imp().grid.model() else { return false };
+        model.item(model.selected()).and_downcast::<FileEntry>().is_some_and(|entry| entry.is_dir())
     }
 
     /// Moves the keyboard focus to the grid of items. Returns whether it took it.

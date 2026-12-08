@@ -15,6 +15,7 @@ use crate::keybindings::actions::{
 };
 use super::browse_view::{InfoField, ListedFile};
 use crate::storage::bookmarks::{self, Bookmark};
+use crate::storage::favourites::Favourites;
 use crate::playlist::{self, format::{self, Format}};
 use super::image_canvas::{Fit, OriginalFocus, Scaling, PAN_STEP};
 use super::media_viewer::{side_from_name, FolderEnd, ZoomIndicator};
@@ -517,6 +518,14 @@ impl Window {
             move || {
                 if let Some(window) = weak.upgrade() {
                     window.preview_messages();
+                }
+            }
+        });
+        imp.viewer.connect_favourite_changed({
+            let weak = window.downgrade();
+            move |_| {
+                if let Some(window) = weak.upgrade() {
+                    window.refresh_favourites();
                 }
             }
         });
@@ -1506,6 +1515,7 @@ impl Window {
             "video.timeline-clear" => viewer.timeline_clear(),
             "video.timeline-step" => viewer.timeline_seek(target == "next"),
             "video.set-thumbnail-frame" => viewer.set_thumbnail_frame(),
+            "item.toggle-favourite" => self.toggle_favourite(),
             "playlist.toggle" => self.toggle_in_playlist(),
             "playlist.play" => self.play_playlist(),
             "playlist.step" => match target {
@@ -1934,6 +1944,44 @@ impl Window {
             }
         }
         self.script_target().into_iter().collect()
+    }
+
+    /// Makes the item in front of the user a favourite, or takes it back: the one the viewer shows, or else the one
+    /// under the browse cursor, if it is a file.
+    fn toggle_favourite(&self) {
+        let imp = self.imp();
+        if self.viewer_is_open() {
+            imp.viewer.toggle_favourite();
+            return;
+        }
+        let Some(browse) = self.active_browse() else { return };
+        let Some(path) = self.script_target() else { return };
+        if browse.selected_is_dir() {
+            self.notify("Only pictures and videos can be favourites");
+            return;
+        }
+        let Some(favourites) = Favourites::shared() else {
+            self.notify_error("The favourites are unavailable");
+            return;
+        };
+        let favourite = !favourites.contains(&path).unwrap_or(false);
+        if let Err(err) = favourites.set(&path, favourite) {
+            self.notify_error(&format!("Could not save the favourite: {err}"));
+            return;
+        }
+        self.notify(if favourite { "Added to favourites" } else { "Removed from favourites" });
+        self.refresh_favourites();
+    }
+
+    /// Shows again which items are favourites, on the browse items of every window.
+    fn refresh_favourites(&self) {
+        for window in self.app_windows() {
+            for page in window.imp().tab_view.pages().iter::<adw::TabPage>().flatten() {
+                if let Ok(browse) = page.child().downcast::<BrowseView>() {
+                    browse.refresh_favourites();
+                }
+            }
+        }
     }
 
     /// Removes the items in front of the user from the playlist if they are all in it, and otherwise adds them.

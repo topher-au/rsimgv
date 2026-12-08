@@ -1,5 +1,6 @@
 pub mod atomic_file;
 pub mod bookmarks;
+pub mod favourites;
 pub mod file_settings;
 pub mod media_index;
 pub mod metadata_store;

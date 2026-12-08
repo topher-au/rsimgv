@@ -15,6 +15,7 @@ use gtk::{gdk, gio, glib};
 
 use super::drag;
 use super::image_canvas::{Fit, ImageCanvas, OriginalFocus, Placement, Scaling};
+use crate::storage::favourites::{is_favourite, Favourites};
 use crate::storage::file_settings::FileSettings;
 use crate::storage::video_crops::VideoCrops;
 use crate::storage::watch_history::{format_duration, WatchHistory};
@@ -793,6 +794,14 @@ mod imp {
                     }
                 }
             });
+            self.controls.connect_favourite_requested({
+                let weak = weak.clone();
+                move |_| {
+                    if let Some(viewer) = weak.upgrade() {
+                        viewer.toggle_favourite();
+                    }
+                }
+            });
             self.controls.connect_previous_requested({
                 let weak = weak.clone();
                 move |_| {
@@ -913,7 +922,7 @@ mod imp {
         fn signals() -> &'static [Signal] {
             use std::sync::LazyLock;
             static SIGNALS: LazyLock<Vec<Signal>> =
-                LazyLock::new(|| vec![Signal::builder("back-requested").build(), Signal::builder("item-changed").param_types([String::static_type()]).build(), Signal::builder("file-dropped").param_types([String::static_type()]).build(), Signal::builder("thumbnail-side-requested").param_types([String::static_type()]).build(), Signal::builder("thumbnail-size-requested").param_types([i32::static_type()]).build(), Signal::builder("folder-end-reached").param_types([bool::static_type()]).build(), Signal::builder("notification-requested").param_types([String::static_type(), bool::static_type()]).build(), Signal::builder("controls-layout-changed").param_types([f64::static_type(), f64::static_type(), f64::static_type()]).build()]);
+                LazyLock::new(|| vec![Signal::builder("back-requested").build(), Signal::builder("favourite-changed").build(), Signal::builder("item-changed").param_types([String::static_type()]).build(), Signal::builder("file-dropped").param_types([String::static_type()]).build(), Signal::builder("thumbnail-side-requested").param_types([String::static_type()]).build(), Signal::builder("thumbnail-size-requested").param_types([i32::static_type()]).build(), Signal::builder("folder-end-reached").param_types([bool::static_type()]).build(), Signal::builder("notification-requested").param_types([String::static_type(), bool::static_type()]).build(), Signal::builder("controls-layout-changed").param_types([f64::static_type(), f64::static_type(), f64::static_type()]).build()]);
             SIGNALS.as_ref()
         }
     }
@@ -1410,6 +1419,37 @@ impl MediaViewer {
         if let Some(media) = imp.media.borrow().as_ref() {
             media.set_loop(repeat);
         }
+    }
+
+    /// Makes the item shown a favourite, or takes it back, and has the browse views show the change.
+    pub fn toggle_favourite(&self) {
+        let Some(path) = self.shown_path() else { return };
+        let Some(favourites) = Favourites::shared() else {
+            self.announce("The favourites are unavailable", true);
+            return;
+        };
+        let favourite = !favourites.contains(&path).unwrap_or(false);
+        if let Err(err) = favourites.set(&path, favourite) {
+            self.announce(&format!("Could not save the favourite: {err}"), true);
+            return;
+        }
+        self.imp().controls.set_favourite(favourite);
+        self.announce(if favourite { "Added to favourites" } else { "Removed from favourites" }, false);
+        self.emit_by_name::<()>("favourite-changed", &[]);
+    }
+
+    /// Shows on the favourite button whether the item shown is a favourite.
+    fn refresh_favourite(&self) {
+        let favourite = self.shown_path().is_some_and(|path| is_favourite(&path));
+        self.imp().controls.set_favourite(favourite);
+    }
+
+    /// Calls `callback` when the viewer makes its item a favourite or takes it back.
+    pub fn connect_favourite_changed<F: Fn(&Self) + 'static>(&self, callback: F) -> glib::SignalHandlerId {
+        self.connect_local("favourite-changed", false, move |values| {
+            callback(&values[0].get::<MediaViewer>().expect("viewer argument"));
+            None
+        })
     }
 
     /// Runs a slideshow, or stops it: the next item is shown when a video ends or a picture has been up for the slideshow
@@ -3117,6 +3157,7 @@ impl MediaViewer {
         }
         let video = is_video(&path);
         self.prepare_watch(settings.as_ref());
+        self.refresh_favourite();
         // A video stepped to from another item starts after a short wait, which the next step cancels.
         if video && imp.delay_video.replace(false) {
             let weak = self.downgrade();

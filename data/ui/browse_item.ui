@@ -21,6 +21,17 @@
           </object>
         </property>
         <child type="overlay">
+          <object class="GtkImage" id="favourite">
+            <property name="icon-name">emblem-favorite-symbolic</property>
+            <property name="pixel-size">16</property>
+            <property name="halign">end</property>
+            <property name="valign">start</property>
+            <property name="can-target">false</property>
+            <property name="visible">false</property>
+            <style><class name="favourite-badge"/></style>
+          </object>
+        </child>
+        <child type="overlay">
           <object class="GtkPicture" id="player">
             <property name="halign">fill</property>
             <property name="valign">fill</property>
