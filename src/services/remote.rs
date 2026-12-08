@@ -98,6 +98,14 @@
 //!                   Sets each key in values, or removes it when the value is null, and gives the state afterwards.
 //!   files.reset_state {"path", "keys"?}      -> {"path", "hash", "values"}
 //!                   Removes each key, or the whole state with no keys, and gives the state afterwards.
+//!   history.get     {"path"}                 -> {"path", "hash", "rating", "views", "watched_seconds", "plays"}
+//!                   What rsimgv keeps of how a file has been watched, by the file's content hash. rating is from 1 to 100,
+//!                   or null for a file that is not rated. views counts the times the file was watched long enough to count,
+//!                   watched_seconds is the time spent watching it, and plays lists when each view was, in seconds since the
+//!                   Unix epoch, oldest first. A file never watched gives 0, 0 and [].
+//!   history.set     {"path", "rating"?, "views"?, "watched_seconds"?, "plays"?} -> the same as history.get
+//!                   Sets what is given and leaves the rest. A null rating takes the rating away. Setting views,
+//!                   watched_seconds or plays replaces the file's whole history, the one not given keeping its value.
 //!   settings.list   {}                       -> {"settings": {key: value, ...}}
 //!                   Every application setting, by its dotted name, at its current value.
 //!   settings.get    {"key"}                  -> {"key", "value"}
@@ -124,6 +132,7 @@ use crate::settings::{app_settings, Settings};
 use crate::storage::bookmarks;
 use crate::storage::favourites::{is_favourite, Favourites};
 use crate::storage::file_settings::FileSettings;
+use crate::storage::watch_history::WatchHistory;
 use crate::services::image_encode::{self, Options};
 use crate::services::ipc::Error;
 use crate::keybindings::actions::{
@@ -403,6 +412,12 @@ pub fn handle(window: &Window, method: &str, params: &Value) -> Result<Value, Er
                 .apply(changes)
                 .map_err(|err| Error::new("file_error", format!("could not save the state of {path}: {err}")))?;
             Ok(state_json(path, &state))
+        }
+        "history.get" => history_json(text_param(params, "path")?),
+        "history.set" => {
+            let path = text_param(params, "path")?;
+            set_history(path, params)?;
+            history_json(path)
         }
         "settings.list" => Ok(json!({"settings": all_settings_json()})),
         "settings.get" => {
@@ -815,6 +830,74 @@ fn favourites_store() -> Result<&'static Favourites, Error> {
 }
 
 /// The state saved for the file at `path`. Reading it hashes the file, so it follows the file by content.
+/// What the history holds of the file at `path`, as `history.get` answers.
+pub fn history_json(path: &str) -> Result<Value, Error> {
+    let hash = history_hash(path)?;
+    Ok(history_value(path, &hash))
+}
+
+/// The content hash that keys the history of the file at `path`.
+fn history_hash(path: &str) -> Result<String, Error> {
+    crate::storage::file_settings::content_hash(&location(path))
+        .map_err(|err| Error::new("file_error", format!("could not read {path}: {err}")))
+}
+
+/// The history of the file with content hash `hash`, which is at `path`.
+pub fn history_value(path: &str, hash: &str) -> Value {
+    let history = WatchHistory::shared();
+    let entry = history.and_then(|history| history.entry(hash).ok().flatten());
+    json!({
+        "path": path,
+        "hash": hash,
+        "rating": history.and_then(|history| history.rating(hash).ok().flatten()),
+        "views": entry.as_ref().map_or(0, |entry| entry.views),
+        "watched_seconds": entry.as_ref().map_or(0.0, |entry| entry.watched_seconds),
+        "plays": history.and_then(|history| history.plays(hash).ok()).unwrap_or_default(),
+    })
+}
+
+/// Applies what `history.set` is given.
+fn set_history(path: &str, params: &Value) -> Result<(), Error> {
+    let hash = history_hash(path)?;
+    let history = WatchHistory::shared().ok_or_else(|| Error::new("unavailable", "the viewing history is off"))?;
+    let failed = |err: rusqlite::Error| Error::new("file_error", format!("could not save the history of {path}: {err}"));
+    if let Some(rating) = params.get("rating") {
+        let rating = if rating.is_null() {
+            None
+        } else {
+            let value = rating.as_u64().filter(|value| (1..=100).contains(value));
+            Some(value.ok_or_else(|| Error::new("invalid_params", "the parameter rating must be from 1 to 100, or null"))? as u8)
+        };
+        history.set_rating(&hash, rating).map_err(failed)?;
+    }
+    if ["views", "watched_seconds", "plays"].iter().any(|key| params.get(key).is_some()) {
+        let held = history.entry(&hash).ok().flatten();
+        let plays = match params.get("plays") {
+            Some(plays) => plays
+                .as_array()
+                .and_then(|plays| plays.iter().map(Value::as_i64).collect::<Option<Vec<_>>>())
+                .ok_or_else(|| Error::new("invalid_params", "the parameter plays must be a list of times in seconds"))?,
+            None => history.plays(&hash).map_err(failed)?,
+        };
+        let views = match params.get("views") {
+            Some(views) => views
+                .as_u64()
+                .ok_or_else(|| Error::new("invalid_params", "the parameter views must be a whole number"))?,
+            None => held.as_ref().map_or(0, |entry| entry.views),
+        };
+        let seconds = match params.get("watched_seconds") {
+            Some(seconds) => seconds
+                .as_f64()
+                .filter(|seconds| *seconds >= 0.0)
+                .ok_or_else(|| Error::new("invalid_params", "the parameter watched_seconds must be a number of seconds"))?,
+            None => held.as_ref().map_or(0.0, |entry| entry.watched_seconds),
+        };
+        history.replace(&hash, &location(path), views, seconds, &plays).map_err(failed)?;
+    }
+    crate::plugins::queue_event("history.changed", history_value(path, &hash));
+    Ok(())
+}
+
 fn file_state(path: &str) -> Result<FileSettings, Error> {
     FileSettings::for_file(&location(path))
         .map_err(|err| Error::new("file_error", format!("could not read the state of {path}: {err}")))

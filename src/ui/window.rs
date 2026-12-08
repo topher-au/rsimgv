@@ -1516,6 +1516,7 @@ impl Window {
             "video.timeline-step" => viewer.timeline_seek(target == "next"),
             "video.set-thumbnail-frame" => viewer.set_thumbnail_frame(),
             "item.toggle-favourite" => self.toggle_favourite(),
+            "item.rate" => viewer.set_rating(target.parse::<u8>().ok().filter(|stars| (1..=5).contains(stars)).map(|stars| stars * 20)),
             "playlist.toggle" => self.toggle_in_playlist(),
             "playlist.play" => self.play_playlist(),
             "playlist.step" => match target {

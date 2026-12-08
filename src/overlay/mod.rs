@@ -36,6 +36,7 @@ pub const PROPERTIES: &[(&str, &str)] = &[
     ("file-size", "The size of the file"),
     ("views", "How many times the item has been viewed"),
     ("watch-time", "How long the item has been watched, such as 12m 05s"),
+    ("rating", "The item's rating as stars, such as ★★★☆☆, or nothing if it has none"),
     ("countdown", "The seconds left before the slideshow moves on from a picture"),
 ];
 
@@ -71,6 +72,7 @@ pub fn sample(name: &str) -> Option<String> {
         "file-size" => "48.2 MB",
         "views" => "3",
         "watch-time" => "12m 05s",
+        "rating" => "★★★★☆",
         "countdown" => "3",
         _ => return None,
     };

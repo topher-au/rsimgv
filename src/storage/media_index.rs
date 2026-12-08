@@ -113,6 +113,17 @@ const WATCH_SCHEMA: &str = "
     );
     CREATE INDEX IF NOT EXISTS watch_last_viewed ON watch (last_viewed DESC);
     CREATE INDEX IF NOT EXISTS watch_path ON watch (path);
+    -- One row for each view that counted, with when it was, so the history can be listed and shared with a server.
+    CREATE TABLE IF NOT EXISTS play (
+        hash TEXT NOT NULL,
+        at INTEGER NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS play_hash ON play (hash, at);
+    -- A file's rating from 1 to 100, as Stash scores it. A file with no row is not rated.
+    CREATE TABLE IF NOT EXISTS rating (
+        hash TEXT PRIMARY KEY,
+        value INTEGER NOT NULL
+    );
     CREATE TABLE IF NOT EXISTS thumbnail_frame (
         path BLOB PRIMARY KEY,
         frame INTEGER NOT NULL
@@ -388,7 +399,71 @@ impl MediaIndex {
                  last_viewed = excluded.last_viewed",
             params![hash, key, viewed, seconds, now],
         )?;
+        if viewed == 1 {
+            self.connection.execute("INSERT INTO play (hash, at) VALUES (?1, ?2)", params![hash, now])?;
+        }
         Ok(())
+    }
+
+    /// The rating, from 1 to 100, of the file with content hash `hash`, if it has one.
+    pub fn rating(&self, hash: &str) -> rusqlite::Result<Option<u8>> {
+        self.connection
+            .query_row("SELECT value FROM rating WHERE hash = ?1", params![hash], |row| row.get::<_, i64>(0))
+            .optional()
+            .map(|value| value.map(|value| value.clamp(1, 100) as u8))
+    }
+
+    /// Rates the file with content hash `hash`, from 1 to 100, or takes its rating away with `None`.
+    pub fn set_rating(&self, hash: &str, rating: Option<u8>) -> rusqlite::Result<()> {
+        match rating {
+            Some(value) => self.connection.execute(
+                "INSERT INTO rating (hash, value) VALUES (?1, ?2) ON CONFLICT (hash) DO UPDATE SET value = excluded.value",
+                params![hash, i64::from(value.clamp(1, 100))],
+            )?,
+            None => self.connection.execute("DELETE FROM rating WHERE hash = ?1", params![hash])?,
+        };
+        Ok(())
+    }
+
+    /// When each view of the file with content hash `hash` counted, in Unix seconds, oldest first.
+    pub fn plays(&self, hash: &str) -> rusqlite::Result<Vec<i64>> {
+        let mut statement = self.connection.prepare("SELECT at FROM play WHERE hash = ?1 ORDER BY at")?;
+        let plays = statement.query_map(params![hash], |row| row.get(0))?.collect();
+        plays
+    }
+
+    /// Replaces the history of the file with content hash `hash`, last seen at `path`: its views, the time watched and
+    /// when each view was. A file with no views and no time has no history left. The first and last views are taken
+    /// from `plays` when it has any.
+    pub fn replace_watch(
+        &mut self,
+        hash: &str,
+        path: &Location,
+        views: u64,
+        watched_seconds: f64,
+        plays: &[i64],
+    ) -> rusqlite::Result<()> {
+        let transaction = self.connection.transaction()?;
+        transaction.execute("DELETE FROM play WHERE hash = ?1", params![hash])?;
+        for at in plays {
+            transaction.execute("INSERT INTO play (hash, at) VALUES (?1, ?2)", params![hash, at])?;
+        }
+        if views == 0 && watched_seconds < 0.5 {
+            transaction.execute("DELETE FROM watch WHERE hash = ?1", params![hash])?;
+        } else {
+            let now = now_secs();
+            let first = plays.iter().min().copied().unwrap_or(now);
+            let last = plays.iter().max().copied().unwrap_or(now);
+            transaction.execute(
+                "INSERT INTO watch (hash, path, views, watched_seconds, first_viewed, last_viewed)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                 ON CONFLICT (hash) DO UPDATE SET
+                     path = excluded.path, views = excluded.views, watched_seconds = excluded.watched_seconds,
+                     first_viewed = excluded.first_viewed, last_viewed = excluded.last_viewed",
+                params![hash, path.key_bytes(), views as i64, watched_seconds.max(0.0), first, last],
+            )?;
+        }
+        transaction.commit()
     }
 
     /// The history of the file with content hash `hash`, if it has been watched.
@@ -428,6 +503,7 @@ impl MediaIndex {
     /// Removes the whole viewing history.
     pub fn clear_watch(&self) -> rusqlite::Result<()> {
         self.connection.execute("DELETE FROM watch", [])?;
+        self.connection.execute("DELETE FROM play", [])?;
         Ok(())
     }
 

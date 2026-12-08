@@ -18,7 +18,7 @@ use super::image_canvas::{Fit, ImageCanvas, OriginalFocus, Placement, Scaling};
 use crate::storage::favourites::{is_favourite, Favourites};
 use crate::storage::file_settings::FileSettings;
 use crate::storage::video_crops::VideoCrops;
-use crate::storage::watch_history::{format_duration, WatchHistory};
+use crate::storage::watch_history::{format_duration, rating_text, WatchHistory};
 use crate::fs::thumbnail::Thumbnails;
 use crate::media::orientation::Orientation;
 use crate::fs::metadata::MediaInfo;
@@ -628,7 +628,9 @@ mod imp {
         /// The in-app timer that counts the time the item shown is watched.
         pub(super) watch_timer: RefCell<Option<glib::SourceId>>,
         /// The views and whole seconds last written to the status bar, so it is not rewritten on every tick.
-        pub(super) watch_shown: Cell<(u64, u64, bool)>,
+        pub(super) watch_shown: Cell<(u64, u64, bool, u8)>,
+        /// The rating of the item shown, from 1 to 100, from the viewing history.
+        pub(super) watch_rating: Cell<Option<u8>>,
         /// Where the video controls sit, and the drag that is moving them, with the layout and width it started from.
         pub(super) controls_layout: Cell<ControlsLayout>,
         pub(super) controls_drag: Cell<Option<(ControlsDrag, ControlsLayout, f64)>>,
@@ -2338,6 +2340,7 @@ impl MediaViewer {
         }
         let (views, watched) = self.watch_totals();
         values.insert("views", views.to_string());
+        values.insert("rating", imp.watch_rating.get().map_or_else(String::new, rating_text));
         values.insert("watch-time", format_duration(watched));
         // How the item is turned, and for a picture how far it is zoomed.
         let media = imp.media.borrow().clone();
@@ -2764,10 +2767,12 @@ impl MediaViewer {
             .as_deref()
             .and_then(|hash| WatchHistory::shared()?.entry(hash).ok().flatten())
             .map_or((0, 0.0), |entry| (entry.views, entry.watched_seconds));
+        let rating = hash.as_deref().and_then(|hash| WatchHistory::shared()?.rating(hash).ok().flatten());
         imp.watch_hash.replace(hash);
+        imp.watch_rating.set(rating);
         imp.watch_stored.set(stored);
         imp.watch_session.set(WatchSession::default());
-        imp.watch_shown.set((u64::MAX, u64::MAX, false));
+        imp.watch_shown.set((u64::MAX, u64::MAX, false, u8::MAX));
         self.refresh_watch_stats();
     }
 
@@ -2906,7 +2911,32 @@ impl MediaViewer {
         if let Ok(Some(entry)) = history.entry(&hash) {
             imp.watch_stored.set((entry.views, entry.watched_seconds));
         }
+        // Plugins that keep the history somewhere else, such as on a server, are told.
+        crate::plugins::queue_event("history.changed", crate::services::remote::history_value(&path.to_stored(), &hash));
         self.refresh_watch_stats();
+    }
+
+    /// Rates the item shown, from 1 to 100, or takes its rating away with `None`. The viewing history is told to plugins.
+    pub fn set_rating(&self, rating: Option<u8>) {
+        let imp = self.imp();
+        let Some(hash) = imp.watch_hash.borrow().clone() else {
+            self.announce("This item cannot be rated", true);
+            return;
+        };
+        let Some(path) = self.shown_path() else { return };
+        let Some(history) = WatchHistory::shared() else {
+            self.announce("The viewing history is off", true);
+            return;
+        };
+        if let Err(err) = history.set_rating(&hash, rating) {
+            self.announce(&format!("Could not save the rating: {err}"), true);
+            return;
+        }
+        imp.watch_rating.set(rating);
+        self.announce(&rating.map_or_else(|| "Rating removed".to_owned(), |rating| format!("Rated {}", rating_text(rating))), false);
+        crate::plugins::queue_event("history.changed", crate::services::remote::history_value(&path.to_stored(), &hash));
+        self.refresh_watch_stats();
+        self.refresh_status();
     }
 
     /// The views and watched time for the item shown: what the history holds, plus this visit.
@@ -2923,23 +2953,26 @@ impl MediaViewer {
         let imp = self.imp();
         let (views, seconds) = self.watch_totals();
         let show = imp.history.get().show_stats;
-        let signature = (views, seconds.floor() as u64, show);
+        let rating = imp.watch_rating.get();
+        let signature = (views, seconds.floor() as u64, show, rating.unwrap_or(0));
         if imp.watch_shown.get() == signature {
             return;
         }
         imp.watch_shown.set(signature);
-        let text = if show {
-            let mut parts = Vec::new();
+        let mut parts = Vec::new();
+        // A rating is shown whenever the item has one, since it is the user's own mark and not a count.
+        if let Some(rating) = rating {
+            parts.push(rating_text(rating));
+        }
+        if show {
             if views > 0 {
                 parts.push(format!("{views} view{}", if views == 1 { "" } else { "s" }));
             }
             if seconds >= 0.5 {
                 parts.push(format!("{} watched", format_duration(seconds)));
             }
-            parts.join(" · ")
-        } else {
-            String::new()
-        };
+        }
+        let text = parts.join(" · ");
         imp.status_views.set_label(&text);
         imp.status_views.set_visible(!text.is_empty());
     }
@@ -3434,10 +3467,11 @@ impl MediaViewer {
         self.cancel_slideshow();
         self.finish_watch_session();
         imp.watch_hash.take();
+        imp.watch_rating.set(None);
         imp.watch_stored.set((0, 0.0));
         imp.watch_session.set(WatchSession::default());
         imp.watch_last_tick.set(None);
-        imp.watch_shown.set((u64::MAX, u64::MAX, false));
+        imp.watch_shown.set((u64::MAX, u64::MAX, false, u8::MAX));
         imp.status_views.set_visible(false);
         self.hide_overlay();
         self.cancel_svp_timer();

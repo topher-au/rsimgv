@@ -175,6 +175,10 @@ class Plugin:
 Events and the action context name files by `uri`, and give `path` as well for a local file; `path` is null
 otherwise.
 
+`history.changed` is sent when a file's rating or viewing history changes, whether in the viewer or by `history.set`.
+Unlike the other events it names the file by `path` alone, in the form `history.get` takes (a local path or a URI), and
+holds what `history.get` answers: `hash`, `rating`, `views`, `watched_seconds` and `plays`.
+
 ## Filesystems
 
 A plugin can serve files under a URI scheme of its own, which rsimgv then browses like any folder: the browse view,

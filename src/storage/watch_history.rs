@@ -71,10 +71,38 @@ impl WatchHistory {
         self.lock().recent_watch(limit)
     }
 
-    /// Removes the whole history.
+    /// The rating, from 1 to 100, of the file with content hash `hash`, if it has one.
+    pub fn rating(&self, hash: &str) -> rusqlite::Result<Option<u8>> {
+        self.lock().rating(hash)
+    }
+
+    /// Rates the file with content hash `hash`, from 1 to 100, or takes its rating away with `None`.
+    pub fn set_rating(&self, hash: &str, rating: Option<u8>) -> rusqlite::Result<()> {
+        self.lock().set_rating(hash, rating)
+    }
+
+    /// When each view of the file with content hash `hash` counted, in Unix seconds, oldest first.
+    pub fn plays(&self, hash: &str) -> rusqlite::Result<Vec<i64>> {
+        self.lock().plays(hash)
+    }
+
+    /// Replaces the history of the file with content hash `hash`, last seen at `path`, as a server's is copied here.
+    pub fn replace(&self, hash: &str, path: &Location, views: u64, watched_seconds: f64, plays: &[i64]) -> rusqlite::Result<()> {
+        self.lock().replace_watch(hash, path, views, watched_seconds, plays)
+    }
+
+    /// Removes the whole history. Ratings are kept.
     pub fn clear(&self) -> rusqlite::Result<()> {
         self.lock().clear_watch()
     }
+}
+
+/// A rating from 1 to 100 as five stars, such as `★★★☆☆`. One that is not a whole number of stars, as a server may give,
+/// has its number after the stars.
+pub fn rating_text(rating: u8) -> String {
+    let filled = ((usize::from(rating) + 10) / 20).min(5);
+    let stars: String = (0..5).map(|star| if star < filled { '★' } else { '☆' }).collect();
+    if rating % 20 == 0 { stars } else { format!("{stars} {rating}") }
 }
 
 /// A span of watched time, in a compact form: `45s`, `3m 20s`, `2h 05m`, `3d 4h`.
@@ -121,6 +149,47 @@ mod tests {
         assert!((entry.watched_seconds - 50.0).abs() < 1e-9, "all time spent watching counts");
         assert_eq!(entry.path, path);
         assert!(entry.last_viewed >= entry.first_viewed);
+    }
+
+    #[test]
+    fn a_rating_is_written_as_stars() {
+        assert_eq!(rating_text(60), "★★★☆☆");
+        assert_eq!(rating_text(100), "★★★★★");
+        assert_eq!(rating_text(73), "★★★★☆ 73");
+    }
+
+    #[test]
+    fn each_counted_view_is_listed_with_when_it_was() {
+        let (history, path, _) = history();
+        history.record("abc", &crate::vfs::Location::local(&path), true, 30.0).unwrap();
+        history.record("abc", &crate::vfs::Location::local(&path), false, 7.5).unwrap();
+        history.record("abc", &crate::vfs::Location::local(&path), true, 3.0).unwrap();
+        assert_eq!(history.plays("abc").unwrap().len(), 2, "only a view that counted is a play");
+    }
+
+    #[test]
+    fn a_rating_is_set_and_taken_away() {
+        let (history, _, _) = history();
+        assert_eq!(history.rating("abc").unwrap(), None);
+        history.set_rating("abc", Some(80)).unwrap();
+        history.set_rating("abc", Some(60)).unwrap();
+        assert_eq!(history.rating("abc").unwrap(), Some(60));
+        history.set_rating("abc", None).unwrap();
+        assert_eq!(history.rating("abc").unwrap(), None);
+    }
+
+    #[test]
+    fn a_copied_history_replaces_what_was_there() {
+        let (history, path, _) = history();
+        let location = crate::vfs::Location::local(&path);
+        history.record("abc", &location, true, 30.0).unwrap();
+        history.replace("abc", &location, 3, 90.0, &[100, 200, 300]).unwrap();
+        let entry = history.entry("abc").unwrap().unwrap();
+        assert_eq!((entry.views, entry.watched_seconds, entry.first_viewed, entry.last_viewed), (3, 90.0, 100, 300));
+        assert_eq!(history.plays("abc").unwrap(), vec![100, 200, 300]);
+        history.replace("abc", &location, 0, 0.0, &[]).unwrap();
+        assert_eq!(history.entry("abc").unwrap(), None);
+        assert!(history.plays("abc").unwrap().is_empty());
     }
 
     #[test]
