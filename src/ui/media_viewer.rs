@@ -2909,8 +2909,8 @@ impl MediaViewer {
                 // not keep adding time.
                 let duration = media.duration() as f64 / MICROS;
                 if !playing && settings.count_paused && self.window_has_focus() {
+                    // Time with the video paused counts towards the total, but heats no part of it.
                     session.seconds += delta;
-                    self.add_watch_heat(position, duration, delta);
                 }
                 if playing {
                     session.seconds += delta;
