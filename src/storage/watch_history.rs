@@ -11,7 +11,7 @@
 //!
 //! For a video, the time is also kept for each part of its length, so the parts watched the most can be shown as a
 //! heatmap. The parts are 5 to 30 seconds long (see `heat_part_seconds`), and a part only gets time from a visit that
-//! watched at least half of it (see `SessionHeat`).
+//! watched at least a quarter of it (see `SessionHeat`).
 
 use std::path::Path;
 
@@ -130,7 +130,7 @@ const HEAT_TARGET_PARTS: f64 = 200.0;
 /// The shortest and longest a part of a video is, in seconds.
 pub const HEAT_PART_SECONDS: (f64, f64) = (5.0, 30.0);
 /// The share of a part that a visit has to watch before the time it spent there counts.
-const HEAT_MIN_WATCHED: f64 = 0.5;
+const HEAT_MIN_WATCHED: f64 = 0.25;
 /// How many pieces a part is divided into to tell how much of it was watched. A part's pieces are bits of one word.
 const WATCH_PIECES: usize = 64;
 
@@ -146,7 +146,7 @@ pub fn heat_parts(duration: f64) -> usize {
 }
 
 /// What one visit to a video watched, part by part: the time spent at each part, and which pieces of it played. A part
-/// only counts once at least half of its pieces have, wherever in the part they are, so skimming through a part, or
+/// only counts once at least a quarter of its pieces have, wherever in the part they are, so skimming through a part, or
 /// seeking past it, heats nothing.
 #[derive(Debug, Clone, Default)]
 pub struct SessionHeat {
@@ -209,7 +209,7 @@ impl SessionHeat {
             .collect()
     }
 
-    /// Whether `pieces`, the pieces played of part `index`, are at least half of its pieces. The last part may be shorter
+    /// Whether `pieces`, the pieces played of part `index`, are enough of its pieces. The last part may be shorter
     /// than the rest, and has fewer.
     fn watched_enough(&self, index: usize, pieces: u64) -> bool {
         let length = (self.duration - index as f64 * self.part_seconds).min(self.part_seconds);
@@ -343,7 +343,7 @@ mod tests {
     }
 
     #[test]
-    fn a_part_counts_once_half_of_it_was_watched() {
+    fn a_part_counts_once_a_quarter_of_it_was_watched() {
         // A 60 second video has twelve parts of 5 seconds.
         let watched = |spans: &[(f64, f64)]| {
             let mut heat = SessionHeat::default();
@@ -353,29 +353,33 @@ mod tests {
             heat.seconds()
         };
         let first_part = |heat: Vec<f64>| heat[0];
-        assert_eq!(first_part(watched(&[(0.0, 2.0)])), 0.0, "less than half");
-        assert_eq!(first_part(watched(&[(0.0, 2.5)])), 2.5, "the first half");
-        assert_eq!(first_part(watched(&[(2.5, 5.0)])), 2.5, "the last half");
-        assert_eq!(first_part(watched(&[(0.0, 1.25), (3.75, 5.0)])), 2.5, "a quarter at each end");
-        assert_eq!(first_part(watched(&[(0.0, 1.0), (4.0, 5.0)])), 0.0, "a fifth at each end is not enough");
+        assert_eq!(first_part(watched(&[(0.0, 1.0)])), 0.0, "less than a quarter");
+        assert_eq!(first_part(watched(&[(0.0, 1.25)])), 1.25, "the first quarter");
+        assert_eq!(first_part(watched(&[(3.75, 5.0)])), 1.25, "the last quarter");
+        assert!((first_part(watched(&[(0.0, 0.7), (4.3, 5.0)])) - 1.4).abs() < 1e-9, "an eighth at each end, in any pieces");
+        assert_eq!(first_part(watched(&[(0.0, 0.5), (4.5, 5.0)])), 0.0, "a tenth at each end is not enough");
         // Back to back spans, as the ticks of one play make, count each piece once.
-        let ticks: Vec<(f64, f64)> = (0..20).map(|tick| (f64::from(tick) * 0.1, f64::from(tick + 1) * 0.1)).collect();
-        assert_eq!(first_part(watched(&ticks)), 0.0, "two seconds in ticks is still less than half");
+        let ticks = |count: u32| -> Vec<(f64, f64)> { (0..count).map(|tick| (f64::from(tick) * 0.1, f64::from(tick + 1) * 0.1)).collect() };
+        assert_eq!(first_part(watched(&ticks(10))), 0.0, "one second in ticks is still less than a quarter");
+        assert!((first_part(watched(&ticks(20))) - 2.0).abs() < 1e-9, "two seconds in ticks is more");
         // A span across parts shares its time out, and each part has to have enough of its own; a seek, which has no span,
         // marks nothing.
-        let across = watched(&[(3.0, 8.0)]);
-        assert_eq!((across[0], across[1]), (0.0, 3.0), "2 of 5 seconds in the first part, 3 of 5 in the second");
+        let across = watched(&[(3.75, 5.25)]);
+        assert_eq!((across[0], across[1]), (1.25, 0.0), "a quarter of the first part counts, a twentieth of the second does not");
         let mut heat = SessionHeat::default();
         heat.add(60.0, 12.0, 12.0, 0.25);
         assert_eq!(heat.seconds().iter().sum::<f64>(), 0.0);
     }
 
     #[test]
-    fn a_shorter_last_part_needs_half_of_what_it_has() {
+    fn a_shorter_last_part_needs_a_quarter_of_what_it_has() {
         // 62 seconds: twelve parts of 5 and a last one of 2.
         let mut heat = SessionHeat::default();
-        heat.add(62.0, 60.0, 61.0, 1.0);
-        assert_eq!(heat.seconds()[12], 1.0);
+        heat.add(62.0, 60.0, 60.6, 0.6);
+        assert_eq!(heat.seconds()[12], 0.6);
+        let mut heat = SessionHeat::default();
+        heat.add(62.0, 60.0, 60.4, 0.4);
+        assert_eq!(heat.seconds()[12], 0.0);
     }
 
     #[test]

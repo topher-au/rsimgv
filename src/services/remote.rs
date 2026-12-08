@@ -105,7 +105,7 @@
 //!                   Unix epoch, oldest first. A file never watched gives 0, 0 and [].
 //!                   heat is for a video: the seconds spent watching each part of its length, first part first, or []
 //!                   when none is recorded, and heat_part_seconds is how long each part is, from 5 to 30 seconds. A part
-//!                   only gets time from a visit that watched at least half of it. It adds up the time as watched_seconds
+//!                   only gets time from a visit that watched at least a quarter of it. It adds up the time as watched_seconds
 //!                   does, so a part played faster counts for less. It is not changed by history.set.
 //!   history.set     {"path", "rating"?, "views"?, "watched_seconds"?, "plays"?} -> the same as history.get
 //!                   Sets what is given and leaves the rest. A null rating takes the rating away. Setting views,

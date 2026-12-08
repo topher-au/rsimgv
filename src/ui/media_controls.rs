@@ -640,8 +640,17 @@ impl MediaControls {
             .and_then(|media| media.downcast_ref::<crate::mpv::MpvStream>())
             .and_then(crate::mpv::MpvStream::speed)
             .unwrap_or(1.0);
+        let duration_text = format_time(scaled_time(duration, speed, imp.scale_times.get()));
+        // Both labels keep the width of the video's length, which the elapsed time never passes, so the slider between
+        // them does not change size as the time ticks over.
+        let chars = duration_text.len() as i32;
+        if imp.duration_label.width_chars() != chars {
+            imp.time_label.set_width_chars(chars);
+            imp.time_label.set_xalign(1.0);
+            imp.duration_label.set_width_chars(chars);
+        }
         imp.time_label.set_label(&format_time(scaled_time(position, speed, imp.scale_times.get())));
-        imp.duration_label.set_label(&format_time(scaled_time(duration, speed, imp.scale_times.get())));
+        imp.duration_label.set_label(&duration_text);
 
         let seconds = duration as f64 / MICROS;
         if imp.position.adjustment().upper() != seconds {
