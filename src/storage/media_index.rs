@@ -124,7 +124,7 @@ const WATCH_SCHEMA: &str = "
         hash TEXT PRIMARY KEY,
         value INTEGER NOT NULL
     );
-    -- The time spent watching each part of a video, in seconds, for each of the `HEAT_BUCKETS` equal parts of its length.
+    -- The time spent watching each part of a video, in seconds, for each part of it that is `heat_length` seconds long.
     -- A part never watched has no row.
     CREATE TABLE IF NOT EXISTS heat (
         hash TEXT NOT NULL,
@@ -132,6 +132,11 @@ const WATCH_SCHEMA: &str = "
         seconds REAL NOT NULL,
         PRIMARY KEY (hash, bucket)
     ) WITHOUT ROWID;
+    -- How long each part of the video is that the file's `heat` rows are for. Rows with no length here are not used.
+    CREATE TABLE IF NOT EXISTS heat_length (
+        hash TEXT PRIMARY KEY,
+        seconds REAL NOT NULL
+    );
     CREATE TABLE IF NOT EXISTS thumbnail_frame (
         path BLOB PRIMARY KEY,
         frame INTEGER NOT NULL
@@ -147,9 +152,6 @@ const WATCH_SCHEMA: &str = "
         path BLOB PRIMARY KEY
     );
 ";
-
-/// How many equal parts a video's length is divided into to keep which parts of it were watched most.
-pub const HEAT_BUCKETS: usize = 200;
 
 /// How a file has been watched: its views, the time spent watching it, and when it was first and last viewed.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -416,16 +418,24 @@ impl MediaIndex {
         Ok(())
     }
 
-    /// Adds to the time the file with content hash `hash` was watched at each part of its length: `seconds[i]` is added to
-    /// part `i` of `HEAT_BUCKETS`. Parts beyond that, and times that are not above zero, are ignored.
-    pub fn record_heat(&mut self, hash: &str, seconds: &[f64]) -> rusqlite::Result<()> {
+    /// Adds to the time the file with content hash `hash` was watched at each part of its length, the parts being
+    /// `part_seconds` long: `seconds[i]` is added to part `i`. Times that are not above zero are ignored. Time kept for
+    /// parts of another length is dropped, as it cannot be added to these.
+    pub fn record_heat(&mut self, hash: &str, part_seconds: f64, seconds: &[f64]) -> rusqlite::Result<()> {
         let transaction = self.connection.transaction()?;
+        let kept: Option<f64> = transaction
+            .query_row("SELECT seconds FROM heat_length WHERE hash = ?1", params![hash], |row| row.get(0))
+            .optional()?;
+        if kept.is_none_or(|kept| (kept - part_seconds).abs() > 1e-6) {
+            transaction.execute("DELETE FROM heat WHERE hash = ?1", params![hash])?;
+            transaction.execute("INSERT OR REPLACE INTO heat_length (hash, seconds) VALUES (?1, ?2)", params![hash, part_seconds])?;
+        }
         {
             let mut statement = transaction.prepare(
                 "INSERT INTO heat (hash, bucket, seconds) VALUES (?1, ?2, ?3)
                  ON CONFLICT (hash, bucket) DO UPDATE SET seconds = heat.seconds + excluded.seconds",
             )?;
-            for (bucket, &seconds) in seconds.iter().enumerate().take(HEAT_BUCKETS) {
+            for (bucket, &seconds) in seconds.iter().enumerate() {
                 if seconds > 0.0 {
                     statement.execute(params![hash, bucket as i64, seconds])?;
                 }
@@ -434,20 +444,25 @@ impl MediaIndex {
         transaction.commit()
     }
 
-    /// The time the file with content hash `hash` was watched at each of the `HEAT_BUCKETS` equal parts of its length,
-    /// in seconds. It is empty for a file with no time recorded.
-    pub fn heat(&self, hash: &str) -> rusqlite::Result<Vec<f64>> {
+    /// How long each part is of the file with content hash `hash` that its time watched is kept for, and the time it was
+    /// watched at each part, in seconds, first part first. The time is empty for a file with none recorded.
+    pub fn heat(&self, hash: &str) -> rusqlite::Result<(f64, Vec<f64>)> {
+        let length: Option<f64> =
+            self.connection.query_row("SELECT seconds FROM heat_length WHERE hash = ?1", params![hash], |row| row.get(0)).optional()?;
+        let Some(length) = length else { return Ok((0.0, Vec::new())) };
         let mut statement = self.connection.prepare("SELECT bucket, seconds FROM heat WHERE hash = ?1")?;
         let rows = statement.query_map(params![hash], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, f64>(1)?)))?;
         let mut heat = Vec::new();
         for row in rows {
             let (bucket, seconds) = row?;
-            if let Some(slot) = usize::try_from(bucket).ok().filter(|bucket| *bucket < HEAT_BUCKETS) {
-                heat.resize(HEAT_BUCKETS, 0.0);
+            if let Ok(slot) = usize::try_from(bucket) {
+                if slot >= heat.len() {
+                    heat.resize(slot + 1, 0.0);
+                }
                 heat[slot] = seconds;
             }
         }
-        Ok(heat)
+        Ok((length, heat))
     }
 
     /// The rating, from 1 to 100, of the file with content hash `hash`, if it has one.
@@ -496,6 +511,7 @@ impl MediaIndex {
         if views == 0 && watched_seconds < 0.5 {
             transaction.execute("DELETE FROM watch WHERE hash = ?1", params![hash])?;
             transaction.execute("DELETE FROM heat WHERE hash = ?1", params![hash])?;
+            transaction.execute("DELETE FROM heat_length WHERE hash = ?1", params![hash])?;
         } else {
             let now = now_secs();
             let first = plays.iter().min().copied().unwrap_or(now);
@@ -563,6 +579,7 @@ impl MediaIndex {
         self.connection.execute("DELETE FROM watch", [])?;
         self.connection.execute("DELETE FROM play", [])?;
         self.connection.execute("DELETE FROM heat", [])?;
+        self.connection.execute("DELETE FROM heat_length", [])?;
         Ok(())
     }
 
@@ -570,7 +587,7 @@ impl MediaIndex {
     /// video. Their ratings are kept.
     pub fn forget_watch(&mut self, hashes: &[String]) -> rusqlite::Result<()> {
         let transaction = self.connection.transaction()?;
-        for table in ["watch", "play", "heat"] {
+        for table in ["watch", "play", "heat", "heat_length"] {
             let mut statement = transaction.prepare(&format!("DELETE FROM {table} WHERE hash = ?1"))?;
             for hash in hashes {
                 statement.execute(params![hash])?;

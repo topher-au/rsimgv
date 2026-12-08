@@ -631,9 +631,9 @@ mod imp {
         /// How much of the item shown has been watched in this visit.
         pub(super) watch_session: Cell<WatchSession>,
         /// The time spent watching each part of the video shown in this visit, as `WatchHistory::record_heat` takes it.
-        pub(super) watch_heat: RefCell<Vec<f64>>,
+        pub(super) watch_heat: RefCell<crate::storage::watch_history::SessionHeat>,
         /// The time watched at each part of the video shown that the history held before this visit.
-        pub(super) watch_heat_stored: RefCell<Vec<f64>>,
+        pub(super) watch_heat_stored: RefCell<(f64, Vec<f64>)>,
         /// When the in-app watch timer last added to the session.
         pub(super) watch_last_tick: Cell<Option<std::time::Instant>>,
         /// The in-app timer that counts the time the item shown is watched.
@@ -2485,21 +2485,29 @@ impl MediaViewer {
     /// watched through, so more for a part watched in slow motion, which takes longer, and less for one played faster.
     /// The most heat is `HEAT_MAX`, which takes many plays through, and the controls colour it by band.
     fn watch_heat_levels(&self, duration_seconds: f64) -> Vec<u8> {
+        use crate::storage::watch_history::{heat_part_seconds, heat_parts};
         let imp = self.imp();
         let stored = imp.watch_heat_stored.borrow();
         let session = imp.watch_heat.borrow();
-        if (stored.is_empty() && session.is_empty()) || duration_seconds <= 0.0 {
+        if duration_seconds <= 0.0 {
             return Vec::new();
         }
-        let buckets = crate::storage::watch_history::HEAT_BUCKETS;
-        let part_seconds = duration_seconds / buckets as f64;
-        (0..buckets)
+        // Time kept for parts of another length, as for a video whose length has changed, cannot be told apart by part.
+        let part_seconds = heat_part_seconds(duration_seconds);
+        let stored = if (stored.0 - part_seconds).abs() < 1e-6 { stored.1.as_slice() } else { &[] };
+        let session = if (session.part_seconds() - part_seconds).abs() < 1e-6 { session.seconds() } else { Vec::new() };
+        if stored.iter().chain(&session).all(|&seconds| seconds <= 0.0) {
+            return Vec::new();
+        }
+        (0..heat_parts(duration_seconds))
             .map(|index| {
                 let seconds = stored.get(index).unwrap_or(&0.0) + session.get(index).unwrap_or(&0.0);
                 if seconds <= 0.0 {
                     return 0;
                 }
-                (1.0 + seconds / part_seconds * HEAT_PER_PLAY).round().clamp(1.0, HEAT_MAX) as u8
+                // The last part may be shorter than the rest, and is watched through in less time.
+                let length = (duration_seconds - index as f64 * part_seconds).min(part_seconds);
+                (1.0 + seconds / length * HEAT_PER_PLAY).round().clamp(1.0, HEAT_MAX) as u8
             })
             .collect()
     }
@@ -2914,10 +2922,12 @@ impl MediaViewer {
                 }
                 if playing {
                     session.seconds += delta;
-                    // The time goes to the part the tick played through; after a seek it goes to where the video is now.
+                    // The time goes to the parts the tick played through; after a seek it goes to where the video is now.
                     let step = session.last_position.map(|last| position - last).filter(|step| *step > 0.0 && *step <= WATCH_MEDIA_STEP_MAX);
-                    let heard = session.last_position.map_or(position, |last| if step.is_some() { (last + position) / 2.0 } else { position });
-                    self.add_watch_heat(heard, duration, delta);
+                    match (session.last_position, step) {
+                        (Some(last), Some(_)) => imp.watch_heat.borrow_mut().add(duration, last, position, delta),
+                        _ => imp.watch_heat.borrow_mut().add(duration, position, position, delta),
+                    }
                     // Only the part that played counts, not a jump made by seeking.
                     if let Some(last) = session.last_position {
                         let step = position - last;
@@ -2952,18 +2962,6 @@ impl MediaViewer {
         self.refresh_watch_stats();
     }
 
-    /// Adds `seconds` of watching to the part of a video of `duration` seconds that holds `position`.
-    fn add_watch_heat(&self, position: f64, duration: f64, seconds: f64) {
-        if duration <= 0.0 || !position.is_finite() {
-            return;
-        }
-        let buckets = crate::storage::watch_history::HEAT_BUCKETS;
-        let bucket = ((position / duration).clamp(0.0, 1.0) * buckets as f64) as usize;
-        let mut heat = self.imp().watch_heat.borrow_mut();
-        heat.resize(buckets, 0.0);
-        heat[bucket.min(buckets - 1)] += seconds;
-    }
-
     /// Whether the window the viewer is in is the one with focus.
     fn window_has_focus(&self) -> bool {
         self.root().and_downcast::<gtk::Window>().is_some_and(|window| window.is_active())
@@ -2990,6 +2988,7 @@ impl MediaViewer {
         let imp = self.imp();
         let session = imp.watch_session.replace(WatchSession::default());
         let heat = imp.watch_heat.take();
+        let heat_seconds = heat.seconds();
         imp.watch_last_tick.set(None);
         if session.seconds < 0.5 && !session.counted {
             return;
@@ -3001,8 +3000,10 @@ impl MediaViewer {
             eprintln!("rsimgv: could not save the viewing history: {err}");
             return;
         }
-        if let Err(err) = history.record_heat(&hash, &heat) {
-            eprintln!("rsimgv: could not save the parts of the video watched: {err}");
+        if heat_seconds.iter().any(|&seconds| seconds > 0.0) {
+            if let Err(err) = history.record_heat(&hash, heat.part_seconds(), &heat_seconds) {
+                eprintln!("rsimgv: could not save the parts of the video watched: {err}");
+            }
         }
         imp.watch_heat_stored.replace(history.heat(&hash).unwrap_or_default());
         if let Ok(Some(entry)) = history.entry(&hash) {

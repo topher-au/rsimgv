@@ -9,15 +9,16 @@
 //! normal speed adds half the time a normal-speed play of the same length would, and one played at half speed adds twice
 //! as much. It is not the video's playback position.
 //!
-//! For a video, the time is also kept for each of `HEAT_BUCKETS` equal parts of its length, so the parts watched the most
-//! can be shown as a heatmap.
+//! For a video, the time is also kept for each part of its length, so the parts watched the most can be shown as a
+//! heatmap. The parts are 5 to 30 seconds long (see `heat_part_seconds`), and a part only gets time from a visit that
+//! watched at least half of it (see `SessionHeat`).
 
 use std::path::Path;
 
 use crate::vfs::Location;
 use std::sync::{Mutex, MutexGuard, OnceLock};
 
-pub use super::media_index::{WatchEntry, HEAT_BUCKETS};
+pub use super::media_index::WatchEntry;
 
 use super::media_index::MediaIndex;
 
@@ -94,16 +95,16 @@ impl WatchHistory {
         self.lock().plays(hash)
     }
 
-    /// Adds to the time the video with content hash `hash` was watched at each part of its length: `seconds[i]` goes to
-    /// part `i` of `HEAT_BUCKETS` equal parts. The time is the time spent watching, as `record` counts it, so a part
-    /// played faster adds less than one played at normal speed.
-    pub fn record_heat(&self, hash: &str, seconds: &[f64]) -> rusqlite::Result<()> {
-        self.lock().record_heat(hash, seconds)
+    /// Adds to the time the video with content hash `hash` was watched at each part of its length, the parts being
+    /// `part_seconds` long: `seconds[i]` goes to part `i`. The time is the time spent watching, as `record` counts it,
+    /// so a part played faster adds less than one played at normal speed.
+    pub fn record_heat(&self, hash: &str, part_seconds: f64, seconds: &[f64]) -> rusqlite::Result<()> {
+        self.lock().record_heat(hash, part_seconds, seconds)
     }
 
-    /// The time the video with content hash `hash` was watched at each of its `HEAT_BUCKETS` equal parts, in seconds, or
-    /// nothing if none is recorded. It is the data for a heatmap of the parts watched the most.
-    pub fn heat(&self, hash: &str) -> rusqlite::Result<Vec<f64>> {
+    /// The length of the parts of the video with content hash `hash` that its time watched is kept for, and the time it
+    /// was watched at each, in seconds. The time is empty if none is recorded. It is the data for a heatmap.
+    pub fn heat(&self, hash: &str) -> rusqlite::Result<(f64, Vec<f64>)> {
         self.lock().heat(hash)
     }
 
@@ -121,6 +122,101 @@ impl WatchHistory {
     /// Removes the whole history, including the time watched at each part of a video. Ratings are kept.
     pub fn clear(&self) -> rusqlite::Result<()> {
         self.lock().clear_watch()
+    }
+}
+
+/// How many parts a video is divided into for its heatmap, when that keeps them between the shortest and longest length.
+const HEAT_TARGET_PARTS: f64 = 200.0;
+/// The shortest and longest a part of a video is, in seconds.
+pub const HEAT_PART_SECONDS: (f64, f64) = (5.0, 30.0);
+/// The share of a part that a visit has to watch before the time it spent there counts.
+const HEAT_MIN_WATCHED: f64 = 0.5;
+/// How many pieces a part is divided into to tell how much of it was watched. A part's pieces are bits of one word.
+const WATCH_PIECES: usize = 64;
+
+/// How long each part of a video `duration` seconds long is for its heatmap: it is divided into about 200 parts, which
+/// are not made shorter than 5 seconds, or longer than 30.
+pub fn heat_part_seconds(duration: f64) -> f64 {
+    (duration / HEAT_TARGET_PARTS).clamp(HEAT_PART_SECONDS.0, HEAT_PART_SECONDS.1)
+}
+
+/// How many parts a video `duration` seconds long has for its heatmap, the last being shorter if it is not whole.
+pub fn heat_parts(duration: f64) -> usize {
+    (duration / heat_part_seconds(duration)).ceil().max(1.0) as usize
+}
+
+/// What one visit to a video watched, part by part: the time spent at each part, and which pieces of it played. A part
+/// only counts once at least half of its pieces have, wherever in the part they are, so skimming through a part, or
+/// seeking past it, heats nothing.
+#[derive(Debug, Clone, Default)]
+pub struct SessionHeat {
+    duration: f64,
+    part_seconds: f64,
+    parts: Vec<(f64, u64)>,
+}
+
+impl SessionHeat {
+    /// Adds `seconds` of watching while the video played from `from` to `to`, both in seconds into it of `duration` seconds.
+    /// The time is shared out among the parts the span covers, and the pieces it covers are marked as watched. With no
+    /// span, as after a seek, the time goes to the part at `from` and nothing is marked.
+    pub fn add(&mut self, duration: f64, from: f64, to: f64, seconds: f64) {
+        if !(duration > 0.0 && from.is_finite() && to.is_finite()) {
+            return;
+        }
+        let part_seconds = heat_part_seconds(duration);
+        if (part_seconds - self.part_seconds).abs() > 1e-6 {
+            self.parts.clear();
+        }
+        self.duration = duration;
+        self.part_seconds = part_seconds;
+        self.parts.resize(heat_parts(duration), (0.0, 0));
+        let last = self.parts.len() - 1;
+        let at = |time: f64| ((time.max(0.0) / part_seconds) as usize).min(last);
+        let (from, to) = (from.clamp(0.0, duration), to.clamp(0.0, duration));
+        if to <= from {
+            self.parts[at(from)].0 += seconds;
+            return;
+        }
+        let piece = part_seconds / WATCH_PIECES as f64;
+        for index in at(from)..=at(to) {
+            let start = index as f64 * part_seconds;
+            let (a, b) = (from.max(start), to.min(start + part_seconds));
+            if b <= a {
+                continue;
+            }
+            self.parts[index].0 += seconds * (b - a) / (to - from);
+            // A piece is watched when its middle was played, so the pieces of back to back spans are each marked once.
+            for bit in 0..WATCH_PIECES {
+                let middle = start + (bit as f64 + 0.5) * piece;
+                if middle >= a && middle < b {
+                    self.parts[index].1 |= 1 << bit;
+                }
+            }
+        }
+    }
+
+    /// How long each part is that `seconds` has the time for.
+    pub fn part_seconds(&self) -> f64 {
+        self.part_seconds
+    }
+
+    /// The time spent at each part, first part first, with that of a part that was not watched enough left out.
+    pub fn seconds(&self) -> Vec<f64> {
+        self.parts
+            .iter()
+            .enumerate()
+            .map(|(index, &(seconds, pieces))| if self.watched_enough(index, pieces) { seconds } else { 0.0 })
+            .collect()
+    }
+
+    /// Whether `pieces`, the pieces played of part `index`, are at least half of its pieces. The last part may be shorter
+    /// than the rest, and has fewer.
+    fn watched_enough(&self, index: usize, pieces: u64) -> bool {
+        let length = (self.duration - index as f64 * self.part_seconds).min(self.part_seconds);
+        let piece = self.part_seconds / WATCH_PIECES as f64;
+        let existing = (0..WATCH_PIECES).filter(|&bit| (bit as f64 + 0.5) * piece < length).count().max(1);
+        let played = (pieces.count_ones() as usize).min(existing);
+        played as f64 >= existing as f64 * HEAT_MIN_WATCHED
     }
 }
 
@@ -222,18 +318,64 @@ mod tests {
     #[test]
     fn time_watched_adds_up_for_each_part_of_a_video() {
         let (history, path, _) = history();
-        assert!(history.heat("abc").unwrap().is_empty(), "a video never watched has no heat");
-        let mut first = vec![0.0; HEAT_BUCKETS];
-        first[0] = 2.0;
-        first[HEAT_BUCKETS - 1] = 1.5;
-        history.record_heat("abc", &first).unwrap();
+        assert_eq!(history.heat("abc").unwrap(), (0.0, Vec::new()), "a video never watched has no heat");
+        history.record_heat("abc", 5.0, &[2.0, 0.0, 0.0, 0.0, 1.5]).unwrap();
         // Shorter than a full set, and with times that are not above zero, which add nothing.
-        history.record_heat("abc", &[3.0, -1.0, 0.0, 0.25]).unwrap();
-        let heat = history.heat("abc").unwrap();
-        assert_eq!(heat.len(), HEAT_BUCKETS);
-        assert_eq!((heat[0], heat[1], heat[3], heat[HEAT_BUCKETS - 1]), (5.0, 0.0, 0.25, 1.5));
-        assert!(history.heat("other").unwrap().is_empty(), "each file keeps its own");
+        history.record_heat("abc", 5.0, &[3.0, -1.0, 0.0, 0.25]).unwrap();
+        let (length, heat) = history.heat("abc").unwrap();
+        assert_eq!((length, heat.len()), (5.0, 5));
+        assert_eq!((heat[0], heat[1], heat[3], heat[4]), (5.0, 0.0, 0.25, 1.5));
+        assert_eq!(history.heat("other").unwrap().1.len(), 0, "each file keeps its own");
+        // Time for parts of another length cannot be added to it, so it is replaced.
+        history.record_heat("abc", 10.0, &[0.0, 4.0]).unwrap();
+        assert_eq!(history.heat("abc").unwrap(), (10.0, vec![0.0, 4.0]));
         let _ = path;
+    }
+
+    #[test]
+    fn parts_are_between_five_and_thirty_seconds_long() {
+        assert_eq!(heat_part_seconds(60.0), 5.0);
+        assert_eq!(heat_part_seconds(3_000.0), 15.0);
+        assert_eq!(heat_part_seconds(100_000.0), 30.0);
+        assert_eq!(heat_parts(3.0), 1);
+        assert_eq!(heat_parts(61.0), 13);
+        assert_eq!(heat_parts(3_000.0), 200);
+    }
+
+    #[test]
+    fn a_part_counts_once_half_of_it_was_watched() {
+        // A 60 second video has twelve parts of 5 seconds.
+        let watched = |spans: &[(f64, f64)]| {
+            let mut heat = SessionHeat::default();
+            for &(from, to) in spans {
+                heat.add(60.0, from, to, to - from);
+            }
+            heat.seconds()
+        };
+        let first_part = |heat: Vec<f64>| heat[0];
+        assert_eq!(first_part(watched(&[(0.0, 2.0)])), 0.0, "less than half");
+        assert_eq!(first_part(watched(&[(0.0, 2.5)])), 2.5, "the first half");
+        assert_eq!(first_part(watched(&[(2.5, 5.0)])), 2.5, "the last half");
+        assert_eq!(first_part(watched(&[(0.0, 1.25), (3.75, 5.0)])), 2.5, "a quarter at each end");
+        assert_eq!(first_part(watched(&[(0.0, 1.0), (4.0, 5.0)])), 0.0, "a fifth at each end is not enough");
+        // Back to back spans, as the ticks of one play make, count each piece once.
+        let ticks: Vec<(f64, f64)> = (0..20).map(|tick| (f64::from(tick) * 0.1, f64::from(tick + 1) * 0.1)).collect();
+        assert_eq!(first_part(watched(&ticks)), 0.0, "two seconds in ticks is still less than half");
+        // A span across parts shares its time out, and each part has to have enough of its own; a seek, which has no span,
+        // marks nothing.
+        let across = watched(&[(3.0, 8.0)]);
+        assert_eq!((across[0], across[1]), (0.0, 3.0), "2 of 5 seconds in the first part, 3 of 5 in the second");
+        let mut heat = SessionHeat::default();
+        heat.add(60.0, 12.0, 12.0, 0.25);
+        assert_eq!(heat.seconds().iter().sum::<f64>(), 0.0);
+    }
+
+    #[test]
+    fn a_shorter_last_part_needs_half_of_what_it_has() {
+        // 62 seconds: twelve parts of 5 and a last one of 2.
+        let mut heat = SessionHeat::default();
+        heat.add(62.0, 60.0, 61.0, 1.0);
+        assert_eq!(heat.seconds()[12], 1.0);
     }
 
     #[test]
@@ -241,16 +383,16 @@ mod tests {
         let (history, path, _) = history();
         let location = crate::vfs::Location::local(&path);
         history.record("abc", &location, true, 10.0).unwrap();
-        history.record_heat("abc", &[1.0]).unwrap();
+        history.record_heat("abc", 5.0, &[1.0]).unwrap();
         // The same content seen at another path is the same file.
         history.record("abc", &crate::vfs::Location::local("/elsewhere/renamed.mp4"), false, 5.0).unwrap();
-        history.record_heat("abc", &[1.0]).unwrap();
-        assert_eq!(history.heat("abc").unwrap()[0], 2.0);
+        history.record_heat("abc", 5.0, &[1.0]).unwrap();
+        assert_eq!(history.heat("abc").unwrap().1[0], 2.0);
         history.replace("abc", &location, 0, 0.0, &[]).unwrap();
-        assert!(history.heat("abc").unwrap().is_empty(), "a file with no history left has no heat");
-        history.record_heat("abc", &[1.0]).unwrap();
+        assert!(history.heat("abc").unwrap().1.is_empty(), "a file with no history left has no heat");
+        history.record_heat("abc", 5.0, &[1.0]).unwrap();
         history.clear().unwrap();
-        assert!(history.heat("abc").unwrap().is_empty());
+        assert!(history.heat("abc").unwrap().1.is_empty());
     }
 
     #[test]
@@ -259,15 +401,15 @@ mod tests {
         let location = crate::vfs::Location::local(&path);
         for hash in ["abc", "def", "ghi"] {
             history.record(hash, &location, true, 10.0).unwrap();
-            history.record_heat(hash, &[1.0]).unwrap();
+            history.record_heat(hash, 5.0, &[1.0]).unwrap();
         }
         history.set_rating("abc", Some(80)).unwrap();
         history.forget(&["abc".to_owned(), "def".to_owned()]).unwrap();
         for hash in ["abc", "def"] {
             assert_eq!(history.entry(hash).unwrap(), None);
-            assert!(history.plays(hash).unwrap().is_empty() && history.heat(hash).unwrap().is_empty());
+            assert!(history.plays(hash).unwrap().is_empty() && history.heat(hash).unwrap().1.is_empty());
         }
-        assert!(history.entry("ghi").unwrap().is_some() && !history.heat("ghi").unwrap().is_empty(), "the others are kept");
+        assert!(history.entry("ghi").unwrap().is_some() && !history.heat("ghi").unwrap().1.is_empty(), "the others are kept");
         assert_eq!(history.rating("abc").unwrap(), Some(80), "a rating is not history");
     }
 
