@@ -623,6 +623,8 @@ mod imp {
         pub(super) watch_stored: Cell<(u64, f64)>,
         /// How much of the item shown has been watched in this visit.
         pub(super) watch_session: Cell<WatchSession>,
+        /// The time spent watching each part of the video shown in this visit, as `WatchHistory::record_heat` takes it.
+        pub(super) watch_heat: RefCell<Vec<f64>>,
         /// When the in-app watch timer last added to the session.
         pub(super) watch_last_tick: Cell<Option<std::time::Instant>>,
         /// The in-app timer that counts the time the item shown is watched.
@@ -2772,6 +2774,7 @@ impl MediaViewer {
         imp.watch_rating.set(rating);
         imp.watch_stored.set(stored);
         imp.watch_session.set(WatchSession::default());
+        imp.watch_heat.take();
         imp.watch_shown.set((u64::MAX, u64::MAX, false, u8::MAX));
         self.refresh_watch_stats();
     }
@@ -2832,11 +2835,17 @@ impl MediaViewer {
                 let playing = media.is_playing();
                 // A paused video only counts while the window has focus, so one left open behind other windows does
                 // not keep adding time.
+                let duration = media.duration() as f64 / MICROS;
                 if !playing && settings.count_paused && self.window_has_focus() {
                     session.seconds += delta;
+                    self.add_watch_heat(position, duration, delta);
                 }
                 if playing {
                     session.seconds += delta;
+                    // The time goes to the part the tick played through; after a seek it goes to where the video is now.
+                    let step = session.last_position.map(|last| position - last).filter(|step| *step > 0.0 && *step <= WATCH_MEDIA_STEP_MAX);
+                    let heard = session.last_position.map_or(position, |last| if step.is_some() { (last + position) / 2.0 } else { position });
+                    self.add_watch_heat(heard, duration, delta);
                     // Only the part that played counts, not a jump made by seeking.
                     if let Some(last) = session.last_position {
                         let step = position - last;
@@ -2844,7 +2853,6 @@ impl MediaViewer {
                             session.media_seconds += step;
                         }
                     }
-                    let duration = media.duration() as f64 / MICROS;
                     if !session.counted {
                         let percent = f64::from(settings.video_percent.clamp(1, 100));
                         let by_percent = duration > 0.0 && session.media_seconds >= duration * percent / 100.0;
@@ -2872,6 +2880,18 @@ impl MediaViewer {
         self.refresh_watch_stats();
     }
 
+    /// Adds `seconds` of watching to the part of a video of `duration` seconds that holds `position`.
+    fn add_watch_heat(&self, position: f64, duration: f64, seconds: f64) {
+        if duration <= 0.0 || !position.is_finite() {
+            return;
+        }
+        let buckets = crate::storage::watch_history::HEAT_BUCKETS;
+        let bucket = ((position / duration).clamp(0.0, 1.0) * buckets as f64) as usize;
+        let mut heat = self.imp().watch_heat.borrow_mut();
+        heat.resize(buckets, 0.0);
+        heat[bucket.min(buckets - 1)] += seconds;
+    }
+
     /// Whether the window the viewer is in is the one with focus.
     fn window_has_focus(&self) -> bool {
         self.root().and_downcast::<gtk::Window>().is_some_and(|window| window.is_active())
@@ -2897,6 +2917,7 @@ impl MediaViewer {
         }
         let imp = self.imp();
         let session = imp.watch_session.replace(WatchSession::default());
+        let heat = imp.watch_heat.take();
         imp.watch_last_tick.set(None);
         if session.seconds < 0.5 && !session.counted {
             return;
@@ -2907,6 +2928,9 @@ impl MediaViewer {
         if let Err(err) = history.record(&hash, &path, session.counted, session.seconds) {
             eprintln!("rsimgv: could not save the viewing history: {err}");
             return;
+        }
+        if let Err(err) = history.record_heat(&hash, &heat) {
+            eprintln!("rsimgv: could not save the parts of the video watched: {err}");
         }
         if let Ok(Some(entry)) = history.entry(&hash) {
             imp.watch_stored.set((entry.views, entry.watched_seconds));

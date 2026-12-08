@@ -98,11 +98,14 @@
 //!                   Sets each key in values, or removes it when the value is null, and gives the state afterwards.
 //!   files.reset_state {"path", "keys"?}      -> {"path", "hash", "values"}
 //!                   Removes each key, or the whole state with no keys, and gives the state afterwards.
-//!   history.get     {"path"}                 -> {"path", "hash", "rating", "views", "watched_seconds", "plays"}
+//!   history.get     {"path"}                 -> {"path", "hash", "rating", "views", "watched_seconds", "plays", "heat"}
 //!                   What rsimgv keeps of how a file has been watched, by the file's content hash. rating is from 1 to 100,
 //!                   or null for a file that is not rated. views counts the times the file was watched long enough to count,
 //!                   watched_seconds is the time spent watching it, and plays lists when each view was, in seconds since the
 //!                   Unix epoch, oldest first. A file never watched gives 0, 0 and [].
+//!                   heat is for a video: the seconds spent watching each of 200 equal parts of its length, first part
+//!                   first, or [] when none is recorded. It adds up the time as watched_seconds does, so a part played
+//!                   faster counts for less. It is not changed by history.set.
 //!   history.set     {"path", "rating"?, "views"?, "watched_seconds"?, "plays"?} -> the same as history.get
 //!                   Sets what is given and leaves the rest. A null rating takes the rating away. Setting views,
 //!                   watched_seconds or plays replaces the file's whole history, the one not given keeping its value.
@@ -853,6 +856,7 @@ pub fn history_value(path: &str, hash: &str) -> Value {
         "views": entry.as_ref().map_or(0, |entry| entry.views),
         "watched_seconds": entry.as_ref().map_or(0.0, |entry| entry.watched_seconds),
         "plays": history.and_then(|history| history.plays(hash).ok()).unwrap_or_default(),
+        "heat": history.and_then(|history| history.heat(hash).ok()).unwrap_or_default(),
     })
 }
 
