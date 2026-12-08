@@ -2906,6 +2906,8 @@ impl MediaViewer {
         if let Ok(Some(entry)) = history.entry(&hash) {
             imp.watch_stored.set((entry.views, entry.watched_seconds));
         }
+        // Plugins that keep the history somewhere else, such as on a server, are told.
+        crate::plugins::queue_event("history.changed", crate::services::remote::history_value(&path.to_stored(), &hash));
         self.refresh_watch_stats();
     }
 
