@@ -1,18 +1,17 @@
 title: Overlays and notifications
 desc: The configurable media overlay in rsimgv: elements, places, text templates, styling, and how notifications stack.
 ---
-<p class="lead">Everything rsimgv draws over a picture or video is an element of one overlay: the seek display, volume, speed, rotation and zoom displays, a media status, notification messages, and templates of your own. The <em>Overlay</em> page under <em>Viewer</em> arranges them.</p>
+<p class="lead">Everything rsimgv draws over a picture or video is an element of one overlay: volume, speed, rotation and zoom displays, a media status, notification messages, and templates of your own. The <em>Overlay</em> page under <em>Viewer</em> arranges them.</p>
 
 {{shot prefs-overlay "The Overlay page, with its map of nine places"}}
 
 <h2>The map</h2>
-<p>The page shows the item as a map of nine places: top, middle and bottom, each with left, middle and right. Elements in one place stack, the first on top. Drag an element to another place or another spot in its own, or press the <strong>+</strong> in a place to add one. Click an element to edit it. <strong>Reset the overlay</strong> goes back to the layout the older seek overlay and status bar settings make.</p>
+<p>The page shows the item as a map of nine places: top, middle and bottom, each with left, middle and right. Elements in one place stack, the first on top. Drag an element to another place or another spot in its own, or press the <strong>+</strong> in a place to add one. Click an element to edit it. <strong>Reset the overlay</strong> goes back to the layout the older status bar settings make.</p>
 <p>Each place has a margin from the edge of the frame, in pixels, so elements need not touch the edge. A place in the middle of a side takes its margin on the sides it is near.</p>
 
 <h2>Kinds of element</h2>
 <dl>
-  <dt>Seek display</dt><dd>A progress bar and the time, which come up when the video is skipped through. The bar and the text can be shown separately, the bar can be upright, and the time can be written as elapsed and total, remaining and total, or just one of them.</dd>
-  <dt>Volume display</dt><dd>The volume as a bar, text or both, which comes up when it changes. It dims for a video with no sound and shows a mute icon when muted.</dd>
+    <dt>Volume display</dt><dd>The volume as a bar, text or both, which comes up when it changes. It dims for a video with no sound and shows a mute icon when muted.</dd>
   <dt>Speed display</dt><dd>The playback speed, as a multiplier, a fraction or a percentage.</dd>
   <dt>Rotation display</dt><dd>How far the item is turned, in degrees, as a percentage of a full turn, or in words.</dd>
   <dt>Zoom display</dt><dd>The zoom level of a picture, in percent.</dd>
@@ -47,7 +46,8 @@ desc: The configurable media overlay in rsimgv: elements, places, text templates
 <tr><td><code>playlist-pos</code>, <code>playlist-count</code></td><td>The item's place among those the viewer steps through, and how many there are.</td></tr>
 <tr><td><code>resolution</code>, <code>file-size</code></td><td>The width and height, and the size of the file.</td></tr>
 <tr><td><code>views</code>, <code>watch-time</code></td><td>The viewing history's counts, such as <em>3</em> and <em>12m 05s</em>.</td></tr>
-<tr><td><code>rating</code></td><td>The item's rating as stars, such as <em>★★★☆☆</em>, or nothing when it has none.</td></tr>
+<tr><td><code>rating</code>, <code>rating-percent</code></td><td>The item's rating as stars, such as <em>★★★☆☆</em>, and as a number from 1 to 100; nothing when it has none.</td></tr>
+<tr><td><code>favourite</code></td><td><em>yes</em> while the item is a favourite, so <code>${?favourite:❤}</code> shows a heart only then.</td></tr>
 </tbody>
 </table></div>
 <p>A template element can also be marked as <em>Markup</em>, which renders the text as GTK markup, such as <code>&lt;b&gt;bold&lt;/b&gt;</code>.</p>
@@ -62,11 +62,11 @@ desc: The configurable media overlay in rsimgv: elements, places, text templates
 
 <h2>Look and effects</h2>
 <p>The <em>Look</em> tab sets the font family and size, text colour and opacity, background colour and opacity, corner radius, padding, the opacity of the whole element, and its least width and height. Text can be justified, given a minimum size, and turned by an angle.</p>
-<p>The <em>Effects</em> tab adds an outline round the letters (a stroke) and a drop shadow, under the text, under the background, or both, with its offset, blur, colour and opacity. A seek or volume display also has spacing and alignment options for its bar and text.</p>
+<p>The <em>Effects</em> tab adds an outline round the letters (a stroke) and a drop shadow, under the text, under the background, or both, with its offset, blur, colour and opacity. A volume display also has spacing and alignment options for its bar and text.</p>
 
 <h2>Notifications</h2>
 <p>Messages appear where the notification element is. Notifications go away by themselves after a few seconds, and persistent messages stay until dismissed. The element sets how many notifications a stack shows at once (5 by default, up to 20), the newest nearest the edge, and what happens when the stack is full: the oldest is pushed out, or the new one waits unseen until a place frees up.</p>
 <p>rsimgv uses notifications for script failures, SVP and crop changes, focus changes and other notices, and other programs can show, change and dismiss their own through <a href="remote-control.html#messages"><code>messages.show</code></a>. The Show Notification action binds a key to a message with its own text, level and duration; see <a href="scripts.html#messages">Scripts and messages</a>.</p>
 
 <h2>The layout setting</h2>
-<p>The whole layout is kept as JSON in <code>viewer.overlay-layout</code>. The page writes it for you, but it can be edited by hand or copied between machines. While it is empty, the older seek overlay and status bar settings make the layout. See the <a href="settings.html#viewer">settings reference</a>.</p>
+<p>The whole layout is kept as JSON in <code>viewer.overlay-layout</code>. The page writes it for you, but it can be edited by hand or copied between machines. While it is empty, the older status bar settings make the layout. See the <a href="settings.html#viewer">settings reference</a>.</p>

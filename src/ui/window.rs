@@ -4737,7 +4737,7 @@ thread_local! {
 const WINDOW_DRAG_DISTANCE: f64 = 4.0;
 
 /// The settings the viewer and the window title are set from, applied again whenever one changes.
-const VIEWER_SETTINGS: [&str; 69] = [
+const VIEWER_SETTINGS: [&str; 61] = [
     "video.crop.enabled",
     "video.crop.method",
     "video.crop.trim",
@@ -4769,14 +4769,6 @@ const VIEWER_SETTINGS: [&str; 69] = [
     "video.controls.y",
     "video.controls.width",
     "viewer.overlay-layout",
-    "video.seek-overlay.enabled",
-    "video.seek-overlay.bar",
-    "video.seek-overlay.time",
-    "video.seek-overlay.time-format",
-    "video.seek-overlay.position",
-    "video.seek-overlay.seconds",
-    "video.seek-overlay.width",
-    "video.seek-overlay.always",
     "viewer.folder-end",
     "viewer.slideshow-delay",
     "viewer.slideshow-shuffle",

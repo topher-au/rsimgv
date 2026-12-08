@@ -15,7 +15,7 @@ use super::media_overlay::{layout_from_settings, set_preview, Preview};
 use crate::overlay::template::Template;
 use crate::overlay::{
     sample, CountdownShape, Element, FilenameWrap, IconStyle, Items, Kind, Layout, Overflow, Slot, Visibility, BAR_WIDTH_RANGE, FADE_RANGE, FILENAME_CHARS_RANGE, MIN_SIZE_RANGE, TEXT_ROTATION_RANGE, FONT_SIZE_RANGE, MARGIN_RANGE, SHADOW_BLUR_RANGE, SHADOW_OFFSET_RANGE, STROKE_RANGE, MAX_NOTIFICATIONS_RANGE, PADDING_RANGE, PROPERTIES, RADIUS_RANGE,
-    SECONDS_RANGE, RING_SIZE_RANGE, RING_WIDTH_RANGE, STATUS_PARTS, TIME_FORMATS, RotationFormat, SpeedFormat, TextPosition, ChildAlign, Justify, SPACING_RANGE,
+    SECONDS_RANGE, RING_SIZE_RANGE, RING_WIDTH_RANGE, STATUS_PARTS, RotationFormat, SpeedFormat, TextPosition, ChildAlign, Justify, SPACING_RANGE,
 };
 
 /// The element being edited, and where it goes back to.
@@ -194,9 +194,6 @@ impl Editor {
         match element.kind {
             Kind::Template => {
                 tabs.add_titled_with_icon(&self.template_tab(&element), Some("content"), "Text", "format-text-bold-symbolic");
-            }
-            Kind::Seek => {
-                tabs.add_titled_with_icon(&self.seek_tab(&element), Some("content"), "Seek", "media-seek-forward-symbolic");
             }
             Kind::Status => {
                 tabs.add_titled_with_icon(&self.status_tab(&element), Some("content"), "Status", "media-playback-start-symbolic");
@@ -622,30 +619,6 @@ impl Editor {
         self.layout_group(element, Some("Space between bar and text"), Some("Bar and text alignment"))
     }
 
-    fn seek_tab(self: &Rc<Self>, element: &Element) -> adw::PreferencesPage {
-        let page = adw::PreferencesPage::new();
-        let (preview, update) = self.preview_row();
-        page.add(&intro_group("A progress bar and the time, shown for a moment after the video is skipped through.", &preview));
-        let (bar, text) = self.bar_groups(element, update.clone());
-        let labels: Vec<&str> = TIME_FORMATS.iter().map(|(_, label)| *label).collect();
-        let format = adw::ComboRow::builder().title("Time").subtitle("How the time is written").model(&gtk::StringList::new(&labels)).build();
-        format.set_selected(TIME_FORMATS.iter().position(|(name, _)| *name == element.time_format).unwrap_or(0) as u32);
-        format.connect_selected_notify({
-            let editor = self.clone();
-            move |row| {
-                if let Some((name, _)) = TIME_FORMATS.get(row.selected() as usize) {
-                    editor.edit(|element| element.time_format = (*name).to_owned());
-                    update();
-                }
-            }
-        });
-        text.add(&format);
-        page.add(&bar);
-        page.add(&text);
-        page.add(&self.bar_layout_group(element));
-        page
-    }
-
     /// The options of a slideshow countdown: a bar or a circle that empties, or fills, as the picture waits, and the time as text.
     fn countdown_tab(self: &Rc<Self>, element: &Element) -> adw::PreferencesPage {
         let page = adw::PreferencesPage::new();
@@ -930,7 +903,7 @@ impl Editor {
     fn add_when_rows(self: &Rc<Self>, group: &adw::PreferencesGroup, element: &Element) {
         let visibility = adw::ComboRow::builder()
             .title("Show")
-            .model(&gtk::StringList::new(&["Always", if element.kind.is_display() && element.kind != Kind::Seek { "After it changes" } else { "After skipping" }, "While paused"]))
+            .model(&gtk::StringList::new(&["Always", if element.kind.is_display() { "After it changes" } else { "After skipping" }, "While paused"]))
             .build();
         visibility.set_selected(match element.visibility {
             Visibility::Always => 0,

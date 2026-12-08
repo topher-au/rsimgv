@@ -47,9 +47,8 @@ desc: Video playback in rsimgv with libmpv or GStreamer: controls, seeking, spee
   <li><em>Scale times by playback speed</em> (<code>video.scaled-times</code>) shows the elapsed and remaining time as the time they take at the current speed, so a ten-minute video at 25% speed shows forty minutes.</li>
 </ul>
 
-<h2>The seek display</h2>
-<p>When you skip through a video, a progress bar and the time appear over it. It shows where you will land, so you can tap the key repeatedly and watch it move. This is one element of the configurable <a href="overlay.html">media overlay</a>; the <em>Overlay</em> page under <em>Viewer</em> places it, chooses whether the bar and text show, its time format, width and how long it stays up, and whether it stays up while a video plays.</p>
-<p>The older settings for it are still in the <a href="settings.html#seek-overlay-older-layout">settings reference</a>. While <code>viewer.overlay-layout</code> is empty, they make the layout.</p>
+<h2>The position slider</h2>
+<p>The video controls' position slider is coloured by how much of the video you have watched: grey where you never have, then green, yellow and red the more a part has been watched: a part watched at all is green, each play through at normal speed adds a fixed amount of heat (more in slow motion, less when sped up), and it takes several plays to reach red. Skipping through a video brings the controls up for a moment, so you can tap the key repeatedly and watch where you land. Unlock the controls in the preferences to drag them to any place over the video and drag their left or right edge to change their width.</p>
 
 <h2>Crop, aspect ratio and the backdrop</h2>
 <p>A video often has black bars, or a blurred backdrop, round its picture. rsimgv can crop to the picture and fill the space round it with a blurred copy of itself.</p>

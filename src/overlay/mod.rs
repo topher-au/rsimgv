@@ -37,6 +37,8 @@ pub const PROPERTIES: &[(&str, &str)] = &[
     ("views", "How many times the item has been viewed"),
     ("watch-time", "How long the item has been watched, such as 12m 05s"),
     ("rating", "The item's rating as stars, such as ★★★☆☆, or nothing if it has none"),
+    ("rating-percent", "The item's rating from 1 to 100, or nothing if it has none"),
+    ("favourite", "yes, while the item is a favourite"),
     ("countdown", "The seconds left before the slideshow moves on from a picture"),
 ];
 
@@ -73,6 +75,8 @@ pub fn sample(name: &str) -> Option<String> {
         "views" => "3",
         "watch-time" => "12m 05s",
         "rating" => "★★★★☆",
+        "rating-percent" => "80",
+        "favourite" => "yes",
         "countdown" => "3",
         _ => return None,
     };
@@ -122,8 +126,6 @@ pub enum Kind {
     /// The text its template makes.
     #[default]
     Template,
-    /// A progress bar and the time, which come up when the video is skipped through.
-    Seek,
     /// The volume as a bar, text or both, which comes up when it changes.
     Volume,
     /// The playback speed, which comes up when it changes.
@@ -154,13 +156,12 @@ pub enum Trigger {
 pub const TRIGGERS: usize = 5;
 
 impl Kind {
-    pub const ALL: [Kind; 9] =
-        [Kind::Seek, Kind::Volume, Kind::Speed, Kind::Rotation, Kind::Zoom, Kind::Status, Kind::Messages, Kind::Countdown, Kind::Template];
+    pub const ALL: [Kind; 8] =
+        [Kind::Volume, Kind::Speed, Kind::Rotation, Kind::Zoom, Kind::Status, Kind::Messages, Kind::Countdown, Kind::Template];
 
     pub fn name(self) -> &'static str {
         match self {
             Kind::Template => "template",
-            Kind::Seek => "seek",
             Kind::Volume => "volume",
             Kind::Speed => "speed",
             Kind::Rotation => "rotation",
@@ -175,7 +176,6 @@ impl Kind {
     pub fn title(self) -> &'static str {
         match self {
             Kind::Template => "Template",
-            Kind::Seek => "Seek display",
             Kind::Volume => "Volume display",
             Kind::Speed => "Speed display",
             Kind::Rotation => "Rotation display",
@@ -200,14 +200,11 @@ impl Kind {
 
     /// Whether the kind is a display of one property that comes up when it changes.
     pub fn is_display(self) -> bool {
-        matches!(self, Kind::Seek | Kind::Volume | Kind::Speed | Kind::Rotation | Kind::Zoom)
+        matches!(self, Kind::Volume | Kind::Speed | Kind::Rotation | Kind::Zoom)
     }
 
     fn from_name(name: &str) -> Self {
         match name {
-            // The names the first layouts used.
-            "progress" => Kind::Seek,
-            "seek" => Kind::Seek,
             "volume" => Kind::Volume,
             "speed" => Kind::Speed,
             "rotation" => Kind::Rotation,
@@ -603,14 +600,6 @@ pub const MAX_NOTIFICATIONS_RANGE: (i32, i32) = (1, 20);
 /// What a slideshow countdown's text says unless the element says otherwise.
 pub const DEFAULT_COUNTDOWN_TEMPLATE: &str = "${countdown}s";
 
-/// How a seek display writes the time.
-pub const TIME_FORMATS: &[(&str, &str)] = &[
-    ("elapsed-total", "Elapsed / total"),
-    ("remaining-total", "Remaining / total"),
-    ("elapsed", "Elapsed"),
-    ("remaining", "Remaining"),
-];
-
 /// When an element is up.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum Visibility {
@@ -639,9 +628,8 @@ pub struct Element {
     pub slot: Slot,
     /// The text of a template element.
     pub template: String,
-    /// What a seek display shows: whether it has a bar, and how it writes the time.
+    /// Whether a volume display or a countdown has a bar.
     pub bar: bool,
-    pub time_format: String,
     /// The width of a seek display's bar, or the length of a volume display's, in pixels.
     pub bar_width: i32,
     /// For a template element: whether the text it makes is Pango markup to render, such as `<b>bold</b>`.
@@ -800,7 +788,6 @@ impl Element {
             slot,
             template: String::new(),
             bar: true,
-            time_format: TIME_FORMATS[0].0.to_owned(),
             bar_width: 360,
             markup: false,
             bar_vertical: false,
@@ -835,10 +822,6 @@ impl Element {
             style: Style::default(),
         };
         match kind {
-            Kind::Seek => {
-                element.visibility = Visibility::Seek;
-                element.items = Items::Videos;
-            }
             Kind::Volume => {
                 element.visibility = Visibility::Seek;
                 element.items = Items::Videos;
@@ -881,7 +864,6 @@ impl Element {
     pub fn text_template(&self) -> String {
         match self.kind {
             Kind::Template => self.template.clone(),
-            Kind::Seek => if self.show_text { time_template(&self.time_format).to_owned() } else { String::new() },
             Kind::Volume => if self.show_text { VOLUME_TEXT.to_owned() } else { String::new() },
             Kind::Speed => self.speed_format.template().to_owned(),
             Kind::Rotation => self.rotation_format.template().to_owned(),
@@ -921,7 +903,6 @@ impl Element {
             "slot": self.slot.name(),
             "template": self.template,
             "bar": self.bar,
-            "time-format": self.time_format,
             "bar-width": self.bar_width,
             "markup": self.markup,
             "bar-vertical": self.bar_vertical,
@@ -984,6 +965,10 @@ impl Element {
     fn from_json(value: &Value) -> Option<Self> {
         let object = value.as_object()?;
         let text = |key: &str| object.get(key).and_then(Value::as_str);
+        // The seek display is part of the video controls now, so a layout that still has one leaves it out.
+        if matches!(text("kind"), Some("seek" | "progress")) {
+            return None;
+        }
         let flag = |key: &str, default: bool| object.get(key).and_then(Value::as_bool).unwrap_or(default);
         let number = |key: &str, default: f64, (low, high): (f64, f64)| {
             object.get(key).and_then(Value::as_f64).map_or(default, |number| number.clamp(low, high))
@@ -1001,9 +986,6 @@ impl Element {
         }
         element.enabled = flag("enabled", true);
         element.bar = flag("bar", element.bar);
-        if let Some(format) = text("time-format").filter(|format| TIME_FORMATS.iter().any(|(name, _)| name == format)) {
-            element.time_format = format.to_owned();
-        }
         element.bar_width = whole("bar-width", element.bar_width, BAR_WIDTH_RANGE);
         element.markup = flag("markup", element.markup);
         element.bar_vertical = flag("bar-vertical", element.bar_vertical);
@@ -1024,10 +1006,6 @@ impl Element {
         element.ring_size = whole("ring-size", element.ring_size, RING_SIZE_RANGE);
         element.ring_width = whole("ring-width", element.ring_width, RING_WIDTH_RANGE);
         element.fill_up = flag("fill-up", element.fill_up);
-        // The first layouts hid a seek display's text with a time format of none.
-        if text("time-format") == Some("none") {
-            element.show_text = false;
-        }
         if let Some(format) = text("speed-format") {
             element.speed_format = SpeedFormat::from_name(format);
         }
@@ -1115,28 +1093,9 @@ impl Element {
     }
 }
 
-/// How a seek display writes the time, as the template that says it.
-fn time_template(format: &str) -> &'static str {
-    match format {
-        "remaining-total" => "${!duration:${time-pos}}${?duration:-${time-remaining} / ${duration}}",
-        "elapsed" => "${time-pos}",
-        "remaining" => "${!duration:${time-pos}}${?duration:-${time-remaining}}",
-        "none" => "",
-        _ => "${time-pos}${?duration: / ${duration}}",
-    }
-}
-
-/// What the older, separate settings of the seek overlay and the status overlay said.
+/// What the older, separate settings of the status overlay said.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Legacy {
-    pub seek_enabled: bool,
-    pub seek_bar: bool,
-    pub seek_time: bool,
-    pub seek_time_format: String,
-    pub seek_position: String,
-    pub seek_seconds: f64,
-    pub seek_width: i32,
-    pub seek_always: bool,
     pub status_enabled: bool,
     pub status_position: String,
 }
@@ -1165,22 +1124,12 @@ impl Default for Layout {
 impl Layout {
     /// The layout that looks as the older settings did, with elements that are off, to turn on and change.
     pub fn from_legacy(legacy: &Legacy) -> Self {
-        let mut seek = Element::of_kind(Kind::Seek, Slot::from_name(&legacy.seek_position).unwrap_or(Slot::TOP_MIDDLE));
-        seek.enabled = legacy.seek_enabled;
-        seek.name = "Seek display".to_owned();
-        seek.bar = legacy.seek_bar;
-        seek.time_format = legacy.seek_time_format.clone();
-        seek.show_text = legacy.seek_time;
-        seek.visibility = if legacy.seek_always { Visibility::Always } else { Visibility::Seek };
-        seek.seconds = legacy.seek_seconds.clamp(SECONDS_RANGE.0, SECONDS_RANGE.1);
-        seek.bar_width = legacy.seek_width.clamp(BAR_WIDTH_RANGE.0, BAR_WIDTH_RANGE.1);
-
         let mut info = Element::new("File info", Slot::from_name(&legacy.status_position).unwrap_or(Slot::BOTTOM_MIDDLE), FILE_INFO_TEMPLATE);
         info.enabled = legacy.status_enabled;
         info.fullscreen_only = true;
         info.style.background_opacity = 0.45;
 
-        let mut elements = vec![seek, info, Element::of_kind(Kind::Messages, Slot::BOTTOM_MIDDLE)];
+        let mut elements = vec![info, Element::of_kind(Kind::Messages, Slot::BOTTOM_MIDDLE)];
         elements.extend(Self::examples());
         Self { elements, ..Self::default() }
     }
@@ -1262,14 +1211,6 @@ mod tests {
 
     fn legacy() -> Legacy {
         Legacy {
-            seek_enabled: true,
-            seek_bar: true,
-            seek_time: true,
-            seek_time_format: "elapsed-total".to_owned(),
-            seek_position: "top-middle".to_owned(),
-            seek_seconds: 2.0,
-            seek_width: 360,
-            seek_always: false,
             status_enabled: false,
             status_position: "bottom-middle".to_owned(),
         }
@@ -1290,30 +1231,31 @@ mod tests {
     fn a_layout_survives_being_saved() {
         let mut layout = Layout::from_legacy(&legacy());
         layout.elements[0].style.opacity = 0.5;
-        layout.elements[4].enabled = true;
-        layout.elements[4].visibility = Visibility::Paused;
-        layout.elements[4].parts = vec!["volume".to_owned()];
+        layout.elements[3].enabled = true;
+        layout.elements[3].visibility = Visibility::Paused;
+        layout.elements[3].parts = vec!["volume".to_owned()];
         assert_eq!(Layout::from_json(&layout.to_json()), Some(layout));
     }
 
     #[test]
     fn an_element_written_by_hand_says_only_what_it_changes() {
         let layout = Layout::from_json(
-            r#"{"elements":[{"template":"${speed}x","slot":"top-right","font-size":999},{"kind":"seek"},"nonsense"]}"#,
+            r#"{"elements":[{"template":"${speed}x","slot":"top-right","font-size":999},{"kind":"volume"},"nonsense"]}"#,
         )
         .unwrap();
         assert_eq!(layout.elements.len(), 2, "what is not an element is left out");
-        let (template, seek) = (&layout.elements[0], &layout.elements[1]);
+        let (template, volume) = (&layout.elements[0], &layout.elements[1]);
         assert_eq!((template.slot, template.style.font_size, template.enabled), (Slot::TOP_RIGHT, FONT_SIZE_RANGE.1, true));
-        assert_eq!((seek.kind, seek.visibility, seek.items), (Kind::Seek, Visibility::Seek, Items::Videos), "a kind brings its usual settings");
+        assert_eq!((volume.kind, volume.visibility, volume.items), (Kind::Volume, Visibility::Seek, Items::Videos), "a kind brings its usual settings");
         assert_eq!(Layout::from_json("not json"), None);
         assert_eq!(Layout::from_json("{}"), None);
     }
 
     #[test]
-    fn the_names_the_first_layouts_used_still_read() {
-        let layout = Layout::from_json(r#"{"elements":[{"kind":"progress"},{"kind":"text"}]}"#).unwrap();
-        assert_eq!((layout.elements[0].kind, layout.elements[1].kind), (Kind::Seek, Kind::Template));
+    fn the_seek_display_of_older_layouts_is_left_out() {
+        let layout = Layout::from_json(r#"{"elements":[{"kind":"progress"},{"kind":"seek"},{"kind":"text"}]}"#).unwrap();
+        assert_eq!(layout.elements.len(), 1);
+        assert_eq!(layout.elements[0].kind, Kind::Template);
     }
 
     #[test]
@@ -1326,7 +1268,7 @@ mod tests {
 
     #[test]
     fn a_bar_display_places_its_text_and_keeps_its_toggles() {
-        let layout = Layout::from_json(r#"{"elements":[{"kind":"seek","text-position":"left","show-text":false,"bar-vertical":true,"background-on":false,"shadow-on":false}]}"#).unwrap();
+        let layout = Layout::from_json(r#"{"elements":[{"kind":"volume","text-position":"left","show-text":false,"bar-vertical":true,"background-on":false,"shadow-on":false}]}"#).unwrap();
         let element = &layout.elements[0];
         assert!(element.text_position.is_beside() && element.text_position.is_first());
         assert_eq!(element.text_template(), "", "without text there is none to write");
@@ -1334,9 +1276,6 @@ mod tests {
         assert_eq!(Layout::from_json(&layout.to_json()), Some(layout));
         assert!(TextPosition::Right.is_beside() && !TextPosition::Right.is_first());
         assert!(!TextPosition::Bottom.is_beside());
-        // The first layouts hid the text with a time format of none.
-        let old = Layout::from_json(r#"{"elements":[{"kind":"seek","time-format":"none"}]}"#).unwrap();
-        assert!(!old.elements[0].show_text);
     }
 
     #[test]
@@ -1382,7 +1321,7 @@ mod tests {
 
     #[test]
     fn the_displays_come_up_for_the_change_they_show() {
-        for (kind, trigger) in [(Kind::Volume, Trigger::Volume), (Kind::Speed, Trigger::Speed), (Kind::Rotation, Trigger::Rotation), (Kind::Zoom, Trigger::Zoom), (Kind::Seek, Trigger::Seek), (Kind::Template, Trigger::Seek)] {
+        for (kind, trigger) in [(Kind::Volume, Trigger::Volume), (Kind::Speed, Trigger::Speed), (Kind::Rotation, Trigger::Rotation), (Kind::Zoom, Trigger::Zoom), (Kind::Template, Trigger::Seek)] {
             assert_eq!(kind.trigger(), trigger);
             assert!((trigger as usize) < TRIGGERS);
         }
@@ -1431,16 +1370,12 @@ mod tests {
 
     #[test]
     fn the_older_settings_become_elements() {
-        let layout = Layout::from_legacy(&Legacy { seek_always: true, status_enabled: true, status_position: "top-left".to_owned(), ..legacy() });
-        let (seek, info, messages) = (&layout.elements[0], &layout.elements[1], &layout.elements[2]);
-        assert_eq!((seek.kind, seek.visibility, seek.slot, seek.items), (Kind::Seek, Visibility::Always, Slot::TOP_MIDDLE, Items::Videos));
+        let layout = Layout::from_legacy(&Legacy { status_enabled: true, status_position: "top-left".to_owned(), ..legacy() });
+        let (info, messages) = (&layout.elements[0], &layout.elements[1]);
         assert!(info.enabled && info.fullscreen_only);
         assert_eq!(info.slot, Slot::TOP_LEFT);
         assert_eq!((messages.kind, messages.slot, messages.enabled), (Kind::Messages, Slot::BOTTOM_MIDDLE, true));
-        assert!(layout.elements[3..].iter().all(|element| !element.enabled), "the examples are off");
-
-        let layout = Layout::from_legacy(&Legacy { seek_time: false, ..legacy() });
-        assert_eq!(layout.elements[0].text_template(), "");
+        assert!(layout.elements[2..].iter().all(|element| !element.enabled), "the examples are off");
     }
 
     #[test]
@@ -1535,26 +1470,6 @@ mod tests {
         // Until the video has loaded, only that is said.
         status.parts = vec!["time".to_owned(), "percent".to_owned()];
         assert_eq!(only(&status, &["loading", "time-pos"]), "Loading...");
-    }
-
-    #[test]
-    fn the_time_templates_read_as_the_formats_did() {
-        let lookup = |name: &str| match name {
-            "time-pos" => Some("1:23".to_owned()),
-            "duration" => Some("4:56".to_owned()),
-            "time-remaining" => Some("3:33".to_owned()),
-            _ => None,
-        };
-        let render = |format: &str| template::Template::parse(time_template(format)).render(&lookup);
-        assert_eq!(render("elapsed-total"), "1:23 / 4:56");
-        assert_eq!(render("remaining-total"), "-3:33 / 4:56");
-        assert_eq!(render("elapsed"), "1:23");
-        assert_eq!(render("remaining"), "-3:33");
-        // With no duration known, only the time elapsed is.
-        let unknown = |name: &str| (name == "time-pos").then(|| "0:05".to_owned());
-        for format in ["elapsed-total", "remaining-total", "elapsed", "remaining"] {
-            assert_eq!(template::Template::parse(time_template(format)).render(&unknown), "0:05");
-        }
     }
 
     #[test]

@@ -164,6 +164,11 @@ const POSITION_MARGIN: f64 = 2.0;
 
 /// How long after a skip the overlay shows where it went, rather than where the video is, which lags behind it.
 const SEEK_SETTLE: std::time::Duration = std::time::Duration::from_millis(400);
+/// How much a part of a video heats up each time it is watched through at normal speed, and the heat that is shown as red.
+const HEAT_PER_PLAY: f64 = 10.0;
+const HEAT_RED: f64 = 30.0;
+/// How long the video controls stay up after a skip.
+const SKIP_PEEK: std::time::Duration = std::time::Duration::from_millis(2000);
 /// How long the playback speed has to stay put before SVP is rebuilt for it, as each rebuild holds up the video.
 const SVP_SPEED_SETTLE: std::time::Duration = std::time::Duration::from_millis(300);
 /// How long, in milliseconds, a video waits to start by default after the viewer steps to it.
@@ -529,6 +534,8 @@ mod imp {
         pub(super) bar_peek: RefCell<Option<glib::SourceId>>,
         /// Hides the bar once the pointer has been away from it for a while.
         pub(super) bar_hide: RefCell<Option<glib::SourceId>>,
+        /// The timer that keeps the video controls up for a moment after the video is skipped, to show where it went.
+        pub(super) controls_peek: RefCell<Option<glib::SourceId>>,
         /// Where the pointer last was in the viewer, or `None` once it left.
         pub(super) pointer: Cell<Option<(f64, f64)>>,
         /// Stops the copy being made of the video that is about to be shown.
@@ -1440,6 +1447,7 @@ impl MediaViewer {
             return;
         }
         self.imp().controls.set_favourite(favourite);
+        self.refresh_overlay();
         self.announce(if favourite { "Added to favourites" } else { "Removed from favourites" }, false);
         self.emit_by_name::<()>("favourite-changed", &[]);
     }
@@ -2219,9 +2227,26 @@ impl MediaViewer {
             let now = std::time::Instant::now();
             self.imp().seek_landing.set(Some((target, now)));
             self.note_change(Trigger::Seek);
+            self.peek_controls();
             self.imp().seek_forward.set(micros >= 0);
             self.refresh_overlay();
         }
+    }
+
+    /// Brings the video controls up for a moment, so the position slider shows where a skip went.
+    fn peek_controls(&self) {
+        let imp = self.imp();
+        if let Some(source) = imp.controls_peek.take() {
+            source.remove();
+        }
+        let weak = self.downgrade();
+        let timer = glib::timeout_add_local_once(SKIP_PEEK, move || {
+            let Some(viewer) = weak.upgrade() else { return };
+            viewer.imp().controls_peek.take();
+            viewer.reveal_near(viewer.imp().pointer.get());
+        });
+        imp.controls_peek.replace(Some(timer));
+        self.reveal_near(imp.pointer.get());
     }
 
     /// Whether `widget`, such as the one under a click, is the picture or video frame itself, not the controls or anything
@@ -2266,6 +2291,7 @@ impl MediaViewer {
         }
         self.imp().seek_forward.set(frames > 0);
         self.note_change(Trigger::Seek);
+        self.peek_controls();
         self.refresh_overlay();
     }
 
@@ -2346,6 +2372,12 @@ impl MediaViewer {
         values.insert("views", views.to_string());
         values.insert("rating", imp.watch_rating.get().map_or_else(String::new, rating_text));
         values.insert("watch-time", format_duration(watched));
+        if let Some(rating) = imp.watch_rating.get() {
+            values.insert("rating-percent", rating.to_string());
+        }
+        if is_favourite(&path) {
+            values.insert("favourite", "yes".to_owned());
+        }
         // How the item is turned, and for a picture how far it is zoomed.
         let media = imp.media.borrow().clone();
         let orientation = match media.as_ref().map(|media| media.downcast_ref::<crate::mpv::MpvStream>().map(crate::mpv::MpvStream::orientation)) {
@@ -2430,16 +2462,12 @@ impl MediaViewer {
         self.track_changes();
         let values = self.overlay_values();
         let media = imp.media.borrow().clone();
-        let position_fraction = media.as_ref().map_or(0.0, |media| {
-            let landing = imp.seek_landing.get().filter(|(_, when)| when.elapsed() < SEEK_SETTLE);
-            fraction(landing.map_or_else(|| media.timestamp(), |(target, _)| target), media.duration())
-        });
         let lookup = |name: &str| values.get(name).cloned();
         let remember = imp.remember.get();
         let heat = media.as_ref().map_or_else(Vec::new, |media| self.watch_heat_levels(media.duration() as f64 / MICROS));
+        imp.controls.set_heat(&heat);
         overlay.update(&Frame {
             values: &lookup,
-            fraction: position_fraction,
             is_video: media.is_some(),
             playing: media.as_ref().is_some_and(|media| media.is_playing()),
             fullscreen: imp.fullscreen.get(),
@@ -2449,13 +2477,13 @@ impl MediaViewer {
             has_audio: media.as_ref().is_none_or(|media| media.has_audio()),
             since_change: imp.changed_at.get().map(|when| when.map(|when| when.elapsed())),
             countdown: self.slideshow_left().map(|(left, _)| left),
-            heat: &heat,
         });
     }
 
     /// How much each equal part of the video shown has been watched, from 0 to 255, counting this visit as well as the
-    /// history. A part counts as watched the most when it has been watched for as long as the most watched part, or three
-    /// times as long as its own length, if that is more, so a video watched once through is not all red.
+    /// history. A part's heat is 1 once it has been watched at all, and grows by `HEAT_PER_PLAY` for each time it is
+    /// watched through, so more for a part watched in slow motion, which takes longer, and less for one played faster.
+    /// The heat that is as red as the slider goes is `HEAT_RED`, so one play through never reaches it.
     fn watch_heat_levels(&self, duration_seconds: f64) -> Vec<u8> {
         let imp = self.imp();
         let stored = imp.watch_heat_stored.borrow();
@@ -2464,9 +2492,17 @@ impl MediaViewer {
             return Vec::new();
         }
         let buckets = crate::storage::watch_history::HEAT_BUCKETS;
-        let total: Vec<f64> = (0..buckets).map(|index| stored.get(index).unwrap_or(&0.0) + session.get(index).unwrap_or(&0.0)).collect();
-        let scale = total.iter().copied().fold(0.0, f64::max).max(3.0 * duration_seconds / buckets as f64);
-        total.iter().map(|&seconds| if seconds > 0.0 { (seconds / scale * 255.0).ceil().clamp(1.0, 255.0) as u8 } else { 0 }).collect()
+        let part_seconds = duration_seconds / buckets as f64;
+        (0..buckets)
+            .map(|index| {
+                let seconds = stored.get(index).unwrap_or(&0.0) + session.get(index).unwrap_or(&0.0);
+                if seconds <= 0.0 {
+                    return 0;
+                }
+                let heat = (1.0 + seconds / part_seconds * HEAT_PER_PLAY).min(HEAT_RED);
+                (heat / HEAT_RED * 255.0).ceil().clamp(1.0, 255.0) as u8
+            })
+            .collect()
     }
 
     /// Notes that `trigger`'s change just happened, for the elements that come up after it.
@@ -3652,7 +3688,7 @@ impl MediaViewer {
         };
         self.reveal_header(pointer);
         // Unlocked, the controls stay up to be dragged.
-        imp.controls_revealer.set_reveal_child(bottom || imp.controls.is_volume_open() || imp.controls.is_chapters_open() || !layout.locked);
+        imp.controls_revealer.set_reveal_child(bottom || imp.controls.is_volume_open() || imp.controls.is_chapters_open() || imp.controls_peek.borrow().is_some() || !layout.locked);
 
         if !imp.bar_overlay.get() {
             // Beside the picture, the bar is always shown.

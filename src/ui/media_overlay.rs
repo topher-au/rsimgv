@@ -31,14 +31,6 @@ pub fn layout_from_settings(settings: &Settings) -> Layout {
         return layout;
     }
     Layout::from_legacy(&Legacy {
-        seek_enabled: settings.boolean("video.seek-overlay.enabled"),
-        seek_bar: settings.boolean("video.seek-overlay.bar"),
-        seek_time: settings.boolean("video.seek-overlay.time"),
-        seek_time_format: settings.string("video.seek-overlay.time-format").to_string(),
-        seek_position: settings.string("video.seek-overlay.position").to_string(),
-        seek_seconds: settings.double("video.seek-overlay.seconds"),
-        seek_width: settings.int("video.seek-overlay.width"),
-        seek_always: settings.boolean("video.seek-overlay.always"),
         status_enabled: settings.boolean("viewer.status-bar.shown"),
         status_position: settings.string("viewer.status-bar.overlay-position").to_string(),
     })
@@ -308,8 +300,6 @@ const APP_VOLUME_ICON: &str = "applications-system-symbolic";
 pub struct Frame<'a> {
     /// The value of each property a template reads, or `None` while it has none.
     pub values: &'a dyn Fn(&str) -> Option<String>,
-    /// How far through the video it is, for a progress element's bar.
-    pub fraction: f64,
     pub is_video: bool,
     pub playing: bool,
     pub fullscreen: bool,
@@ -325,9 +315,6 @@ pub struct Frame<'a> {
     pub since_change: [Option<Duration>; TRIGGERS],
     /// How much of the wait before the slideshow moves on is left, from 0 to 1, while there is one.
     pub countdown: Option<f64>,
-    /// How much each equal part of the video has been watched, from 0 (never) to 255 (the most), for the seek bar to
-    /// colour itself by. Empty when nothing is known.
-    pub heat: &'a [u8],
 }
 
 impl Element {
@@ -379,9 +366,6 @@ struct Placed {
     filename_template: Template,
     /// Keeps the element's look on the display.
     _sheet: Sheet,
-    /// A seek bar's class, and the colours it was last given from the video's watch heat with the sheet that holds them.
-    heat_class: String,
-    heat: RefCell<(Vec<u8>, Option<Sheet>)>,
 }
 
 /// The widgets of the overlay, added to the viewer's `gtk::Overlay`.
@@ -472,7 +456,6 @@ impl MediaOverlay {
             let sampled = |name: &str| (frame.values)(name).or_else(|| sample(name));
             let shown = Frame {
                 values: &sampled,
-                fraction: frame.fraction.max(0.28),
                 volume_fraction: frame.volume_fraction.max(0.8),
                 app_volume_fraction: frame.app_volume_fraction.max(0.6),
                 countdown: Some(frame.countdown.unwrap_or(0.6)),
@@ -576,9 +559,6 @@ fn fill(item: &Placed, frame: &Frame) -> bool {
             }
         } else if item.element.kind == Kind::Countdown {
             bar.set_fraction(countdown_shown(frame.countdown.unwrap_or(0.0), item.element.fill_up));
-        } else {
-            bar.set_fraction(frame.fraction);
-            paint_heat(item, frame.heat);
         }
     }
     if let Some((area, left)) = &item.ring {
@@ -589,53 +569,6 @@ fn fill(item: &Placed, frame: &Frame) -> bool {
     }
     // An element with nothing to show does not show its background either.
     item.bar.is_some() || item.ring.is_some() || !text.trim().is_empty() || state_icon.is_some() || item.filename.as_ref().is_some_and(|label| !label.text().is_empty())
-}
-
-/// How many steps of colour the heat of a part of the video is told in, so the bar is not restyled for every second watched.
-const HEAT_STEPS: u8 = 32;
-
-/// Colours the seek bar's trough by how much each part of the video has been watched: grey where it never was, then green,
-/// yellow and red as it was watched more. The part already played is veiled in white so the heat shows through it.
-fn paint_heat(item: &Placed, heat: &[u8]) {
-    let steps: Vec<u8> = heat.iter().map(|&level| if level == 0 { 0 } else { 1 + (u16::from(level) * u16::from(HEAT_STEPS - 1) / 256) as u8 }).collect();
-    let mut held = item.heat.borrow_mut();
-    if held.0 == steps {
-        return;
-    }
-    held.1 = (!steps.is_empty() && steps.iter().any(|&step| step > 0)).then(|| Sheet::new(&heat_css(&item.heat_class, &steps, item.element.bar_vertical)));
-    held.0 = steps;
-}
-
-/// The stylesheet that colours the seek bar with `class` by `steps`, each from 0 (never watched) to `HEAT_STEPS`.
-fn heat_css(class: &str, steps: &[u8], upright: bool) -> String {
-    let count = steps.len() as f64;
-    let stops: Vec<String> = steps
-        .iter()
-        .enumerate()
-        .flat_map(|(index, &step)| {
-            let colour = heat_colour(step);
-            [format!("{colour} {:.3}%", index as f64 / count * 100.0), format!("{colour} {:.3}%", (index + 1) as f64 / count * 100.0)]
-        })
-        .collect();
-    // An upright bar fills from the bottom, so the start of the video is there.
-    let direction = if upright { "to top" } else { "to right" };
-    format!(
-        "progressbar.seek-bar.{class} trough {{ background-image: linear-gradient({direction}, {}); }}\n\
-         progressbar.seek-bar.{class} progress {{ background-image: none; background-color: rgba(255, 255, 255, 0.3); }}",
-        stops.join(", ")
-    )
-}
-
-/// The colour for a part of the video watched `step` of `HEAT_STEPS`: grey for none, then green, yellow and red.
-fn heat_colour(step: u8) -> String {
-    if step == 0 {
-        return "rgba(140, 140, 140, 0.55)".to_owned();
-    }
-    let t = f64::from(step - 1) / f64::from(HEAT_STEPS - 1);
-    let (green, yellow, red) = ([60.0, 190.0, 80.0], [240.0, 210.0, 50.0], [225.0, 55.0, 50.0]);
-    let (from, to, along) = if t < 0.5 { (green, yellow, t * 2.0) } else { (yellow, red, (t - 0.5) * 2.0) };
-    let mix = |index: usize| (from[index] + (to[index] - from[index]) * along).round() as u8;
-    format!("rgb({}, {}, {})", mix(0), mix(1), mix(2))
 }
 
 /// How much of a countdown's bar or ring is drawn when `left` of the wait is left: that, or the rest of it, for one that fills
@@ -752,17 +685,13 @@ fn build(index: usize, element: &Element) -> Placed {
     card.add_css_class(&class);
     // A bar can stand upright, and its text sits above, below or beside it.
     let beside = element.text_position.is_beside();
-    if matches!(element.kind, Kind::Seek | Kind::Volume | Kind::Countdown) && beside {
+    if matches!(element.kind, Kind::Volume | Kind::Countdown) && beside {
         card.set_orientation(gtk::Orientation::Horizontal);
     }
     let upright = element.bar_vertical;
-    let heat_class = unique_class("seek-heat");
     let make_bar = || {
         let bar = gtk::ProgressBar::new();
         bar.add_css_class("seek-bar");
-        if element.kind == Kind::Seek {
-            bar.add_css_class(&heat_class);
-        }
         if upright {
             bar.set_orientation(gtk::Orientation::Vertical);
             bar.set_inverted(true);
@@ -774,7 +703,7 @@ fn build(index: usize, element: &Element) -> Placed {
         }
         bar
     };
-    let bar = ((matches!(element.kind, Kind::Seek | Kind::Volume) || (element.kind == Kind::Countdown && element.countdown_shape == CountdownShape::Bar)) && element.bar).then(make_bar);
+    let bar = ((element.kind == Kind::Volume || (element.kind == Kind::Countdown && element.countdown_shape == CountdownShape::Bar)) && element.bar).then(make_bar);
     let ring = (element.kind == Kind::Countdown && element.countdown_shape == CountdownShape::Circle && element.bar).then(|| countdown_ring(element));
     // A volume bar has a second one under it, in a darker colour, which only shows past full volume.
     let boost_bar = (element.kind == Kind::Volume && bar.is_some()).then(|| {
@@ -930,8 +859,6 @@ fn build(index: usize, element: &Element) -> Placed {
         filename,
         filename_template: Template::parse(&element.filename_template),
         _sheet: sheet,
-        heat_class,
-        heat: RefCell::new((Vec::new(), None)),
     }
 }
 
@@ -944,7 +871,6 @@ mod tests {
     fn frame<'a>(values: &'a dyn Fn(&str) -> Option<String>) -> Frame<'a> {
         Frame {
             values,
-            fraction: 0.0,
             volume_fraction: 0.0,
             app_volume_fraction: 0.0,
             video_volume_tracked: false,
@@ -954,18 +880,7 @@ mod tests {
             fullscreen: false,
             since_change: [None; TRIGGERS],
             countdown: None,
-            heat: &[],
         }
-    }
-
-    #[test]
-    fn heat_runs_from_grey_through_green_and_yellow_to_red() {
-        assert!(heat_colour(0).starts_with("rgba(140"));
-        assert_eq!(heat_colour(1), "rgb(60, 190, 80)");
-        assert_eq!(heat_colour(HEAT_STEPS), "rgb(225, 55, 50)");
-        let css = heat_css("seek-heat-0", &[0, 1, HEAT_STEPS], false);
-        assert!(css.contains("to right") && css.contains("rgb(225, 55, 50) 100.000%"));
-        assert!(heat_css("seek-heat-0", &[1], true).contains("to top"));
     }
 
     #[test]

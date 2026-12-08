@@ -218,11 +218,6 @@ SECTIONS = [
         "video.backdrop.enabled", "video.backdrop.zoom", "video.backdrop.blur", "video.backdrop.dim",
         "video.controls.locked", "video.controls.x", "video.controls.y", "video.controls.width",
     ]),
-    ("Seek overlay (older layout)", [
-        "video.seek-overlay.enabled", "video.seek-overlay.bar", "video.seek-overlay.time",
-        "video.seek-overlay.time-format", "video.seek-overlay.position", "video.seek-overlay.seconds",
-        "video.seek-overlay.width", "video.seek-overlay.always",
-    ]),
     ("SVP", [
         "video.svp.enabled", "video.svp.nvof", "video.svp.plugin-directory",
         "video.svp.fps.mode", "video.svp.fps.target", "video.svp.fps.minimum", "video.svp.fps.maximum",

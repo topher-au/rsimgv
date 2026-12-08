@@ -13,6 +13,7 @@ use gtk::glib;
 use super::media_viewer::{MAX_VOLUME, VOLUME_STEP};
 use crate::media::chapters::{self, Chapter};
 use crate::mpv::MpvStream;
+use super::media_overlay::{unique_class, Sheet};
 
 /// Microseconds in a second, the unit that media timestamps and durations use.
 const MICROS: f64 = 1_000_000.0;
@@ -23,6 +24,39 @@ const SEEK_HOLD: Duration = Duration::from_millis(400);
 const SNAP_PIXELS: f64 = 8.0;
 /// How long the pointer may be off the volume button and its slider before the slider closes.
 const VOLUME_HIDE_DELAY: Duration = Duration::from_millis(250);
+
+/// How many steps of colour the heat of a part of the video is told in, so the slider is not restyled for every second watched.
+const HEAT_STEPS: u8 = 32;
+
+/// The stylesheet that colours the position slider with `class` by `steps`, each from 0 (never watched) to `HEAT_STEPS`.
+fn heat_css(class: &str, steps: &[u8]) -> String {
+    let count = steps.len() as f64;
+    let stops: Vec<String> = steps
+        .iter()
+        .enumerate()
+        .flat_map(|(index, &step)| {
+            let colour = heat_colour(step);
+            [format!("{colour} {:.3}%", index as f64 / count * 100.0), format!("{colour} {:.3}%", (index + 1) as f64 / count * 100.0)]
+        })
+        .collect();
+    format!(
+        "scale.{class} trough {{ background-image: linear-gradient(to right, {}); }}\n\
+         scale.{class} trough highlight {{ background-image: none; background-color: rgba(255, 255, 255, 0.3); }}",
+        stops.join(", ")
+    )
+}
+
+/// The colour for a part of the video watched `step` of `HEAT_STEPS`: grey for none, then green, yellow and red.
+fn heat_colour(step: u8) -> String {
+    if step == 0 {
+        return "rgba(140, 140, 140, 0.55)".to_owned();
+    }
+    let t = f64::from(step - 1) / f64::from(HEAT_STEPS - 1);
+    let (green, yellow, red) = ([60.0, 190.0, 80.0], [240.0, 210.0, 50.0], [225.0, 55.0, 50.0]);
+    let (from, to, along) = if t < 0.5 { (green, yellow, t * 2.0) } else { (yellow, red, (t - 0.5) * 2.0) };
+    let mix = |index: usize| (from[index] + (to[index] - from[index]) * along).round() as u8;
+    format!("rgb({}, {}, {})", mix(0), mix(1), mix(2))
+}
 
 /// The time shown for `micros`, as `M:SS`, or `H:MM:SS` once it is an hour or more.
 pub fn format_time(micros: i64) -> String {
@@ -128,6 +162,10 @@ mod imp {
         pub(super) pointer_down: Cell<bool>,
         /// Whether playback times are shown as the time they take at the playback speed.
         pub(super) scale_times: Cell<bool>,
+        /// The class that only the position slider's watch-heat stylesheet matches, and the colours that sheet was last
+        /// made from, with the sheet.
+        pub(super) heat_class: OnceCell<String>,
+        pub(super) heat: RefCell<(Vec<u8>, Option<Sheet>)>,
     }
 
     #[glib::object_subclass]
@@ -164,6 +202,9 @@ mod imp {
             scale.set_restrict_to_fill_level(false);
             scale.set_fill_level(1.0);
             self.volume_slider_box.append(&scale);
+            let heat_class = unique_class("position-heat");
+            self.position.add_css_class(&heat_class);
+            let _ = self.heat_class.set(heat_class);
             let _ = self.volume_scale.set(scale.clone());
 
             let hover = gtk::EventControllerMotion::new();
@@ -424,6 +465,21 @@ impl MediaControls {
         let button = &self.imp().favourite_button;
         button.set_active(on);
         button.set_tooltip_text(Some(if on { "Remove from favourites" } else { "Add to favourites" }));
+    }
+
+    /// Colours the position slider's trough by how much each equal part of the video has been watched, from 0 (never) to
+    /// 255 (the most): grey where it never was, then green, yellow and red as it was watched more. The part already played
+    /// is veiled in white so the heat shows through it. An empty `heat` leaves the slider as it is.
+    pub fn set_heat(&self, heat: &[u8]) {
+        let imp = self.imp();
+        let steps: Vec<u8> = heat.iter().map(|&level| if level == 0 { 0 } else { 1 + (u16::from(level) * u16::from(HEAT_STEPS - 1) / 256) as u8 }).collect();
+        let mut held = imp.heat.borrow_mut();
+        if held.0 == steps {
+            return;
+        }
+        let class = imp.heat_class.get().map_or("", String::as_str);
+        held.1 = (steps.iter().any(|&step| step > 0)).then(|| Sheet::new(&heat_css(class, &steps)));
+        held.0 = steps;
     }
 
     /// Sets whether the time and length are shown as the time they take at the playback speed.
@@ -716,6 +772,15 @@ fn chapter_row(chapter: &Chapter) -> gtk::Box {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn heat_runs_from_grey_through_green_and_yellow_to_red() {
+        assert!(heat_colour(0).starts_with("rgba(140"));
+        assert_eq!(heat_colour(1), "rgb(60, 190, 80)");
+        assert_eq!(heat_colour(HEAT_STEPS), "rgb(225, 55, 50)");
+        let css = heat_css("position-heat-0", &[0, 1, HEAT_STEPS]);
+        assert!(css.contains("to right") && css.contains("rgb(225, 55, 50) 100.000%") && css.contains("scale.position-heat-0 trough"));
+    }
 
     #[test]
     fn times_read_as_minutes_and_hours() {

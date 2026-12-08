@@ -96,6 +96,7 @@
         </child>
         <child>
           <object class="GtkToggleButton" id="favourite_button">
+            <property name="visible">false</property>
             <property name="icon-name">emblem-favorite-symbolic</property>
             <property name="tooltip-text">Add to favourites</property>
             <style><class name="flat"/><class name="favourite-button"/></style>
