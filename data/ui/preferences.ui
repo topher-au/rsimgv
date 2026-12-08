@@ -437,6 +437,12 @@
                                   </object>
                                 </child>
                                 <child>
+                                  <object class="AdwSwitchRow" id="rating_badges_row">
+                                    <property name="title">Show ratings on items</property>
+                                    <property name="subtitle">A badge in the corner of each rated picture and video; only files that have been viewed are found</property>
+                                  </object>
+                                </child>
+                                <child>
                                   <object class="AdwSwitchRow" id="thumbnail_crop_video_row">
                                     <property name="title">Crop video thumbnails to the locked crop</property>
                                     <property name="subtitle">When a video's crop is locked, make its thumbnails from the cropped picture</property>

@@ -1516,7 +1516,10 @@ impl Window {
             "video.timeline-step" => viewer.timeline_seek(target == "next"),
             "video.set-thumbnail-frame" => viewer.set_thumbnail_frame(),
             "item.toggle-favourite" => self.toggle_favourite(),
-            "item.rate" => viewer.set_rating(target.parse::<u8>().ok().filter(|stars| (1..=5).contains(stars)).map(|stars| stars * 20)),
+            "item.rate" => {
+                viewer.set_rating(target.parse::<u8>().ok().filter(|stars| (1..=5).contains(stars)).map(|stars| stars * 20));
+                self.refresh_favourites();
+            }
             "playlist.toggle" => self.toggle_in_playlist(),
             "playlist.play" => self.play_playlist(),
             "playlist.step" => match target {
@@ -1974,7 +1977,7 @@ impl Window {
         self.refresh_favourites();
     }
 
-    /// Shows again which items are favourites, on the browse items and the viewer's button of every window.
+    /// Shows again which items are favourites, and which ratings, on the browse items and the viewer's button of every window.
     pub fn refresh_favourites(&self) {
         for window in self.app_windows() {
             window.imp().viewer.refresh_favourite();
@@ -4561,6 +4564,7 @@ impl Window {
             settings.bind("browse.show-images", browse, "show-images").build();
             settings.bind("browse.show-videos", browse, "show-videos").build();
             settings.bind("thumbnails.crop", browse, "thumbnail-crop").build();
+            settings.bind("browse.rating-badges", browse, "rating-badges").build();
             settings.bind("browse.video-frame-previews", browse, "video-frame-previews").build();
             settings.bind("video.mpv.args", browse, "mpv-options").build();
             settings.bind("browse.folder-previews.enabled", browse, "directory-previews").build();
@@ -4678,7 +4682,7 @@ impl Window {
     /// Shows the pictures and videos that have been viewed, and how long each has been watched.
     fn show_viewing_history(&self) {
         match crate::storage::watch_history::WatchHistory::shared() {
-            Some(history) => super::history_dialog::present(self, history),
+            Some(history) => super::history_dialog::present(self, history, self.imp().settings.get()),
             None => self.notify("The viewing history is not available"),
         }
     }

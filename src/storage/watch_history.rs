@@ -66,6 +66,11 @@ impl WatchHistory {
         self.lock().watch_totals_at(path)
     }
 
+    /// The rating of the file last seen at `path`, for looking a file up in the browse view.
+    pub fn rating_at(&self, path: &Location) -> rusqlite::Result<Option<u8>> {
+        self.lock().rating_at(path)
+    }
+
     /// The most recently watched files, newest first, at most `limit`.
     pub fn recent(&self, limit: usize) -> rusqlite::Result<Vec<WatchEntry>> {
         self.lock().recent_watch(limit)
@@ -197,6 +202,17 @@ mod tests {
         let (history, path, _) = history();
         history.record("abc", &crate::vfs::Location::local(&path), false, 0.1).unwrap();
         assert_eq!(history.entry("abc").unwrap(), None);
+    }
+
+    #[test]
+    fn a_rating_is_found_by_path_for_the_browse_view() {
+        let (history, path, _) = history();
+        let location = crate::vfs::Location::local(&path);
+        history.record("one", &location, true, 10.0).unwrap();
+        assert_eq!(history.rating_at(&location).unwrap(), None);
+        history.set_rating("one", Some(80)).unwrap();
+        assert_eq!(history.rating_at(&location).unwrap(), Some(80));
+        assert_eq!(history.rating_at(&crate::vfs::Location::local("/elsewhere/clip.mp4")).unwrap(), None);
     }
 
     #[test]

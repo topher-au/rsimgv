@@ -490,6 +490,18 @@ impl MediaIndex {
         if views > 0 || seconds >= 0.5 { Ok(Some((views, seconds))) } else { Ok(None) }
     }
 
+    /// The rating, from 1 to 100, of the file last seen at `path`. Like `watch_totals_at`, this is for the browse view,
+    /// which cannot read each file to find its content hash; a file that has been rated but never watched is not found.
+    pub fn rating_at(&self, path: &Location) -> rusqlite::Result<Option<u8>> {
+        self.connection
+            .query_row(
+                "SELECT MAX(rating.value) FROM watch JOIN rating ON rating.hash = watch.hash WHERE watch.path = ?1",
+                params![path.key_bytes()],
+                |row| row.get::<_, Option<i64>>(0),
+            )
+            .map(|value| value.map(|value| value.clamp(1, 100) as u8))
+    }
+
     /// The most recently watched files, newest first, at most `limit`.
     pub fn recent_watch(&self, limit: usize) -> rusqlite::Result<Vec<WatchEntry>> {
         let mut statement = self.connection.prepare(

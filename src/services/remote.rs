@@ -417,6 +417,7 @@ pub fn handle(window: &Window, method: &str, params: &Value) -> Result<Value, Er
         "history.set" => {
             let path = text_param(params, "path")?;
             set_history(path, params)?;
+            window.refresh_favourites();
             history_json(path)
         }
         "settings.list" => Ok(json!({"settings": all_settings_json()})),

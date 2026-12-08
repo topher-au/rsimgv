@@ -46,6 +46,10 @@
       <default>'first-last'</default>
       <summary>Where folders are listed: not at all, before and after the files as the sort order says, or among the files</summary>
     </key>
+    <key name="rating-badges" type="b">
+      <default>false</default>
+      <summary>Show each rated picture and video's rating as a badge on its item</summary>
+    </key>
     <key name="collapse-on-navigate" type="b">
       <default>false</default>
       <summary>Collapse folders outside the current path when navigating</summary>
@@ -776,6 +780,20 @@
     <key name="count-paused" type="b">
       <default>true</default>
       <summary>Keep counting the time watched while a video is paused, as long as the window still has focus</summary>
+    </key>
+    <key name="dialog-sort-column" type="s">
+      <choices>
+        <choice value="none"/>
+        <choice value="filename"/>
+        <choice value="views"/>
+        <choice value="watched"/>
+      </choices>
+      <default>'none'</default>
+      <summary>The column the viewing history dialog is sorted by; none keeps the most recently viewed first</summary>
+    </key>
+    <key name="dialog-sort-descending" type="b">
+      <default>false</default>
+      <summary>Whether the viewing history dialog sorts its column from the largest or last value down</summary>
     </key>
     <key name="show-stats" type="b">
       <default>true</default>

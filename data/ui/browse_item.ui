@@ -23,12 +23,21 @@
         <child type="overlay">
           <object class="GtkImage" id="favourite">
             <property name="icon-name">emblem-favorite-symbolic</property>
-            <property name="pixel-size">16</property>
+            <property name="pixel-size">32</property>
             <property name="halign">end</property>
             <property name="valign">start</property>
             <property name="can-target">false</property>
             <property name="visible">false</property>
             <style><class name="favourite-badge"/></style>
+          </object>
+        </child>
+        <child type="overlay">
+          <object class="GtkLabel" id="rating">
+            <property name="halign">start</property>
+            <property name="valign">end</property>
+            <property name="can-target">false</property>
+            <property name="visible">false</property>
+            <style><class name="rating-badge"/></style>
           </object>
         </child>
         <child type="overlay">
