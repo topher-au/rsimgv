@@ -25,6 +25,7 @@ const MAX_JOBS: usize = 3;
 /// What a picture or video says about itself, as far as the browse view shows it.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct MediaMetadata {
+    /// The size the picture is shown at: a video's own size stretched by its sample aspect ratio.
     pub width: Option<u32>,
     pub height: Option<u32>,
     /// In seconds.
@@ -48,7 +49,7 @@ impl MediaMetadata {
         let audio = streams.iter().find(|stream| stream["codec_type"] == "audio");
         let format = &probe["format"];
         Self {
-            width: video.and_then(|stream| stream["width"].as_u64()).map(|width| width as u32),
+            width: video.and_then(|stream| stream["width"].as_u64().map(|width| display_width(width, &stream["sample_aspect_ratio"]))),
             height: video.and_then(|stream| stream["height"].as_u64()).map(|height| height as u32),
             duration: number(&format["duration"])
                 .or_else(|| video.and_then(|stream| number(&stream["duration"])))
@@ -77,6 +78,16 @@ fn number(value: &Value) -> Option<f64> {
 }
 
 /// A frame rate such as `30000/1001`, as frames a second. `0/0` means unknown.
+/// The width a picture `width` pixels wide is shown at, given its sample aspect ratio as `ffprobe` writes it (`4:3`). A
+/// ratio that is missing, unknown (`N/A`, `0:1`) or square leaves the width as it is.
+fn display_width(width: u64, sample_aspect_ratio: &Value) -> u32 {
+    let ratio = sample_aspect_ratio.as_str().and_then(|text| text.split_once(':'));
+    match ratio.and_then(|(numerator, denominator)| Some((numerator.parse::<f64>().ok()?, denominator.parse::<f64>().ok()?))) {
+        Some((numerator, denominator)) if numerator > 0.0 && denominator > 0.0 => (width as f64 * numerator / denominator).round() as u32,
+        _ => width as u32,
+    }
+}
+
 fn rational(value: &Value) -> Option<f64> {
     let (numerator, denominator) = value.as_str()?.split_once('/')?;
     let (numerator, denominator): (f64, f64) = (numerator.parse().ok()?, denominator.parse().ok()?);
@@ -372,7 +383,7 @@ const PROBE_TAGS: &str = "location,location-eng,com.apple.quicktime.location.ISO
 fn run_ffprobe(path: &Path) -> std::io::Result<Option<Value>> {
     let entries = format!(
         "format=duration,bit_rate:\
-         stream=codec_type,codec_name,width,height,avg_frame_rate,duration,bit_rate:stream_tags={PROBE_TAGS}:\
+         stream=codec_type,codec_name,width,height,sample_aspect_ratio,avg_frame_rate,duration,bit_rate:stream_tags={PROBE_TAGS}:\
          stream_disposition=attached_pic"
     );
     let output = run_program(
@@ -407,6 +418,18 @@ mod tests {
         assert_eq!(metadata.codec.as_deref(), Some("h264"));
         assert_eq!(metadata.audio_codec.as_deref(), Some("aac"));
         assert_eq!(metadata.bit_rate, Some(2_500_000));
+    }
+
+    #[test]
+    fn a_video_with_non_square_pixels_has_the_size_it_is_shown_at() {
+        let sized = |ratio: &str| {
+            let probe = json!({"streams": [{"codec_type": "video", "width": 640, "height": 480, "sample_aspect_ratio": ratio}]});
+            MediaMetadata::from_probe(&probe).width
+        };
+        assert_eq!(sized("4:3"), Some(853));
+        assert_eq!(sized("1:1"), Some(640));
+        assert_eq!(sized("0:1"), Some(640));
+        assert_eq!(sized("N/A"), Some(640));
     }
 
     #[test]
