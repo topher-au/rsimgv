@@ -412,6 +412,26 @@ fn update_favourite(cell: &gtk::Box, entry: &FileEntry) {
     // Everything in the favourites folder is one, so it need not be looked up.
     let favourite = entry.location().scheme() == crate::vfs::FAVOURITES_SCHEME || is_favourite(entry.location());
     heart.set_visible(!entry.is_dir() && favourite);
+    place_heart(cell);
+}
+
+/// Moves the heart on `cell` to the corner of the thumbnail, which a picture narrower or shorter than the item leaves
+/// inset from the item's own corner.
+fn place_heart(cell: &gtk::Box) {
+    let (Some(heart), Some(icon)) = (heart_of(cell), icon_of(cell)) else { return };
+    let (mut inset_x, mut inset_y) = (0, 0);
+    if let Some(paintable) = icon.paintable() {
+        let ratio = paintable.intrinsic_aspect_ratio();
+        let size = icon.pixel_size().max(0) as f64;
+        // The picture is fitted within the icon's square, which is centred in the item.
+        if ratio > 0.0 && size > 0.0 {
+            let (width, height) = if ratio >= 1.0 { (size, size / ratio) } else { (size * ratio, size) };
+            inset_x = ((size - width) / 2.0).round() as i32;
+            inset_y = ((size - height) / 2.0).round() as i32;
+        }
+    }
+    heart.set_margin_end(inset_x);
+    heart.set_margin_top(inset_y);
 }
 
 /// The picture in a cell's visual part, where an embedded video preview is shown.
@@ -467,6 +487,9 @@ fn request_thumbnail(
                 icon.set_paintable(Some(&picture_paintable(texture, crop, film)));
                 if let Some(visual) = icon.parent() {
                     visual.add_css_class("has-thumbnail");
+                    if let Some(cell) = visual.parent().and_downcast::<gtk::Box>() {
+                        place_heart(&cell);
+                    }
                 }
             }
         },
@@ -2069,6 +2092,7 @@ impl BrowseView {
                 if let Some(visual) = icon.parent() {
                     visual.add_css_class("has-thumbnail");
                 }
+                place_heart(&cell);
             },
         );
     }
