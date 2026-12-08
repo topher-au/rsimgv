@@ -2482,7 +2482,7 @@ impl MediaViewer {
 
     /// How much each equal part of the video shown has been watched, from 0 to 100, counting this visit as well as the
     /// history. A part's heat is 1 once it has been watched at all, and grows by `HEAT_PER_PLAY` for each time it is
-    /// watched through, so more for a part watched in slow motion, which takes longer, and less for one played faster.
+    /// watched through, at whatever speed.
     /// The most heat is `HEAT_MAX`, which takes many plays through, and the controls colour it by band.
     fn watch_heat_levels(&self, duration_seconds: f64) -> Vec<u8> {
         use crate::storage::watch_history::{heat_part_seconds, heat_parts};
@@ -2922,11 +2922,15 @@ impl MediaViewer {
                 }
                 if playing {
                     session.seconds += delta;
-                    // The time goes to the parts the tick played through; after a seek it goes to where the video is now.
+                    // The heat is the video time played, not the time spent, so slow motion heats a part no faster than
+                    // normal speed. It goes to the parts the tick played through; after a seek, to where the video is now.
                     let step = session.last_position.map(|last| position - last).filter(|step| *step > 0.0 && *step <= WATCH_MEDIA_STEP_MAX);
                     match (session.last_position, step) {
-                        (Some(last), Some(_)) => imp.watch_heat.borrow_mut().add(duration, last, position, delta),
-                        _ => imp.watch_heat.borrow_mut().add(duration, position, position, delta),
+                        (Some(last), Some(step)) => imp.watch_heat.borrow_mut().add(duration, last, position, step),
+                        _ => {
+                            let speed = media.downcast_ref::<crate::mpv::MpvStream>().and_then(|stream| stream.speed()).unwrap_or(1.0);
+                            imp.watch_heat.borrow_mut().add(duration, position, position, delta * speed);
+                        }
                     }
                     // Only the part that played counts, not a jump made by seeking.
                     if let Some(last) = session.last_position {

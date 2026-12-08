@@ -103,10 +103,10 @@
 //!                   or null for a file that is not rated. views counts the times the file was watched long enough to count,
 //!                   watched_seconds is the time spent watching it, and plays lists when each view was, in seconds since the
 //!                   Unix epoch, oldest first. A file never watched gives 0, 0 and [].
-//!                   heat is for a video: the seconds spent watching each part of its length, first part first, or []
+//!                   heat is for a video: the seconds of video played in each part of its length, first part first, or []
 //!                   when none is recorded, and heat_part_seconds is how long each part is, from 5 to 30 seconds. A part
-//!                   only gets time from a visit that watched at least a quarter of it. It adds up the time as watched_seconds
-//!                   does, so a part played faster counts for less. It is not changed by history.set.
+//!                   only gets time from a visit that watched at least a quarter of it, at any speed. It is not changed by
+//!                   history.set.
 //!   history.set     {"path", "rating"?, "views"?, "watched_seconds"?, "plays"?} -> the same as history.get
 //!                   Sets what is given and leaves the rest. A null rating takes the rating away. Setting views,
 //!                   watched_seconds or plays replaces the file's whole history, the one not given keeping its value.

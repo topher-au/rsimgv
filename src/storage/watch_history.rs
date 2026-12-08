@@ -96,8 +96,8 @@ impl WatchHistory {
     }
 
     /// Adds to the time the video with content hash `hash` was watched at each part of its length, the parts being
-    /// `part_seconds` long: `seconds[i]` goes to part `i`. The time is the time spent watching, as `record` counts it,
-    /// so a part played faster adds less than one played at normal speed.
+    /// `part_seconds` long: `seconds[i]` goes to part `i`. The time is the video time played, so a part adds the same
+    /// however fast it was played.
     pub fn record_heat(&self, hash: &str, part_seconds: f64, seconds: &[f64]) -> rusqlite::Result<()> {
         self.lock().record_heat(hash, part_seconds, seconds)
     }
