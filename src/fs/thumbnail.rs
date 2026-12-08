@@ -1218,7 +1218,7 @@ fn contents(location: &Location) -> Result<gio::MemoryInputStream, glib::Error> 
 fn chosen_frame_pixbuf(path: &Path, frame: i64, size: Size, crop: Option<CropRect>) -> Option<gdk_pixbuf::Pixbuf> {
     let pixels = size.pixels();
     let filter = format!(
-        "select=eq(n\\,{}),{}scale={pixels}:{pixels}:force_original_aspect_ratio=decrease",
+        "select=eq(n\\,{}),{}{SQUARE_PIXELS}scale={pixels}:{pixels}:force_original_aspect_ratio=decrease",
         frame.max(0),
         crop_filter(crop)
     );
@@ -1235,6 +1235,10 @@ fn chosen_frame_pixbuf(path: &Path, frame: i64, size: Size, crop: Option<CropRec
     gdk_pixbuf::Pixbuf::from_stream(&stream, None::<&gio::Cancellable>).ok()
 }
 
+/// The ffmpeg filters that stretch a frame by the video's sample aspect ratio, so it has the shape it is shown with. They
+/// come after the crop, which is in the video's own pixels, and before the fit, which does not look at the sample aspect.
+const SQUARE_PIXELS: &str = "scale=trunc(iw*sar):ih,setsar=1,";
+
 /// The ffmpeg filter that crops to `crop` first, or nothing.
 fn crop_filter(crop: Option<CropRect>) -> String {
     crop.map_or_else(String::new, |crop| format!("crop=w={}:h={}:x={}:y={},", crop.width, crop.height, crop.left, crop.top))
@@ -1243,7 +1247,7 @@ fn crop_filter(crop: Option<CropRect>) -> String {
 /// The frame of the video at `path` at `seconds`, scaled to fit the size class, cropped to `crop` first if there is one.
 fn frame_pixbuf(path: &Path, seconds: f64, size: Size, crop: Option<CropRect>) -> Option<gdk_pixbuf::Pixbuf> {
     let pixels = size.pixels();
-    let filter = format!("{}scale={pixels}:{pixels}:force_original_aspect_ratio=decrease", crop_filter(crop));
+    let filter = format!("{}{SQUARE_PIXELS}scale={pixels}:{pixels}:force_original_aspect_ratio=decrease", crop_filter(crop));
     let png = run_tool(
         Command::new("ffmpeg")
             .args(["-v", "error", "-ss", &format!("{seconds:.3}"), "-i"])
