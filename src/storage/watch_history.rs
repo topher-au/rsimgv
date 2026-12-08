@@ -97,6 +97,14 @@ impl WatchHistory {
     }
 }
 
+/// A rating from 1 to 100 as five stars, such as `★★★☆☆`. One that is not a whole number of stars, as a server may give,
+/// has its number after the stars.
+pub fn rating_text(rating: u8) -> String {
+    let filled = ((usize::from(rating) + 10) / 20).min(5);
+    let stars: String = (0..5).map(|star| if star < filled { '★' } else { '☆' }).collect();
+    if rating % 20 == 0 { stars } else { format!("{stars} {rating}") }
+}
+
 /// A span of watched time, in a compact form: `45s`, `3m 20s`, `2h 05m`, `3d 4h`.
 pub fn format_duration(seconds: f64) -> String {
     let seconds = seconds.max(0.0).round() as u64;
@@ -141,6 +149,13 @@ mod tests {
         assert!((entry.watched_seconds - 50.0).abs() < 1e-9, "all time spent watching counts");
         assert_eq!(entry.path, path);
         assert!(entry.last_viewed >= entry.first_viewed);
+    }
+
+    #[test]
+    fn a_rating_is_written_as_stars() {
+        assert_eq!(rating_text(60), "★★★☆☆");
+        assert_eq!(rating_text(100), "★★★★★");
+        assert_eq!(rating_text(73), "★★★★☆ 73");
     }
 
     #[test]

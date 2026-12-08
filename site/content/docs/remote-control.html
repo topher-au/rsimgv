@@ -135,6 +135,12 @@ open("frame.png", "wb").write(base64.b64decode(shot["data"]))</code></pre>
 </dl>
 <p><code>files.state.get</code>, <code>files.state.set</code> and <code>files.state.reset</code> are accepted as aliases.</p>
 
+<h2 id="history">Viewing history</h2>
+<dl>
+  <dt><code>history.get</code> <code>{"path"}</code></dt><dd>Returns what rsimgv keeps of how a file has been watched, by its content hash: <code>path</code>, <code>hash</code>, <code>rating</code> (1 to 100, or null when not rated), <code>views</code>, <code>watched_seconds</code> and <code>plays</code>, the time of each counted view in seconds since the Unix epoch, oldest first.</dd>
+  <dt><code>history.set</code> <code>{"path", "rating"?, "views"?, "watched_seconds"?, "plays"?}</code></dt><dd>Sets what is given and gives the history afterwards. A null <code>rating</code> takes the rating away. Giving any of <code>views</code>, <code>watched_seconds</code> or <code>plays</code> replaces the file's history, keeping the ones left out as they were. The <code>item.rate</code> action rates the item the viewer shows.</dd>
+</dl>
+
 <h2 id="settings">Settings</h2>
 <dl>
   <dt><code>settings.list</code></dt><dd>Returns <code>settings</code>, every application setting by its dotted name at its current value.</dd>

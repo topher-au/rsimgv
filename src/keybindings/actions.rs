@@ -798,6 +798,13 @@ pub const ACTIONS: &[ActionInfo] = &[
         "Make the item the viewer shows, or the item under the cursor while browsing, a favourite, or take it back. Favourites have a red heart on their item in the browse view.",
     )
     .keys(keys!["h"]),
+    action("item.rate", "Rate Item", "starred-symbolic", "Give the item the viewer shows a rating of one to five stars, or take its rating away. It is kept with the item's viewing history, and shared with plugins such as Stash.")
+        .within(VIEWER, Scope::View)
+        .choosing(targets(
+            "Rating",
+            "clear",
+            &[("clear", "No rating"), ("1", "1 star"), ("2", "2 stars"), ("3", "3 stars"), ("4", "4 stars"), ("5", "5 stars")],
+        )),
     // The playlist, from anywhere.
     action(
         "playlist.toggle",
