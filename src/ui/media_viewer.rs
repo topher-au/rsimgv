@@ -625,6 +625,8 @@ mod imp {
         pub(super) watch_session: Cell<WatchSession>,
         /// The time spent watching each part of the video shown in this visit, as `WatchHistory::record_heat` takes it.
         pub(super) watch_heat: RefCell<Vec<f64>>,
+        /// The time watched at each part of the video shown that the history held before this visit.
+        pub(super) watch_heat_stored: RefCell<Vec<f64>>,
         /// When the in-app watch timer last added to the session.
         pub(super) watch_last_tick: Cell<Option<std::time::Instant>>,
         /// The in-app timer that counts the time the item shown is watched.
@@ -2434,6 +2436,7 @@ impl MediaViewer {
         });
         let lookup = |name: &str| values.get(name).cloned();
         let remember = imp.remember.get();
+        let heat = media.as_ref().map_or_else(Vec::new, |media| self.watch_heat_levels(media.duration() as f64 / MICROS));
         overlay.update(&Frame {
             values: &lookup,
             fraction: position_fraction,
@@ -2446,7 +2449,24 @@ impl MediaViewer {
             has_audio: media.as_ref().is_none_or(|media| media.has_audio()),
             since_change: imp.changed_at.get().map(|when| when.map(|when| when.elapsed())),
             countdown: self.slideshow_left().map(|(left, _)| left),
+            heat: &heat,
         });
+    }
+
+    /// How much each equal part of the video shown has been watched, from 0 to 255, counting this visit as well as the
+    /// history. A part counts as watched the most when it has been watched for as long as the most watched part, or three
+    /// times as long as its own length, if that is more, so a video watched once through is not all red.
+    fn watch_heat_levels(&self, duration_seconds: f64) -> Vec<u8> {
+        let imp = self.imp();
+        let stored = imp.watch_heat_stored.borrow();
+        let session = imp.watch_heat.borrow();
+        if (stored.is_empty() && session.is_empty()) || duration_seconds <= 0.0 {
+            return Vec::new();
+        }
+        let buckets = crate::storage::watch_history::HEAT_BUCKETS;
+        let total: Vec<f64> = (0..buckets).map(|index| stored.get(index).unwrap_or(&0.0) + session.get(index).unwrap_or(&0.0)).collect();
+        let scale = total.iter().copied().fold(0.0, f64::max).max(3.0 * duration_seconds / buckets as f64);
+        total.iter().map(|&seconds| if seconds > 0.0 { (seconds / scale * 255.0).ceil().clamp(1.0, 255.0) as u8 } else { 0 }).collect()
     }
 
     /// Notes that `trigger`'s change just happened, for the elements that come up after it.
@@ -2775,6 +2795,8 @@ impl MediaViewer {
         imp.watch_stored.set(stored);
         imp.watch_session.set(WatchSession::default());
         imp.watch_heat.take();
+        let stored_heat = imp.watch_hash.borrow().as_deref().and_then(|hash| WatchHistory::shared()?.heat(hash).ok()).unwrap_or_default();
+        imp.watch_heat_stored.replace(stored_heat);
         imp.watch_shown.set((u64::MAX, u64::MAX, false, u8::MAX));
         self.refresh_watch_stats();
     }
@@ -2932,6 +2954,7 @@ impl MediaViewer {
         if let Err(err) = history.record_heat(&hash, &heat) {
             eprintln!("rsimgv: could not save the parts of the video watched: {err}");
         }
+        imp.watch_heat_stored.replace(history.heat(&hash).unwrap_or_default());
         if let Ok(Some(entry)) = history.entry(&hash) {
             imp.watch_stored.set((entry.views, entry.watched_seconds));
         }
