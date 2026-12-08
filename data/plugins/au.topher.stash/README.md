@@ -17,6 +17,8 @@ rsimgv.
 | API key | empty | Saved as plain text in the plugin's `config.json`. |
 | API key environment variable | `STASH_API_KEY` | Read when no key is entered. |
 | Timeout (seconds) | 30 | How long to wait for the server. |
+| Sync ratings and play history | on | See below. |
+| Check the server every (seconds) | 30 | How often the item in the viewer is looked up again. 0 turns it off. |
 
 ## What is listed
 
@@ -43,6 +45,31 @@ not used for it. This works when Stash runs on this computer, or its library is 
 that sees the files under other paths, as in a container, is streamed from. Only the first file of a scene or image is
 looked for, and an image without an oshash is always read from the server.
 
+## Ratings and play history
+
+rsimgv keeps a rating, the time of each view and the time watched for every file it shows. With the Stash plugin on,
+these are kept in step with the scene on the server, for scenes opened from Stash and for files on this computer that
+the server also has. They are shown in the status bar and the overlay (`rating`, `views` and `watch-time`), and the
+rating is set with the **Rate Item** action, which has no default key.
+
+| In rsimgv | In Stash |
+| --- | --- |
+| Rating, one to five stars | Rating, which Stash keeps out of 100: a star is 20 |
+| Views, with the time of each | Play count and play history |
+| Time watched | Play duration |
+
+A file is matched to its scene by oshash. If the server has no scene with that hash, the scene with a file of the same
+size at the same path is taken. If several scenes share the hash, the one with the file's path is taken, and then the
+one with the file's MD5, which needs the whole file to be read. A file the plugin cannot tell apart is left alone.
+
+The two sides are compared when a file is opened, when it is watched or rated, and every few seconds while it is in the
+viewer. A change made on one side reaches the other. A play added on either side is on both, and a play taken away on
+one is taken away on the other. The time watched adds up what each side gained. If both sides gave a scene a different
+rating since they last agreed, the server's is kept. What they last agreed on is in `sync.json` beside the plugin's
+`config.json`.
+
+This needs a Stash version that has play history on scenes. Images have no rating or history kept in step.
+
 ## Properties
 
 The properties window of a scene or an image shows everything the server knows of it: its details, ratings and play
@@ -54,7 +81,7 @@ removed from the addresses shown. This needs the server to allow GraphQL introsp
 
 ## Limits
 
-- Read only: nothing in Stash is changed or deleted.
+- Files are never changed or deleted. The rating, plays and time watched of a scene are the only things written to Stash.
 - Videos not on this computer are played from the server directly. `ffmpeg` and `ffprobe` also read them there to
   make thumbnails, so a large folder makes many requests the first time.
 - **The API key is visible while videos are streamed.** `ffmpeg`, `ffprobe` and the player are given an address with the

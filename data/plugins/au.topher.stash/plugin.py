@@ -12,9 +12,11 @@ The tree under ``stash:///`` is::
 A file is named ``<title> [s12].mp4`` for scene 12, or ``<title> [i34].jpg`` for image 34. The id in the name is all
 that is needed to find the file again, so bookmarks and playlists keep working when a title changes.
 
-Everything is read only. Stash is asked through its GraphQL interface, and files are read over HTTP, unless the file
+The files are read only. Stash is asked through its GraphQL interface, and files are read over HTTP, unless the file
 Stash names is also on this computer with the same oshash, in which case it is read from the disk. A file's
-properties show everything the server says of it, which ``stash_details.py`` works out.
+properties show everything the server says of it, which ``stash_details.py`` works out. What is changed in Stash is the
+rating, the plays and the time watched of a scene, which ``stash_sync.py`` keeps in step with rsimgv's own history of the
+file, whether the file is read from Stash or is a copy on this computer.
 """
 
 import importlib
@@ -22,7 +24,6 @@ import io
 import json
 import os
 import re
-import struct
 import threading
 import time
 import urllib.error
@@ -32,9 +33,11 @@ from datetime import datetime
 
 import rsimgv
 import stash_details
+import stash_sync
 
 # rsimgv reloads only this file's module, so a changed helper is read again here.
 importlib.reload(stash_details)
+importlib.reload(stash_sync)
 
 SCHEME_ROOT = "stash:///"
 # Items asked for at a time while listing.
@@ -47,8 +50,6 @@ MAX_REMEMBERED = 50_000
 IN_MEMORY = 64 * 1024 * 1024
 # A forward seek this short is read through rather than asked for again.
 SKIP_AHEAD = 256 * 1024
-# How much of each end of a file its oshash covers.
-HASH_CHUNK = 64 * 1024
 
 VIDEO_EXTENSIONS = {
     ".3gp", ".avi", ".flv", ".m2ts", ".m4v", ".mkv", ".mov", ".mp4", ".mpeg", ".mpg", ".mts", ".ogv", ".ts",
@@ -229,21 +230,10 @@ def timestamp(text):
 
 
 def oshash(path, size):
-    """The oshash of the file at ``path``, which is ``size`` bytes long, worked out as Stash does: the size, plus every
-    little-endian 64-bit word of the first and last 64 KiB, wrapping at 64 bits. A shorter file is covered by as many
-    whole words as it has. ``None`` for a file too short to have one, or one that cannot be read in full."""
-    if size <= 8:
-        return None
-    chunk = min(size, HASH_CHUNK) // 8 * 8
-    total = size
+    """The oshash of the file at ``path``, which is ``size`` bytes long. ``None`` for a file too short to have one, or
+    one that cannot be read in full."""
     with open(path, "rb") as file:
-        for offset in (0, size - chunk):
-            file.seek(offset)
-            data = file.read(chunk)
-            if len(data) != chunk:
-                return None
-            total += sum(struct.unpack(f"<{chunk // 8}Q", data))
-    return total & 0xFFFFFFFFFFFFFFFF
+        return stash_sync.oshash_of(file, size)
 
 
 def file_entry(kind, item):
@@ -497,15 +487,38 @@ def read_config():
     return config
 
 
+def scene_of(where):
+    """``(kind, id)`` of the file a ``stash:///`` address names, or None for any other address."""
+    if not where.startswith(SCHEME_ROOT):
+        return None
+    try:
+        what, found = classify(where)
+    except FileNotFoundError:
+        return None
+    return found if what == "file" else None
+
+
 class Plugin:
     def __init__(self):
         self.filesystem = None
+        self.sync = None
 
     def activate(self, host):
-        self.filesystem = StashFilesystem(Server(read_config()))
+        config = read_config()
+        self.filesystem = StashFilesystem(Server(config))
+        state = os.path.join(os.path.dirname(rsimgv.host.config_path()), "sync.json")
+        self.sync = stash_sync.StashSync(self.filesystem.server, config, state, scene_of)
+        self.sync.start()
 
     def deactivate(self):
+        if self.sync is not None:
+            self.sync.stop()
+        self.sync = None
         self.filesystem = None
+
+    def on_event(self, name, data):
+        if self.sync is not None:
+            self.sync.on_event(name, data)
 
     def create_filesystem(self, scheme):
         return self.filesystem

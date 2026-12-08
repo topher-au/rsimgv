@@ -189,6 +189,7 @@ rsimgv.vfs.notify(uri, kind, to=None) # added, changed, removed, moved, unmounte
   <li><code>watch</code> and <code>unwatch</code> are called on the main thread and wait for any call in progress, so keep a filesystem that watches quick.</li>
   <li>A file with no local path is copied to <code>~/.cache/rsimgv/vfs</code>, which is kept to 2 GiB, for video playback, <code>ffmpeg</code>, <code>ffprobe</code> and scripts.</li>
   <li>Events and the action context name files by <code>uri</code>, with <code>path</code> set only for a local file.</li>
+  <li><code>history.changed</code> is sent when a file's rating or viewing history changes, in the viewer or by <code>history.set</code>. It names the file by <code>path</code> alone, as <code>history.get</code> takes it (a local path or a URI), and holds what <code>history.get</code> answers: <code>hash</code>, <code>rating</code>, <code>views</code>, <code>watched_seconds</code> and <code>plays</code>.</li>
 </ul>
 
 <h2>Plugins and the remote control</h2>

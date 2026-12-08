@@ -1,11 +1,13 @@
 api: 1
 id: au.topher.stash
 name: Stash
-version: 0.1.0
-description: Browse and play the scenes and images of a Stash server.
+version: 0.2.0
+description: Browse and play the scenes and images of a Stash server, and keep their ratings and play history in step with rsimgv.
 runtime: python
 entry: plugin.py
 startup: on-demand
+
+events: [viewer.opened, viewer.item_changed, viewer.closed, history.changed]
 
 contributes:
   filesystems:
@@ -37,3 +39,15 @@ contributes:
       default: 30
       min: 5
       max: 600
+    - key: sync
+      label: Sync ratings and play history
+      description: Keep the rating, the plays and the time watched of each scene in step with the server, for scenes opened from Stash and for files on this computer that the server also has.
+      kind: bool
+      default: true
+    - key: poll_seconds
+      label: Check the server every (seconds)
+      description: How often the server is asked about the item in the viewer, to pick up changes made there. 0 turns it off.
+      kind: int
+      default: 30
+      min: 0
+      max: 3600
