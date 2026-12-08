@@ -435,8 +435,26 @@ impl PlaylistPanel {
             }
         }
         let Some(row) = current.filter(|_| moved).and_then(|current| self.view_position(current)) else { return false };
-        self.view.scroll_to(row, None::<&gtk::ColumnViewColumn>, gtk::ListScrollFlags::NONE, None);
+        self.scroll_to_row(row);
         true
+    }
+
+    /// Scrolls the list to bring `row` into view. The view lays its rows out on the next frame after its model or the
+    /// current item changes, and a scroll asked for before that lands on rows that are not there yet, so it is asked for
+    /// on the frame after, when the row can be reached. A newer scroll of either kind replaces an older one.
+    fn scroll_to_row(&self, row: u32) {
+        let revision = self.scroll_revision.clone();
+        let this = revision.get() + 1;
+        revision.set(this);
+        let view = self.view.downgrade();
+        self.view.add_tick_callback(move |_, _| {
+            if revision.get() == this {
+                if let Some(view) = view.upgrade() {
+                    view.scroll_to(row, None::<&gtk::ColumnViewColumn>, gtk::ListScrollFlags::NONE, None);
+                }
+            }
+            glib::ControlFlow::Break
+        });
     }
 
     /// Where the item at playlist position `index` is in the view, or nothing if the search leaves it out.
