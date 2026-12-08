@@ -255,6 +255,14 @@ pub fn parse_options(text: &str) -> Vec<(String, String)> {
 /// The label of the filter that turns a rotated video upright, so it can be replaced on its own.
 const UPRIGHT_FILTER_LABEL: &str = "@rsimgv-upright";
 
+/// The label of the filter that makes the video's pixels square while the backdrop shader draws the picture.
+const SQUARE_FILTER_LABEL: &str = "@rsimgv-square";
+
+/// Stretches the picture by the sample aspect ratio, so its size is its shape. The backdrop shader fits the picture by the size
+/// of the frame, as the output is the whole area and libmpv's own fitting by the video's aspect is off, so it would draw
+/// a video with non-square pixels, or one the output aspect was set for, in the shape it was coded in.
+const SQUARE_FILTER: &str = "@rsimgv-square:lavfi=[scale=trunc(iw*sar/2)*2:ih,setsar=1]";
+
 /// The label of the filter that turns and mirrors the video as the user asked.
 const ORIENTATION_FILTER_LABEL: &str = "@rsimgv-orientation";
 
@@ -886,6 +894,8 @@ impl Player {
         if let Some((_, _, old)) = current.take() {
             let _ = self.command(&["change-list", "glsl-shaders", "remove", &old.to_string_lossy()]);
             let _ = std::fs::remove_file(old);
+            // Removing a label that is not in the chain does nothing.
+            let _ = self.command(&["vf", "remove", SQUARE_FILTER_LABEL]);
         }
         self.set_flag("keepaspect", backdrop.is_none());
         let Some(backdrop) = backdrop else { return };
@@ -898,6 +908,9 @@ impl Player {
             return;
         }
         let _ = self.command(&["change-list", "glsl-shaders", "append", &path.to_string_lossy()]);
+        if let Err(err) = self.command(&["vf", "add", SQUARE_FILTER]) {
+            eprintln!("rsimgv: mpv: could not add {SQUARE_FILTER_LABEL}: {err}");
+        }
         current.replace((backdrop, scale, path));
     }
 
