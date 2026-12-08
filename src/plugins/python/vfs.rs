@@ -207,6 +207,7 @@ fn metadata(file: &Bound<'_, PyAny>, name: Option<std::ffi::OsString>) -> PyResu
         group: field(file, "group")?,
         group_id: None,
         symlink_target: field(file, "symlink_target")?,
+        location: None,
     })
 }
 
