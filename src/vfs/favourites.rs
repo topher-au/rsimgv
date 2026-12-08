@@ -71,6 +71,7 @@ fn directory() -> Metadata {
 fn entry_of(file: &Location, mut metadata: Metadata) -> Metadata {
     metadata.display_name = file.name();
     metadata.name = entry_name(file);
+    metadata.location = Some(file.clone());
     metadata
 }
 

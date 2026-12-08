@@ -59,6 +59,7 @@ pub fn metadata_from_info(info: &gio::FileInfo) -> Metadata {
             .then(|| info.symlink_target())
             .flatten()
             .map(|target| target.to_string_lossy().into_owned()),
+        location: None,
     }
 }
 

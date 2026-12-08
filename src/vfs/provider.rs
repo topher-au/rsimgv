@@ -110,6 +110,8 @@ pub struct Metadata {
     pub group: Option<String>,
     pub group_id: Option<u32>,
     pub symlink_target: Option<String>,
+    /// Where the file really is, for a listing that shows files from elsewhere. `None` for a file in the folder itself.
+    pub location: Option<Location>,
 }
 
 impl Metadata {

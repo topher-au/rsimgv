@@ -617,7 +617,10 @@ async fn read_batches(store: &FileStore, dir: &Location, cancel: &gio::Cancellab
                     break;
                 }
                 let batch: Vec<FileEntry> =
-                    batch.iter().map(|metadata| FileEntry::new(dir.join(&metadata.name), metadata)).collect();
+                    batch
+                        .iter()
+                        .map(|metadata| FileEntry::new(metadata.location.clone().unwrap_or_else(|| dir.join(&metadata.name)), metadata))
+                        .collect();
                 store.append(&dir, &batch);
             }
         })
