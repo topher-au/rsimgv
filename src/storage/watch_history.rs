@@ -8,13 +8,16 @@
 //! The time kept is the time the file was actually watched, measured by the application: a video played at twice the
 //! normal speed adds half the time a normal-speed play of the same length would, and one played at half speed adds twice
 //! as much. It is not the video's playback position.
+//!
+//! For a video, the time is also kept for each of `HEAT_BUCKETS` equal parts of its length, so the parts watched the most
+//! can be shown as a heatmap.
 
 use std::path::Path;
 
 use crate::vfs::Location;
 use std::sync::{Mutex, MutexGuard, OnceLock};
 
-pub use super::media_index::WatchEntry;
+pub use super::media_index::{WatchEntry, HEAT_BUCKETS};
 
 use super::media_index::MediaIndex;
 
@@ -86,12 +89,25 @@ impl WatchHistory {
         self.lock().plays(hash)
     }
 
+    /// Adds to the time the video with content hash `hash` was watched at each part of its length: `seconds[i]` goes to
+    /// part `i` of `HEAT_BUCKETS` equal parts. The time is the time spent watching, as `record` counts it, so a part
+    /// played faster adds less than one played at normal speed.
+    pub fn record_heat(&self, hash: &str, seconds: &[f64]) -> rusqlite::Result<()> {
+        self.lock().record_heat(hash, seconds)
+    }
+
+    /// The time the video with content hash `hash` was watched at each of its `HEAT_BUCKETS` equal parts, in seconds, or
+    /// nothing if none is recorded. It is the data for a heatmap of the parts watched the most.
+    pub fn heat(&self, hash: &str) -> rusqlite::Result<Vec<f64>> {
+        self.lock().heat(hash)
+    }
+
     /// Replaces the history of the file with content hash `hash`, last seen at `path`, as a server's is copied here.
     pub fn replace(&self, hash: &str, path: &Location, views: u64, watched_seconds: f64, plays: &[i64]) -> rusqlite::Result<()> {
         self.lock().replace_watch(hash, path, views, watched_seconds, plays)
     }
 
-    /// Removes the whole history. Ratings are kept.
+    /// Removes the whole history, including the time watched at each part of a video. Ratings are kept.
     pub fn clear(&self) -> rusqlite::Result<()> {
         self.lock().clear_watch()
     }
@@ -190,6 +206,40 @@ mod tests {
         history.replace("abc", &location, 0, 0.0, &[]).unwrap();
         assert_eq!(history.entry("abc").unwrap(), None);
         assert!(history.plays("abc").unwrap().is_empty());
+    }
+
+    #[test]
+    fn time_watched_adds_up_for_each_part_of_a_video() {
+        let (history, path, _) = history();
+        assert!(history.heat("abc").unwrap().is_empty(), "a video never watched has no heat");
+        let mut first = vec![0.0; HEAT_BUCKETS];
+        first[0] = 2.0;
+        first[HEAT_BUCKETS - 1] = 1.5;
+        history.record_heat("abc", &first).unwrap();
+        // Shorter than a full set, and with times that are not above zero, which add nothing.
+        history.record_heat("abc", &[3.0, -1.0, 0.0, 0.25]).unwrap();
+        let heat = history.heat("abc").unwrap();
+        assert_eq!(heat.len(), HEAT_BUCKETS);
+        assert_eq!((heat[0], heat[1], heat[3], heat[HEAT_BUCKETS - 1]), (5.0, 0.0, 0.25, 1.5));
+        assert!(history.heat("other").unwrap().is_empty(), "each file keeps its own");
+        let _ = path;
+    }
+
+    #[test]
+    fn heat_is_cleared_with_the_history_and_follows_the_hash() {
+        let (history, path, _) = history();
+        let location = crate::vfs::Location::local(&path);
+        history.record("abc", &location, true, 10.0).unwrap();
+        history.record_heat("abc", &[1.0]).unwrap();
+        // The same content seen at another path is the same file.
+        history.record("abc", &crate::vfs::Location::local("/elsewhere/renamed.mp4"), false, 5.0).unwrap();
+        history.record_heat("abc", &[1.0]).unwrap();
+        assert_eq!(history.heat("abc").unwrap()[0], 2.0);
+        history.replace("abc", &location, 0, 0.0, &[]).unwrap();
+        assert!(history.heat("abc").unwrap().is_empty(), "a file with no history left has no heat");
+        history.record_heat("abc", &[1.0]).unwrap();
+        history.clear().unwrap();
+        assert!(history.heat("abc").unwrap().is_empty());
     }
 
     #[test]
