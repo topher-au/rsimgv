@@ -1110,6 +1110,9 @@ impl MpvStream {
                 self.update_frame_size();
             }
             Event::PlaybackRestart => {
+                // The output is configured for this file by now. A reconfiguration that came before the file counted as
+                // loaded was skipped, and the size read at the load can be the previous video's, so it is read again.
+                self.update_frame_size();
                 // The frames before it were from before the seek.
                 imp.backdrop_stale.set(true);
                 if imp.seeking.replace(false) {
