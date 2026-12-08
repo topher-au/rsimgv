@@ -464,7 +464,7 @@ impl PlaylistPanel {
             }
             frames.set(frames.get() + 1);
             if let Some(view) = view.upgrade() {
-                view.scroll_to(row, None::<&gtk::ColumnViewColumn>, gtk::ListScrollFlags::NONE, None);
+                reveal_row(&view, row);
             }
             if frames.get() < FRAMES {
                 return glib::ControlFlow::Continue;
@@ -496,6 +496,25 @@ impl PlaylistPanel {
 }
 
 /// The number cell's text: the item's place, or the marker for the one shown.
+/// Scrolls `view` just far enough to show `row`: to the row at the top edge if it is above the visible rows, to the row at
+/// the bottom edge if it is below them, and not at all if it is already shown. The rows are taken to be of equal height.
+fn reveal_row(view: &gtk::ColumnView, row: u32) {
+    let Some(adjustment) = view.vadjustment() else { return };
+    let count = view.model().map_or(0, |model| model.n_items());
+    if count == 0 {
+        return;
+    }
+    let height = (adjustment.upper() - adjustment.lower()) / f64::from(count);
+    let top = adjustment.lower() + height * f64::from(row);
+    let bottom = top + height;
+    let (value, page) = (adjustment.value(), adjustment.page_size());
+    if top < value {
+        adjustment.set_value(top);
+    } else if bottom > value + page {
+        adjustment.set_value(bottom - page);
+    }
+}
+
 /// Gives the row that `list_item` is in the `current-item` class while `current` is set, so the current item can be styled.
 /// A row not in the view yet is left alone, as GTK's only reference to it is still floating: a wrapper around it would take
 /// that reference and free the row when dropped. Such a row is marked when it is mapped.
