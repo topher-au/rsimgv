@@ -1973,9 +1973,10 @@ impl Window {
         self.refresh_favourites();
     }
 
-    /// Shows again which items are favourites, on the browse items of every window.
-    fn refresh_favourites(&self) {
+    /// Shows again which items are favourites, on the browse items and the viewer's button of every window.
+    pub fn refresh_favourites(&self) {
         for window in self.app_windows() {
+            window.imp().viewer.refresh_favourite();
             for page in window.imp().tab_view.pages().iter::<adw::TabPage>().flatten() {
                 if let Ok(browse) = page.child().downcast::<BrowseView>() {
                     browse.refresh_favourites();

@@ -1439,7 +1439,7 @@ impl MediaViewer {
     }
 
     /// Shows on the favourite button whether the item shown is a favourite.
-    fn refresh_favourite(&self) {
+    pub fn refresh_favourite(&self) {
         let favourite = self.shown_path().is_some_and(|path| is_favourite(&path));
         self.imp().controls.set_favourite(favourite);
     }

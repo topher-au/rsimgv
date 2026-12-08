@@ -336,7 +336,7 @@ def get_thumbnails(args):
 
 
 @tool("get_file_info", "Get file information",
-      "Size, type and media details (dimensions, duration, codec) for files. media_pending means the file has "
+      "Size, type, whether it is a favourite and media details (dimensions, duration, codec) for files. media_pending means the file has "
       "been queued: ask again shortly.",
       {"paths": {"type": "array", "items": _STR, "minItems": 1, "maxItems": MAX_METADATA_PATHS}},
       ["paths"], read_only=True)
@@ -350,6 +350,25 @@ def get_file_info(args):
       read_only=True)
 def get_file_state(args):
     return host_call("files.state", {"path": _string(args, "path")})
+
+
+@tool("list_favourites", "List favourites",
+      "The files marked as favourites, which show a red heart in the browse view. Also available as the "
+      "favourites:/// folder.", read_only=True)
+def list_favourites(args):
+    return host_call("favourites.list")
+
+
+@tool("set_favourite", "Set favourites",
+      "Make files favourites, or take them back. Leave favourite out to toggle each file.",
+      {"paths": {"type": "array", "items": _STR, "minItems": 1, "maxItems": MAX_METADATA_PATHS},
+       "favourite": {"type": "boolean"}},
+      ["paths"], idempotent=True)
+def set_favourite(args):
+    params = {"paths": _paths(args, MAX_METADATA_PATHS)}
+    if "favourite" in args:
+        params["favourite"] = bool(args["favourite"])
+    return host_call("favourites.set", params)
 
 
 # Browse and select ----------------------------------------------------------------

@@ -104,6 +104,14 @@ print(call("view.info"))</code></pre>
   <dt><code>bookmarks.list</code></dt><dd>Returns <code>bookmarks</code>, each with a <code>name</code> and a <code>path</code>.</dd>
 </dl>
 
+<h2 id="favourites">Favourites</h2>
+<dl>
+  <dt><code>favourites.list</code></dt><dd>Returns <code>total</code> and <code>paths</code>, every favourite in the order they were made.</dd>
+  <dt><code>favourites.get</code> <code>{"paths"}</code></dt><dd>Returns <code>favourites</code>, one <code>{"path", "favourite"}</code> per path in the order given.</dd>
+  <dt><code>favourites.set</code> <code>{"path" or "paths", "favourite"?}</code></dt><dd>Makes each file a favourite when <code>favourite</code> is true, takes it back when false, and toggles it when left out. Gives the state afterwards in <code>favourites</code>. The <code>item.toggle-favourite</code> action does the same for the item in front of the user.</dd>
+</dl>
+<p><code>metadata.get</code> and <code>view.info</code> report <code>favourite</code> too, and the <code>favourites:///</code> folder lists every favourite.</p>
+
 <h2>The viewer</h2>
 <dl>
   <dt><code>view.info</code></dt><dd>Describes the item the viewer shows: <code>directory</code>, <code>filename</code>, <code>mime_type</code>, <code>width</code> and <code>height</code> in pixels, and for videos <code>position</code> and <code>duration</code> in seconds, <code>fps</code> and <code>speed</code>. The playback values are null for a picture, and duration, fps and speed are null when a video does not report them yet.</dd>

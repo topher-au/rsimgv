@@ -4,7 +4,7 @@ What the MCP Server plugin exposes and what it leaves out, and why.
 
 ## Implementation status
 
-Everything below is implemented in `plugin.py` (38 tools, 16 of them read-only), on top of the host changes
+Everything below is implemented in `plugin.py` (40 tools, 17 of them read-only), on top of the host changes
 under "Host gaps". Differences from the first draft of this list:
 
 - `slideshow` only has `toggle` and `toggle_shuffle`: the host cannot say whether a slideshow is running, so
@@ -78,7 +78,7 @@ R = read-only, W = changes state, D = destructive.
 | `view_info` | none | the `view.info` object | Detail on the viewed item. Kept for when `get_status` is more than needed. | R |
 | `view_screenshot` | `format?: png\|jpeg` (default png), `quality?: 1-100` (default 85), `max_size?: int` (longest side, never enlarges), `crop?: {x,y,width,height}` (fractions 0-1 of the full picture, applied before `max_size`), `info?: bool` | image block + `{format,width,height,source_width,source_height,info?}` text, where `info` is the `view_info` result when `info` is true | See what the viewer shows, or zoom on a region. **Implemented** (host does the work). | R |
 | `get_thumbnails` | `paths: string[]` (max 12), `max_size?: int` (default 256, max 2048), `format?`, `quality?` | text `{images:[{path,size,width,height,format}], missing:[path]}` followed by one image block per found file, in that order | Let a model look at a folder without opening each file. Size is the largest cached thumbnail not above `max_size`. **Implemented.** | R |
-| `get_file_info` (was `file_metadata`) | `paths: string[]` (max 50) | `{files:[{path,name,is_dir,size,modified,mime_type,media,media_pending}]}` | Size, type, dimensions, codec. `media_pending` means "ask again shortly". | R |
+| `get_file_info` (was `file_metadata`) | `paths: string[]` (max 50) | `{files:[{path,name,is_dir,size,modified,mime_type,media,media_pending,favourite}]}` | Size, type, dimensions, codec. `media_pending` means "ask again shortly". | R |
 | `get_file_state` | `path` | `{path, hash, values}` | Saved per-file state such as the resume position. | R |
 
 ### Browse and select
@@ -93,6 +93,13 @@ R = read-only, W = changes state, D = destructive.
 | `select_file` | `file?` (name or path) or `index?` (negative from end) | `{selected, index}` | Move the selection; opens nothing. | W |
 | `open_item` | none | `{filename}` | Show the selected picture or video in the viewer. Wrap `win.toggle-viewer`. | W |
 | `close_viewer` | none | `{}` | Return to the browse view. Wrap `view.close`. | W |
+
+### Favourites
+
+| Tool | Args | Returns | Purpose | |
+| --- | --- | --- | --- | --- |
+| `list_favourites` | none | `{total, paths}` | Every favourite, in the order they were made. The `favourites:///` folder lists them too. | R |
+| `set_favourite` | `paths: string[]` (max 50), `favourite?: bool` | `{favourites:[{path,favourite}]}` | Make files favourites, or take them back; with no `favourite` each is toggled. | W |
 
 ### Tabs and bookmarks
 

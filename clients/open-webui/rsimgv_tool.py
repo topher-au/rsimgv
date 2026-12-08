@@ -3,7 +3,7 @@ title: rsimgv
 author: Topher Sheridan
 version: 0.2.0
 license: GPL-3.0-or-later
-description: Drive a running rsimgv over its HTTP IPC: browse folders and files, open and play media, manage tabs, bookmarks, messages, file state and the playlist, read and change application and plugin settings, fetch thumbnails and metadata, and describe pictures and video frames with a captioning model.
+description: Drive a running rsimgv over its HTTP IPC: browse folders and files, open and play media, manage tabs, bookmarks, favourites, messages, file state and the playlist, read and change application and plugin settings, fetch thumbnails and metadata, and describe pictures and video frames with a captioning model.
 requirements: aiohttp, pillow
 """
 
@@ -509,6 +509,24 @@ class Tools:
         """
         await self._call("bookmarks.remove", path=path)
         return f"Removed the bookmark for {path}."
+
+    async def list_favourites(self) -> str:
+        """
+        List the files marked as favourites, which show a red heart in rsimgv's browse view. They are also listed in the
+        favourites:/// folder.
+        """
+        return _dump((await self._call("favourites.list"))["paths"])
+
+    async def set_favourite(self, paths: list[str], favourite: bool | None = None) -> str:
+        """
+        Make files favourites, or take them back from the favourites.
+
+        :param paths: The absolute paths of the files.
+        :param favourite: True to make them favourites, false to take them back, or leave it out to toggle each one.
+        """
+        params = {"paths": paths, **({"favourite": favourite} if favourite is not None else {})}
+        result = await self._call("favourites.set", **params)
+        return _dump(result["favourites"])
 
     # Viewer
 

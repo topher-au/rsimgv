@@ -42,14 +42,14 @@ Open WebUI calls the server from its backend, so the model needs no access to yo
 
 ## Tools
 
-38 tools, each with MCP annotations (`readOnlyHint`, `destructiveHint`, ...); `TOOLS.md` lists them with their
+40 tools, each with MCP annotations (`readOnlyHint`, `destructiveHint`, ...); `TOOLS.md` lists them with their
 arguments, and what is deliberately left out.
 
 - **Look:** `get_status` (start here), `view_info`, `view_screenshot` and `get_thumbnails` (images; `format`
-  png or jpeg, `quality`, `max_size`, and for screenshots a fractional `crop` and `info` to include `view_info`'s result), `get_file_info`, `get_file_state`, `get_playlist`, `get_marked_files`. `view_info` reports
+  png or jpeg, `quality`, `max_size`, and for screenshots a fractional `crop` and `info` to include `view_info`'s result), `get_file_info`, `get_file_state`, `list_favourites`, `get_playlist`, `get_marked_files`. `view_info` reports
   state too: playing, volume, mute, repeat, slideshow, rotation, zoom and fit.
 - **Browse:** `list_files` (paged, filterable), `search_files` (the search bar's query language), `open_folder`, `navigate`, `step_folder`, `select_file`,
-  `open_item`, `close_viewer`, tabs and bookmarks.
+  `open_item`, `close_viewer`, tabs, bookmarks and favourites (`set_favourite`).
 - **Viewer:** `viewer_navigate`, `image_view`, `transform_view`, `video_playback`, `video_view`, `slideshow`,
   `playlist_control`, `playlist_toggle_item`.
 - **Everything else:** `list_actions` finds an action by text and `run_action` runs it. Actions that open

@@ -68,6 +68,12 @@ def fake_answer(request: dict) -> dict:
         if params.get("index") == 9 or params.get("id") == 9:
             return error("no_such_tab", "no tab at index 9")
         return result({})
+    if method == "favourites.list":
+        return result({"total": 1, "paths": ["/a/x.jpg"]})
+    if method in ("favourites.get", "favourites.set"):
+        paths = params.get("paths") or [params["path"]]
+        flag = params.get("favourite", True)
+        return result({"favourites": [{"path": path, "favourite": flag} for path in paths]})
     if method == "bookmarks.list":
         return result({"bookmarks": [{"name": "Trip", "path": "/a"}]})
     if method in ("bookmarks.add", "bookmarks.remove"):
@@ -268,6 +274,11 @@ class TransportTests(unittest.TestCase):
         client.bookmarks.add("/a", "Trip")
         client.bookmarks.add("/a")
         client.bookmarks.remove("/a")
+        self.assertEqual(client.favourites.list(), ["/a/x.jpg"])
+        self.assertTrue(client.favourites.contains("/a/x.jpg"))
+        client.favourites.add("/a/x.jpg")
+        client.favourites.remove("/a/x.jpg")
+        self.assertTrue(client.favourites.toggle("/a/x.jpg"))
 
         self.assertEqual(client.files.list()["x.jpg"].size, 3)
         self.assertEqual(client.files.select(Path("/a/x.jpg")), "x.jpg")

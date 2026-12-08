@@ -57,7 +57,7 @@
 //!                   as fractions (0 to 1) of the full picture, made before max_size. width and height are those of
 //!                   the result and source_width and source_height those of the picture before cropping.
 //!   view.info       {}                       -> {"directory", "filename", "position", "duration", "width", "height",
-//!                                                "fps", "speed", "mime_type", "playing", "volume", "muted", "repeat",
+//!                                                "fps", "speed", "mime_type", "favourite", "playing", "volume", "muted", "repeat",
 //!                                                "slideshow", "rotation", "mirrored", "zoom", "fit", "scale"}
 //!                   The item the viewer shows, at its own size in pixels. position and duration are in seconds,
 //!                   fps is frames per second, and speed is a multiple of normal. The playback values are null for
@@ -80,12 +80,17 @@
 //!                   which the window makes when it shows the file. The thumbnails are read from the disk cache,
 //!                   so none are given while the thumbnail cache is turned off.
 //!   metadata.get {"paths"}                   -> {"metadata": [{"path", "name", "is_dir", "size", "modified", "mime_type",
-//!                                                "media", "media_pending"}, ...]}
+//!                                                "media", "media_pending", "favourite"}, ...]}
 //!                   Each file's metadata, in the order of paths. size is in bytes for a file, and modified is in seconds
 //!                   since the Unix epoch. media holds a picture's or video's width, height, duration (seconds), frame_rate,
 //!                   codec, audio_codec and bit_rate, from what the app has read of it; it is null for a
 //!                   folder or other file. A picture or video not read yet is queued, so media is null and media_pending is
 //!                   true until a later request finds it. A path that does not exist gives {"path", "error": "no_such_file"}.
+//!   favourites.list {}                       -> {"total", "paths": [...]}   every favourite, in the order they were made
+//!   favourites.get  {"paths"}                -> {"favourites": [{"path", "favourite"}, ...]}   in the order of paths
+//!   favourites.set  {"path" or "paths", "favourite"?} -> {"favourites": [{"path", "favourite"}, ...]}
+//!                   Makes each file a favourite (true) or takes it back (false); with no favourite, each is toggled.
+//!                   A file in the favourites: folder is the favourite it stands for. The answer is the state afterwards.
 //!   files.state     {"path"}                 -> {"path", "hash", "values"}
 //!                   The state saved for a file, such as where a video was left, by the file's content hash. values holds
 //!                   the keys as saved. A file with no state yet gives {}.
@@ -117,6 +122,7 @@ use crate::fs::metadata::{MediaInfo, MediaMetadata};
 use crate::fs::thumbnail;
 use crate::settings::{app_settings, Settings};
 use crate::storage::bookmarks;
+use crate::storage::favourites::{is_favourite, Favourites};
 use crate::storage::file_settings::FileSettings;
 use crate::services::image_encode::{self, Options};
 use crate::services::ipc::Error;
@@ -235,6 +241,7 @@ pub fn handle(window: &Window, method: &str, params: &Value) -> Result<Value, Er
                 "fps": playback.and_then(|playback| playback.fps),
                 "speed": playback.and_then(|playback| playback.speed),
                 "mime_type": mime_type(&item.path),
+                "favourite": is_favourite(&item.path),
                 "playing": item.state.playing,
                 "volume": item.state.volume,
                 "muted": item.state.muted,
@@ -315,6 +322,45 @@ pub fn handle(window: &Window, method: &str, params: &Value) -> Result<Value, Er
         "metadata.get" => {
             let metadata: Vec<Value> = path_list_param(params)?.into_iter().map(file_metadata).collect();
             Ok(json!({"metadata": metadata}))
+        }
+        "favourites.list" => {
+            let favourites = favourites_store()?;
+            let paths: Vec<String> = favourites
+                .all()
+                .map_err(|err| Error::new("file_error", format!("could not read the favourites: {err}")))?
+                .iter()
+                .map(Location::to_stored)
+                .collect();
+            Ok(json!({"total": paths.len(), "paths": paths}))
+        }
+        "favourites.get" => {
+            let favourites: Vec<Value> = path_list_param(params)?
+                .into_iter()
+                .map(|path| json!({"path": path, "favourite": is_favourite(&location(path))}))
+                .collect();
+            Ok(json!({"favourites": favourites}))
+        }
+        "favourites.set" => {
+            let paths = match params.get("paths") {
+                Some(_) => path_list_param(params)?,
+                None => vec![text_param(params, "path")?],
+            };
+            let wanted = optional_bool(params, "favourite")?;
+            let store = favourites_store()?;
+            let mut result = Vec::new();
+            for path in paths {
+                let file = location(path);
+                let favourite = match wanted {
+                    Some(favourite) => favourite,
+                    None => !store.contains(&file).unwrap_or(false),
+                };
+                store
+                    .set(&file, favourite)
+                    .map_err(|err| Error::new("file_error", format!("could not save the favourite {path}: {err}")))?;
+                result.push(json!({"path": path, "favourite": favourite}));
+            }
+            window.refresh_favourites();
+            Ok(json!({"favourites": result}))
         }
         "files.state" | "files.state.get" => {
             let path = text_param(params, "path")?;
@@ -733,6 +779,7 @@ fn file_metadata(path: &str) -> Value {
         "mime_type": mime,
         "media": null,
         "media_pending": false,
+        "favourite": is_favourite(&file),
     });
     let picture_or_video = mime.as_deref().is_some_and(|mime| mime.starts_with("image/") || mime.starts_with("video/"));
     if !is_dir && picture_or_video {
@@ -760,6 +807,11 @@ fn media_json(media: &MediaMetadata) -> Value {
         "audio_codec": media.audio_codec,
         "bit_rate": media.bit_rate,
     })
+}
+
+/// The favourites, or an error if their database cannot be opened.
+fn favourites_store() -> Result<&'static Favourites, Error> {
+    Favourites::shared().ok_or_else(|| Error::new("file_error", "the favourites are unavailable"))
 }
 
 /// The state saved for the file at `path`. Reading it hashes the file, so it follows the file by content.

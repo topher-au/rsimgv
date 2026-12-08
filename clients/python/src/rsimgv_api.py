@@ -26,6 +26,8 @@ The application settings, the metadata of files, and the state kept for each fil
     print(metadata.media.width, metadata.media.height)
     client.metadata.get("a.jpg", "b.mp4")     # one entry per path, in the order asked
 
+    client.favourites.add("/home/me/Videos/clip.mp4")      # a red heart in the browse view
+    print(client.favourites.list())
     state = client.state.get("/home/me/Videos/clip.mp4")
     print(state.values["position"])           # where the video was left
     client.state.update("/home/me/Videos/clip.mp4", position=93.5, speed=1.25)
@@ -446,6 +448,37 @@ class BookmarksNamespace:
         self._client.call("bookmarks.remove", path=os.fspath(path))
 
 
+class FavouritesNamespace:
+    """The files marked as favourites, which show a red heart in the browse view and are listed in the Favourites place."""
+
+    def __init__(self, client: "Client") -> None:
+        self._client = client
+
+    def list(self) -> list[str]:
+        """The paths of the favourites, in the order they were made."""
+        return list(self._client.call("favourites.list")["paths"])
+
+    def contains(self, path: str | os.PathLike[str]) -> bool:
+        """Whether the file at ``path`` is a favourite."""
+        return self._set_or_get("favourites.get", path)
+
+    def add(self, path: str | os.PathLike[str]) -> None:
+        """Makes the file at ``path`` a favourite."""
+        self._client.call("favourites.set", path=os.fspath(path), favourite=True)
+
+    def remove(self, path: str | os.PathLike[str]) -> None:
+        """Takes the file at ``path`` back from the favourites."""
+        self._client.call("favourites.set", path=os.fspath(path), favourite=False)
+
+    def toggle(self, path: str | os.PathLike[str]) -> bool:
+        """Makes the file at ``path`` a favourite, or takes it back, and returns whether it is one now."""
+        return self._set_or_get("favourites.set", path)
+
+    def _set_or_get(self, method: str, path: str | os.PathLike[str]) -> bool:
+        params = {"paths": [os.fspath(path)]} if method == "favourites.get" else {"path": os.fspath(path)}
+        return bool(self._client.call(method, **params)["favourites"][0]["favourite"])
+
+
 class NavigateNamespace:
     """Moving the window between folders."""
 
@@ -851,6 +884,7 @@ class Client:
         self.action = ActionNamespace(self)
         self.tabs = TabsNamespace(self)
         self.bookmarks = BookmarksNamespace(self)
+        self.favourites = FavouritesNamespace(self)
         self._action_infos: dict[str, ActionInfo] | None = None
         self.navigate = NavigateNamespace(self)
         self.files = FilesNamespace(self)
@@ -1008,6 +1042,7 @@ __all__ = [
     "ActionNamespace",
     "ActionNotRun",
     "BookmarksNamespace",
+    "FavouritesNamespace",
     "Client",
     "ConnectionFailed",
     "FileInfo",
