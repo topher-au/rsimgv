@@ -409,7 +409,9 @@ fn heart_of(cell: &gtk::Box) -> Option<gtk::Image> {
 /// Shows the heart on `cell` if `entry` is a favourite. A folder is never one.
 fn update_favourite(cell: &gtk::Box, entry: &FileEntry) {
     let Some(heart) = heart_of(cell) else { return };
-    heart.set_visible(!entry.is_dir() && is_favourite(entry.location()));
+    // Everything in the favourites folder is one, so it need not be looked up.
+    let favourite = entry.location().scheme() == crate::vfs::FAVOURITES_SCHEME || is_favourite(entry.location());
+    heart.set_visible(!entry.is_dir() && favourite);
 }
 
 /// The picture in a cell's visual part, where an embedded video preview is shown.

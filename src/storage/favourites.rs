@@ -4,7 +4,7 @@
 use std::path::Path;
 use std::sync::{Mutex, MutexGuard, OnceLock};
 
-use crate::vfs::Location;
+use crate::vfs::{favourite_target as target, Location};
 
 use super::media_index::MediaIndex;
 
@@ -37,14 +37,20 @@ impl Favourites {
         self.index.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    /// Whether the file at `path` is a favourite.
+    /// Whether the file at `path` is a favourite. A file in the favourites folder is the favourite it stands for.
     pub fn contains(&self, path: &Location) -> rusqlite::Result<bool> {
-        self.lock().is_favourite(path)
+        self.lock().is_favourite(&target(path))
     }
 
-    /// Makes the file at `path` a favourite, or takes it back.
+    /// Makes the file at `path` a favourite, or takes it back. A file in the favourites folder is the favourite it
+    /// stands for.
     pub fn set(&self, path: &Location, favourite: bool) -> rusqlite::Result<()> {
-        self.lock().set_favourite(path, favourite)
+        self.lock().set_favourite(&target(path), favourite)
+    }
+
+    /// Every favourite, in the order they were made.
+    pub fn all(&self) -> rusqlite::Result<Vec<Location>> {
+        self.lock().favourites()
     }
 }
 
@@ -67,6 +73,7 @@ mod tests {
         favourites.set(&path, true).unwrap();
         favourites.set(&path, true).unwrap();
         assert!(favourites.contains(&path).unwrap());
+        assert_eq!(favourites.all().unwrap(), [path.clone()]);
         favourites.set(&path, false).unwrap();
         assert!(!favourites.contains(&path).unwrap());
         let _ = std::fs::remove_dir_all(&dir);

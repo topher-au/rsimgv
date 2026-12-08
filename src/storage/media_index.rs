@@ -494,6 +494,13 @@ impl MediaIndex {
         self.connection.query_row("SELECT EXISTS (SELECT 1 FROM favourite WHERE path = ?1)", params![path.key_bytes()], |row| row.get(0))
     }
 
+    /// Every favourite, in the order they were made.
+    pub fn favourites(&self) -> rusqlite::Result<Vec<Location>> {
+        let mut statement = self.connection.prepare("SELECT path FROM favourite ORDER BY rowid")?;
+        let rows = statement.query_map([], |row| row.get::<_, Vec<u8>>(0))?;
+        rows.map(|row| row.map(|bytes| Location::from_key_bytes(&bytes))).collect()
+    }
+
     /// Makes the file at `path` a favourite, or takes it back.
     pub fn set_favourite(&self, path: &Location, favourite: bool) -> rusqlite::Result<()> {
         let key = path.key_bytes();

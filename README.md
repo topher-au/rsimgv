@@ -67,6 +67,8 @@ script, or drive from another program.
 
 - A playlist from any folder, kept between runs, with shuffle and saved orders. It loads and saves M3U, M3U8,
   PLS and XSPF, and it can be detached into its own window.
+- Favourites: <kbd>H</kbd> (or the heart button in the video controls) marks the item under the cursor or being viewed.
+  Favourites show a red heart in the browse view, and the Favourites place in the sidebar lists them all.
 - Scripts: shell commands run on the item under the cursor or the one being viewed.
 - Over 150 actions with keybindings in seven contexts, shown by <kbd>F1</kbd> and editable in the preferences.
 

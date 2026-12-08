@@ -5,6 +5,7 @@
 //! on a worker thread. The functions in `blocking` are for code already on a worker thread.
 
 mod cache;
+mod favourites;
 mod gvfs;
 mod gio_info;
 mod local;
@@ -19,6 +20,7 @@ use std::sync::{Arc, LazyLock, RwLock};
 
 use gtk::gio;
 
+pub use favourites::{target as favourite_target, FavouritesProvider, FAVOURITES_SCHEME};
 pub use gvfs::mount;
 pub use local::LocalProvider;
 pub use location::{Location, LOCAL_SCHEME};
@@ -56,6 +58,8 @@ struct Registry {
 static REGISTRY: LazyLock<RwLock<Registry>> = LazyLock::new(|| {
     let mut registry = Registry::default();
     registry.providers.insert(LOCAL_SCHEME.to_owned(), Arc::new(LocalProvider));
+    registry.providers.insert(FAVOURITES_SCHEME.to_owned(), Arc::new(FavouritesProvider));
+    registry.mounts.push(favourites::mount());
     let gvfs: Arc<dyn Provider> = Arc::new(gvfs::GioProvider);
     for scheme in gvfs::schemes() {
         registry.providers.insert(scheme, gvfs.clone());
@@ -107,7 +111,7 @@ pub fn mounts() -> Vec<Mount> {
 /// The schemes that are the app's own or the system's, which a plugin cannot provide.
 pub fn built_in_schemes() -> Vec<String> {
     let mut schemes = gvfs::schemes();
-    schemes.extend(["file", "http", "https", "resource"].map(String::from));
+    schemes.extend(["file", "http", "https", "resource", FAVOURITES_SCHEME].map(String::from));
     schemes
 }
 
