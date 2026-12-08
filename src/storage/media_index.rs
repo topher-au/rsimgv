@@ -566,6 +566,19 @@ impl MediaIndex {
         Ok(())
     }
 
+    /// Removes the viewing history of the files with content hashes `hashes`, including the time watched at each part of a
+    /// video. Their ratings are kept.
+    pub fn forget_watch(&mut self, hashes: &[String]) -> rusqlite::Result<()> {
+        let transaction = self.connection.transaction()?;
+        for table in ["watch", "play", "heat"] {
+            let mut statement = transaction.prepare(&format!("DELETE FROM {table} WHERE hash = ?1"))?;
+            for hash in hashes {
+                statement.execute(params![hash])?;
+            }
+        }
+        transaction.commit()
+    }
+
     /// The frame set as the video's thumbnail, if one is set.
     pub fn thumbnail_frame(&self, path: &Location) -> rusqlite::Result<Option<i64>> {
         self.connection

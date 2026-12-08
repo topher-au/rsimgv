@@ -151,3 +151,40 @@ scale trough fill {
 .favourite-button:checked {
   color: #e01b24;
 }
+
+// The position slider in the video controls: a thicker trough, so the watch heat painted on it can be seen, with the knob
+// drawn as a caret above and a caret below it rather than a disc over it.
+scale.position-scale.horizontal {
+  min-height: 30px;
+
+  trough {
+    min-height: 14px;
+    border-radius: 7px;
+  }
+
+  slider {
+    min-width: 16px;
+    min-height: 30px;
+    margin: 0;
+    padding: 0;
+    border: none;
+    outline: none;
+    box-shadow: none;
+    border-radius: 0;
+    background-color: transparent;
+    background-image:
+      linear-gradient(to bottom left, #fff 50%, transparent 50%),
+      linear-gradient(to bottom right, #fff 50%, transparent 50%),
+      linear-gradient(to top left, #fff 50%, transparent 50%),
+      linear-gradient(to top right, #fff 50%, transparent 50%);
+    background-size: 50% 8px;
+    background-repeat: no-repeat;
+    background-position: left top, right top, left bottom, right bottom;
+
+    &:hover,
+    &:active {
+      background-color: transparent;
+      box-shadow: none;
+    }
+  }
+}

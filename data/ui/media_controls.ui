@@ -60,6 +60,7 @@
             <property name="hexpand">true</property>
             <property name="width-request">220</property>
             <property name="valign">center</property>
+            <style><class name="position-scale"/></style>
           </object>
         </child>
         <child>

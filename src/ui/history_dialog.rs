@@ -82,11 +82,9 @@ pub fn present(parent: &Window, history: &'static WatchHistory, settings: Option
     });
     let filtered = gtk::FilterListModel::new(Some(store.clone()), Some(filter.clone()));
     let sorted = gtk::SortListModel::new(Some(filtered), None::<gtk::Sorter>);
-    let selection = gtk::SingleSelection::new(Some(sorted.clone()));
-    // Nothing is selected until a row is clicked, and the detail then shows that row.
-    selection.set_autoselect(false);
-    selection.set_can_unselect(true);
-    selection.set_selected(gtk::INVALID_LIST_POSITION);
+    // Nothing is selected until a row is clicked. One selected row has its history shown in detail, and any number can be
+    // forgotten together.
+    let selection = gtk::MultiSelection::new(Some(sorted.clone()));
     let view = gtk::ColumnView::new(Some(selection.clone()));
     // The view sorts by the column headings, so its sorter is what sorts the rows. An entry is newest first until a
     // heading is clicked, as the history comes in that order.
@@ -140,6 +138,10 @@ pub fn present(parent: &Window, history: &'static WatchHistory, settings: Option
     clear.set_tooltip_text(Some("Clear Viewing History"));
     clear.set_sensitive(!entries.is_empty());
     clear.add_css_class("flat");
+    let forget = gtk::Button::from_icon_name("edit-delete-symbolic");
+    forget.set_tooltip_text(Some("Reset the History of the Selected Files"));
+    forget.set_sensitive(false);
+    forget.add_css_class("flat");
     let search_button = gtk::ToggleButton::new();
     search_button.set_icon_name("system-search-symbolic");
     search_button.set_tooltip_text(Some("Search (Ctrl+F)"));
@@ -147,6 +149,7 @@ pub fn present(parent: &Window, history: &'static WatchHistory, settings: Option
     let header = adw::HeaderBar::new();
     header.set_title_widget(Some(&adw::WindowTitle::new("Viewing History", "")));
     header.pack_start(&clear);
+    header.pack_start(&forget);
     header.pack_end(&search_button);
 
     let search_entry = gtk::SearchEntry::new();
@@ -172,10 +175,51 @@ pub fn present(parent: &Window, history: &'static WatchHistory, settings: Option
     let dialog = adw::Dialog::builder().content_width(680).content_height(560).child(&toolbar).build();
     // A click selects a row and shows its history; activating it, with a double-click or Enter, opens the file.
     selection.connect_selection_changed({
-        let (by_hash, detail) = (by_hash.clone(), detail.clone());
+        let (by_hash, detail, forget) = (by_hash.clone(), detail.clone(), forget.clone());
         move |selection, _, _| {
-            let entry = selection.selected_item().and_then(|object| entry_for(&by_hash, &object).cloned());
-            detail.show(entry.as_ref(), history);
+            let hashes = selected_hashes(selection);
+            forget.set_sensitive(!hashes.is_empty());
+            let entry = if let [hash] = hashes.as_slice() { by_hash.get(hash) } else { None };
+            detail.show(entry, history);
+        }
+    });
+    forget.connect_clicked({
+        let (weak, store, selection, detail) = (parent.downgrade(), store.clone(), selection.clone(), detail.clone());
+        move |button| {
+            let hashes = selected_hashes(&selection);
+            if hashes.is_empty() {
+                return;
+            }
+            let confirm = adw::AlertDialog::new(
+                Some(&if hashes.len() == 1 { "Reset the History of This File?".to_owned() } else { format!("Reset the History of These {} Files?", hashes.len()) }),
+                Some("How many times and how long each has been watched, and which parts of a video have been watched, will be forgotten. Ratings are kept."),
+            );
+            confirm.add_response("cancel", "Cancel");
+            confirm.add_response("reset", "Reset");
+            confirm.set_response_appearance("reset", adw::ResponseAppearance::Destructive);
+            confirm.set_default_response(Some("cancel"));
+            confirm.set_close_response("cancel");
+            confirm.connect_response(Some("reset"), {
+                let (weak, store, detail) = (weak.clone(), store.clone(), detail.clone());
+                move |confirm, _| {
+                    if let Err(err) = history.forget(&hashes) {
+                        eprintln!("rsimgv: could not reset the viewing history: {err}");
+                        return;
+                    }
+                    confirm.close();
+                    // The rows go from the table, which also empties the selection and so the detail.
+                    for position in (0..store.n_items()).rev() {
+                        if store.item(position).and_downcast::<gtk::StringObject>().is_some_and(|object| hashes.iter().any(|hash| *hash == object.string())) {
+                            store.remove(position);
+                        }
+                    }
+                    detail.show(None, history);
+                    if let Some(window) = weak.upgrade() {
+                        window.forget_watch(&hashes);
+                    }
+                }
+            });
+            confirm.present(Some(button));
         }
     });
     view.connect_activate({
@@ -201,6 +245,7 @@ pub fn present(parent: &Window, history: &'static WatchHistory, settings: Option
         let stack = stack.clone();
         let store = store.clone();
         let (clear, search_button, detail) = (clear.clone(), search_button.clone(), detail.clone());
+        let (weak, by_hash) = (parent.downgrade(), by_hash.clone());
         move |button| {
             let confirm = adw::AlertDialog::new(
                 Some("Clear the Viewing History?"),
@@ -215,6 +260,7 @@ pub fn present(parent: &Window, history: &'static WatchHistory, settings: Option
                 let stack = stack.clone();
                 let store = store.clone();
                 let (clear, search_button, detail) = (clear.clone(), search_button.clone(), detail.clone());
+                let (weak, by_hash) = (weak.clone(), by_hash.clone());
                 move |confirm, _| {
                     if let Err(err) = history.clear() {
                         eprintln!("rsimgv: could not clear the viewing history: {err}");
@@ -227,6 +273,9 @@ pub fn present(parent: &Window, history: &'static WatchHistory, settings: Option
                     search_button.set_active(false);
                     search_button.set_sensitive(false);
                     detail.show(None, history);
+                    if let Some(window) = weak.upgrade() {
+                        window.forget_watch(&by_hash.keys().cloned().collect::<Vec<_>>());
+                    }
                 }
             });
             confirm.present(Some(button));
@@ -234,6 +283,16 @@ pub fn present(parent: &Window, history: &'static WatchHistory, settings: Option
     });
 
     dialog.present(Some(parent));
+}
+
+/// The content hashes of the rows selected in the table.
+fn selected_hashes(selection: &gtk::MultiSelection) -> Vec<String> {
+    let selected = selection.selection();
+    (0..selection.n_items())
+        .filter(|&position| selected.contains(position))
+        .filter_map(|position| selection.item(position).and_downcast::<gtk::StringObject>())
+        .map(|object| object.string().to_string())
+        .collect()
 }
 
 /// One column's cells, which are labels showing that part of the entry.

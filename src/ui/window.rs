@@ -4679,6 +4679,11 @@ impl Window {
         self.present_preferences(None);
     }
 
+    /// Tells the viewer that the history of the files with content hashes `hashes` was removed.
+    pub fn forget_watch(&self, hashes: &[String]) {
+        self.imp().viewer.forget_watch(hashes);
+    }
+
     /// Shows the pictures and videos that have been viewed, and how long each has been watched.
     fn show_viewing_history(&self) {
         match crate::storage::watch_history::WatchHistory::shared() {

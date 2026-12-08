@@ -112,6 +112,12 @@ impl WatchHistory {
         self.lock().replace_watch(hash, path, views, watched_seconds, plays)
     }
 
+    /// Removes the history of the files with content hashes `hashes`, including the time watched at each part of a video.
+    /// Their ratings are kept.
+    pub fn forget(&self, hashes: &[String]) -> rusqlite::Result<()> {
+        self.lock().forget_watch(hashes)
+    }
+
     /// Removes the whole history, including the time watched at each part of a video. Ratings are kept.
     pub fn clear(&self) -> rusqlite::Result<()> {
         self.lock().clear_watch()
@@ -245,6 +251,24 @@ mod tests {
         history.record_heat("abc", &[1.0]).unwrap();
         history.clear().unwrap();
         assert!(history.heat("abc").unwrap().is_empty());
+    }
+
+    #[test]
+    fn forgetting_files_removes_their_history_and_heat_only() {
+        let (history, path, _) = history();
+        let location = crate::vfs::Location::local(&path);
+        for hash in ["abc", "def", "ghi"] {
+            history.record(hash, &location, true, 10.0).unwrap();
+            history.record_heat(hash, &[1.0]).unwrap();
+        }
+        history.set_rating("abc", Some(80)).unwrap();
+        history.forget(&["abc".to_owned(), "def".to_owned()]).unwrap();
+        for hash in ["abc", "def"] {
+            assert_eq!(history.entry(hash).unwrap(), None);
+            assert!(history.plays(hash).unwrap().is_empty() && history.heat(hash).unwrap().is_empty());
+        }
+        assert!(history.entry("ghi").unwrap().is_some() && !history.heat("ghi").unwrap().is_empty(), "the others are kept");
+        assert_eq!(history.rating("abc").unwrap(), Some(80), "a rating is not history");
     }
 
     #[test]

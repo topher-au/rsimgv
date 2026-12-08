@@ -34,10 +34,8 @@ fn heat_css(class: &str, steps: &[u8]) -> String {
     let stops: Vec<String> = steps
         .iter()
         .enumerate()
-        .flat_map(|(index, &step)| {
-            let colour = heat_colour(step);
-            [format!("{colour} {:.3}%", index as f64 / count * 100.0), format!("{colour} {:.3}%", (index + 1) as f64 / count * 100.0)]
-        })
+        // A part's colour is at its middle and blends into its neighbours', so the heat reads as a smooth gradient.
+        .map(|(index, &step)| format!("{} {:.3}%", heat_colour(step), (index as f64 + 0.5) / count * 100.0))
         .collect();
     format!(
         "scale.{class} trough {{ background-image: linear-gradient(to right, {}); }}\n\
@@ -779,7 +777,7 @@ mod tests {
         assert_eq!(heat_colour(1), "rgb(60, 190, 80)");
         assert_eq!(heat_colour(HEAT_STEPS), "rgb(225, 55, 50)");
         let css = heat_css("position-heat-0", &[0, 1, HEAT_STEPS]);
-        assert!(css.contains("to right") && css.contains("rgb(225, 55, 50) 100.000%") && css.contains("scale.position-heat-0 trough"));
+        assert!(css.contains("to right") && css.contains("rgb(225, 55, 50) 83.333%") && css.contains("scale.position-heat-0 trough"));
     }
 
     #[test]

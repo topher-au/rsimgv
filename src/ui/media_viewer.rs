@@ -2837,6 +2837,21 @@ impl MediaViewer {
         self.refresh_watch_stats();
     }
 
+    /// Forgets what the item shown has recorded of its viewing, if its history was just removed from the history, so that
+    /// it is not saved again, and shows the heat it no longer has.
+    pub fn forget_watch(&self, hashes: &[String]) {
+        let imp = self.imp();
+        if !imp.watch_hash.borrow().as_ref().is_some_and(|hash| hashes.contains(hash)) {
+            return;
+        }
+        imp.watch_session.set(WatchSession::default());
+        imp.watch_heat.take();
+        imp.watch_heat_stored.take();
+        imp.watch_stored.set((0, 0.0));
+        self.refresh_watch_stats();
+        self.refresh_overlay();
+    }
+
     /// Starts the in-app timer that counts how long the item shown is watched. It counts a picture while it is on
     /// screen, and a video only while it is playing. The time is the application's own, so a video played faster or
     /// slower adds the time actually spent watching it, not the part of it that went by.
