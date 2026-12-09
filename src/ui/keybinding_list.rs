@@ -749,7 +749,7 @@ impl KeybindingList {
         binding_dialog::show(self, action, None, move |binding| {
             if let Some(list) = weak.upgrade() {
                 list.edit(|table| {
-                    table.insert(action.name, binding);
+                    table.insert_replacing(action.name, binding);
                 });
             }
         }, None);
@@ -766,7 +766,7 @@ impl KeybindingList {
                 let (new_chord, new_context) = (new_binding.chord.clone(), new_binding.context);
                 list.edit(|table| {
                     table.remove(action.name, &previous, context);
-                    table.insert(action.name, new_binding);
+                    table.insert_replacing(action.name, new_binding);
                 });
                 // The rows are rebuilt by the change, so the edited binding is selected again.
                 list.select_binding(action.name, &new_chord, new_context);

@@ -273,25 +273,45 @@ impl BindingTable {
             .collect()
     }
 
-    /// What a clash means, in Pango markup, for `chord` bound in `context` to an action when the action `other`, with
-    /// its context `other_context`, already has it: which of the two the key runs, and where.
-    pub fn describe_conflict(chord: &str, context: Scope, other: &ActionInfo, other_context: Scope) -> String {
-        let key: Vec<String> = chord
-            .split('+')
-            .map(|part| {
-                let mut letters = part.chars();
-                letters.next().map(|first| first.to_uppercase().chain(letters).collect()).unwrap_or_default()
-            })
-            .collect();
+    /// What a clash means, in Pango markup, for a binding in `context` when the action `other` already has the chord in
+    /// `other_context`: which of the two the key runs, and where. With `last_key`, `other` has no other key, which is
+    /// said too when it loses this one.
+    pub fn describe_conflict(context: Scope, other: &ActionInfo, other_context: Scope, last_key: bool) -> String {
         let escape = |text: &str| text.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
-        let (key, other_label) = (escape(&key.join("+")), escape(other.label));
-        let (title, other_title) = (context.title(), other_context.title());
-        let outcome = match context.depth().cmp(&other_context.depth()) {
-            std::cmp::Ordering::Greater => format!("This binding will override it only when the <b>{title}</b> context is active."),
-            std::cmp::Ordering::Less => format!("It will override this binding when the <b>{other_title}</b> context is active."),
-            std::cmp::Ordering::Equal => format!("Both are active in the <b>{title}</b> context, so the key will run only one of them."),
-        };
-        format!("[{key}] is already bound to <b>{other_label}</b> in the <b>{other_title}</b> context. {outcome}")
+        let (label, title, other_title) = (escape(other.label), context.title(), other_context.title());
+        match context.depth().cmp(&other_context.depth()) {
+            std::cmp::Ordering::Greater => {
+                format!("When <b>{title}</b> is active, this binding will override the <b>{other_title}</b> binding for <b>{label}</b>.")
+            }
+            std::cmp::Ordering::Less => {
+                format!("When <b>{other_title}</b> is active, the <b>{other_title}</b> binding for <b>{label}</b> will override this binding.")
+            }
+            std::cmp::Ordering::Equal => {
+                let ending = if last_key { format!(" <b>{label}</b> will have no key left.") } else { String::new() };
+                format!("This binding will replace the <b>{other_title}</b> binding for <b>{label}</b>.{ending}")
+            }
+        }
+    }
+
+    /// Binds the chord of `binding` to the action `name`, as `insert` does, and takes the chord away from the other
+    /// actions it is bound to in the same context, which it replaces. Returns whether it was added, and if not, nothing
+    /// is taken away.
+    pub fn insert_replacing(&mut self, name: &str, binding: Binding) -> bool {
+        let (context, Some(chord)) = (binding.context, canonical(&binding.chord)) else { return false };
+        let replaced: Vec<&'static str> =
+            self.conflicts(name, &chord, context).into_iter().filter(|(_, other)| *other == context).map(|(other, _)| other.name).collect();
+        if !self.insert(name, binding) {
+            return false;
+        }
+        for other in replaced {
+            self.remove(other, &chord, context);
+        }
+        true
+    }
+
+    /// How many bindings the action `name` has.
+    pub fn binding_count(&self, name: &str) -> usize {
+        self.bindings(name).len()
     }
 
     /// The YAML file text for the bindings that differ from the defaults. A binding with a value, a target, a script or
@@ -469,11 +489,27 @@ mod tests {
     #[test]
     fn a_clash_says_which_binding_wins_and_where() {
         let fullscreen = all().into_iter().find(|action| action.name == "win.toggle-fullscreen").unwrap();
-        let text = BindingTable::describe_conflict("ctrl+f", Scope::Browse, fullscreen, Scope::Global);
-        assert!(text.starts_with("[Ctrl+F] is already bound to"));
-        assert!(text.contains("in the <b>Global</b> context. This binding will override it only when the <b>Browsing</b> context is active."));
-        let text = BindingTable::describe_conflict("f", Scope::Global, fullscreen, Scope::Browse);
-        assert!(text.contains("It will override this binding when the <b>Browsing</b> context is active."));
+        let higher = BindingTable::describe_conflict(Scope::Browse, fullscreen, Scope::Global, false);
+        assert_eq!(higher, "When <b>Browsing</b> is active, this binding will override the <b>Global</b> binding for <b>Fullscreen</b>.");
+        let same = BindingTable::describe_conflict(Scope::Global, fullscreen, Scope::Global, true);
+        assert!(same.starts_with("This binding will replace the <b>Global</b> binding for <b>Fullscreen</b>."));
+        assert!(same.ends_with("<b>Fullscreen</b> will have no key left."));
+        let lower = BindingTable::describe_conflict(Scope::Global, fullscreen, Scope::Browse, false);
+        assert!(lower.contains("the <b>Browsing</b> binding for <b>Fullscreen</b> will override this binding."));
+    }
+
+    #[test]
+    fn a_binding_replaces_the_other_actions_in_its_own_context_only() {
+        let mut table = BindingTable::defaults();
+        assert!(table.add("cursor.move", "f9", Scope::Browse, None));
+        assert!(table.add("cursor.move", "f9", Scope::Playlist, None));
+        assert!(table.add("win.toggle-fullscreen", "f9", Scope::Global, None));
+        assert!(table.insert_replacing("cursor.activate", Binding::new("f9".to_owned(), Scope::Browse)));
+        let contexts = |name: &str| table.bindings(name).iter().filter(|bound| bound.chord == "f9").map(|bound| bound.context).collect::<Vec<_>>();
+        assert!(contexts("cursor.move") == [Scope::Playlist], "the playlist's binding and not browsing's stays");
+        assert_eq!(contexts("win.toggle-fullscreen"), [Scope::Global], "the global binding is only overridden");
+        assert_eq!(contexts("cursor.activate"), [Scope::Browse]);
+        assert!(!table.insert_replacing("cursor.activate", Binding::new("f9".to_owned(), Scope::Tree)), "the action cannot be bound there");
     }
 
     #[test]
