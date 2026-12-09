@@ -126,8 +126,11 @@ pub fn show(
             dialog.set_response_enabled("save", can_save && has_message);
             let clashes = keybindings::with_table(|table| table.conflicts(action.name, &text, selected_context(action, &contexts)));
             conflict.set_visible(!clashes.is_empty());
-            let names: Vec<&str> = clashes.iter().map(|(clash, _)| clash.label).collect();
-            conflict.set_label(&format!("Already bound to {}", names.join(", ")));
+            let context = selected_context(action, &contexts);
+            let lines: Vec<String> =
+                clashes.iter().map(|(clash, clash_context)| keybindings::BindingTable::describe_conflict(&text, context, clash, *clash_context)).collect();
+            conflict.set_use_markup(true);
+            conflict.set_label(&lines.join("\n"));
         })
     };
     refresh();

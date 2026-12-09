@@ -273,6 +273,27 @@ impl BindingTable {
             .collect()
     }
 
+    /// What a clash means, in Pango markup, for `chord` bound in `context` to an action when the action `other`, with
+    /// its context `other_context`, already has it: which of the two the key runs, and where.
+    pub fn describe_conflict(chord: &str, context: Scope, other: &ActionInfo, other_context: Scope) -> String {
+        let key: Vec<String> = chord
+            .split('+')
+            .map(|part| {
+                let mut letters = part.chars();
+                letters.next().map(|first| first.to_uppercase().chain(letters).collect()).unwrap_or_default()
+            })
+            .collect();
+        let escape = |text: &str| text.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
+        let (key, other_label) = (escape(&key.join("+")), escape(other.label));
+        let (title, other_title) = (context.title(), other_context.title());
+        let outcome = match context.depth().cmp(&other_context.depth()) {
+            std::cmp::Ordering::Greater => format!("This binding will override it only when the <b>{title}</b> context is active."),
+            std::cmp::Ordering::Less => format!("It will override this binding when the <b>{other_title}</b> context is active."),
+            std::cmp::Ordering::Equal => format!("Both are active in the <b>{title}</b> context, so the key will run only one of them."),
+        };
+        format!("[{key}] is already bound to <b>{other_label}</b> in the <b>{other_title}</b> context. {outcome}")
+    }
+
     /// The YAML file text for the bindings that differ from the defaults. A binding with a value, a target, a script or
     /// a context other than the action's own is a mapping of `key`, and `value`, `target`, `script` and `context` when
     /// it has them (a notification is `message`, `level` and `seconds`); any other is just its chord.
@@ -443,6 +464,16 @@ mod tests {
         // The same action bound to the key in another context is no clash: it acts on what each context holds.
         assert!(table.conflicts("zoom.in", "equal", Scope::View).is_empty());
         assert!(table.conflicts("cursor.move", "up", Scope::Browse).is_empty(), "the playlist's and tree's up are the same action");
+    }
+
+    #[test]
+    fn a_clash_says_which_binding_wins_and_where() {
+        let fullscreen = all().into_iter().find(|action| action.name == "win.toggle-fullscreen").unwrap();
+        let text = BindingTable::describe_conflict("ctrl+f", Scope::Browse, fullscreen, Scope::Global);
+        assert!(text.starts_with("[Ctrl+F] is already bound to"));
+        assert!(text.contains("in the <b>Global</b> context. This binding will override it only when the <b>Browsing</b> context is active."));
+        let text = BindingTable::describe_conflict("f", Scope::Global, fullscreen, Scope::Browse);
+        assert!(text.contains("It will override this binding when the <b>Browsing</b> context is active."));
     }
 
     #[test]
