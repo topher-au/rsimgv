@@ -972,6 +972,22 @@ impl Element {
         })
     }
 
+    /// The JSON of the element with only what differs from a new element of its kind in its place, so a layout in the
+    /// settings file says what was changed and not every option of every element. Its name, kind and place are always
+    /// there, to tell it apart. `from_json` gives what is left out its usual value.
+    fn to_json_changed(&self) -> Value {
+        let (Value::Object(mut all), Value::Object(usual)) = (self.to_json(), Element::of_kind(self.kind, self.slot).to_json()) else {
+            return self.to_json();
+        };
+        all.retain(|key, value| matches!(key.as_str(), "name" | "kind" | "slot") || usual.get(key) != Some(value));
+        // An element without `stroke-on` has a stroke when it has a width, as the first layouts did, so one that has a
+        // width and no stroke has to say so.
+        if all.contains_key("stroke-width") && !all.contains_key("stroke-on") {
+            all.insert("stroke-on".to_owned(), json!(self.style.stroke_on));
+        }
+        Value::Object(all)
+    }
+
     /// An element from its JSON. What is missing or out of range takes the usual value for its kind, so an element
     /// written by hand can say only what it changes. `None` if it is not an object.
     fn from_json(value: &Value) -> Option<Self> {
@@ -1168,13 +1184,17 @@ impl Layout {
     }
 
     pub fn to_json(&self) -> String {
-        let margins: Map<String, Value> = Slot::all().map(|slot| (slot.name(), json!(self.margin(slot)))).collect();
-        json!({
+        // Only the places whose margin is not the usual one are written, and none if they all are.
+        let margins: Map<String, Value> =
+            Slot::all().filter(|slot| self.margin(*slot) != DEFAULT_MARGIN).map(|slot| (slot.name(), json!(self.margin(slot)))).collect();
+        let mut layout = json!({
             "version": VERSION,
-            "elements": self.elements.iter().map(Element::to_json).collect::<Vec<_>>(),
-            "margins": margins,
-        })
-        .to_string()
+            "elements": self.elements.iter().map(Element::to_json_changed).collect::<Vec<_>>(),
+        });
+        if !margins.is_empty() {
+            layout["margins"] = Value::Object(margins);
+        }
+        layout.to_string()
     }
 
     /// The layout `text` says, or `None` if it is not a layout. An element that is not an object is left out.
@@ -1261,6 +1281,30 @@ mod tests {
         assert_eq!((volume.kind, volume.visibility, volume.items), (Kind::Volume, Visibility::Seek, Items::Videos), "a kind brings its usual settings");
         assert_eq!(Layout::from_json("not json"), None);
         assert_eq!(Layout::from_json("{}"), None);
+    }
+
+    #[test]
+    fn a_saved_layout_leaves_out_what_has_its_usual_value() {
+        let mut layout = Layout::default();
+        layout.elements.push(Element::of_kind(Kind::Volume, Slot::TOP_RIGHT));
+        let mut speed = Element::of_kind(Kind::Speed, Slot::BOTTOM_MIDDLE);
+        speed.style.stroke_on = false;
+        speed.style.stroke_width = 3.0;
+        speed.seconds = 5.0;
+        layout.elements.push(speed);
+        let text = layout.to_json();
+        let value: Value = serde_json::from_str(&text).unwrap();
+        let volume = value["elements"][0].as_object().unwrap();
+        assert_eq!(volume.keys().map(String::as_str).collect::<Vec<_>>(), ["name", "kind", "slot"], "a new element is only what it is");
+        let speed = value["elements"][1].as_object().unwrap();
+        assert_eq!(speed["seconds"], json!(5.0));
+        assert_eq!(speed["stroke-on"], json!(false), "a width with no stroke says so");
+        assert!(value.get("margins").is_none(), "margins that are all usual are left out");
+        assert_eq!(Layout::from_json(&text), Some(layout.clone()));
+        layout.set_margin(Slot::TOP_LEFT, 30);
+        let value: Value = serde_json::from_str(&layout.to_json()).unwrap();
+        assert_eq!(value["margins"].as_object().unwrap().len(), 1);
+        assert_eq!(Layout::from_json(&layout.to_json()), Some(layout));
     }
 
     #[test]
