@@ -254,6 +254,10 @@ mod imp {
         #[template_child]
         pub history_heatmap_row: TemplateChild<adw::SwitchRow>,
         #[template_child]
+        pub history_heatmap_min_percent_row: TemplateChild<adw::SpinRow>,
+        #[template_child]
+        pub history_heatmap_per_play_row: TemplateChild<adw::SpinRow>,
+        #[template_child]
         pub history_show_stats_row: TemplateChild<adw::SwitchRow>,
         #[template_child]
         pub controls_locked_row: TemplateChild<adw::SwitchRow>,
@@ -506,6 +510,8 @@ impl PreferencesDialog {
         bind_port(settings, &imp.history_image_seconds_row, "history.image-seconds");
         bind_port(settings, &imp.history_video_seconds_row, "history.video-seconds");
         bind_port(settings, &imp.history_video_percent_row, "history.video-percent");
+        bind_port(settings, &imp.history_heatmap_min_percent_row, "history.heatmap-min-percent");
+        bind_port(settings, &imp.history_heatmap_per_play_row, "history.heatmap-per-play");
         bind_port(settings, &imp.slideshow_delay_row, "viewer.slideshow-delay");
         bind_text(settings, &imp.screenshot_directory_row, "screenshot.directory");
         bind_text(settings, &imp.screenshot_filename_row, "screenshot.filename");
@@ -518,6 +524,7 @@ impl PreferencesDialog {
             let video_percent = imp.history_video_percent_row.clone();
             let count_paused = imp.history_count_paused_row.clone();
             let heatmap = imp.history_heatmap_row.clone();
+            let heatmap_options = [imp.history_heatmap_min_percent_row.clone(), imp.history_heatmap_per_play_row.clone()];
             let show_stats = imp.history_show_stats_row.clone();
             let update = move || {
                 let enabled = watch_settings.boolean("history.enabled");
@@ -530,9 +537,13 @@ impl PreferencesDialog {
                 video_percent.set_sensitive(videos_enabled);
                 count_paused.set_sensitive(videos_enabled);
                 heatmap.set_sensitive(videos_enabled);
+                let heatmap_enabled = videos_enabled && watch_settings.boolean("history.heatmap");
+                for row in &heatmap_options {
+                    row.set_sensitive(heatmap_enabled);
+                }
             };
             update();
-            for key in ["history.enabled", "history.images", "history.videos"] {
+            for key in ["history.enabled", "history.images", "history.videos", "history.heatmap"] {
                 settings.connect_changed(key, {
                     let update = update.clone();
                     move |_, _| update()

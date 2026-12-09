@@ -164,8 +164,7 @@ const POSITION_MARGIN: f64 = 2.0;
 
 /// How long after a skip the overlay shows where it went, rather than where the video is, which lags behind it.
 const SEEK_SETTLE: std::time::Duration = std::time::Duration::from_millis(400);
-/// How much a part of a video heats up each time it is watched through at normal speed, and the most heat it has.
-const HEAT_PER_PLAY: f64 = 10.0;
+/// The most heat a part of a video has.
 const HEAT_MAX: f64 = 100.0;
 /// How long the video controls stay up after a skip.
 const SKIP_PEEK: std::time::Duration = std::time::Duration::from_millis(2000);
@@ -281,8 +280,19 @@ pub struct HistorySettings {
     pub count_paused: bool,
     /// Whether the parts of a video that are watched are tracked and shown on the position slider.
     pub heatmap: bool,
+    /// How much of a part of a video a visit has to watch, as a percentage, before the time it spent there counts, and
+    /// how much heat a part gains each time it is watched through.
+    pub heatmap_min_percent: i32,
+    pub heatmap_per_play: i32,
     /// Whether the views and time watched for the item shown are shown in the status bar and overlays.
     pub show_stats: bool,
+}
+
+impl HistorySettings {
+    /// The share of a part of a video, from 0 to 1, that a visit has to watch before the time it spent there counts.
+    fn heatmap_min_watched(&self) -> f64 {
+        f64::from(self.heatmap_min_percent.clamp(1, 100)) / 100.0
+    }
 }
 
 impl Default for HistorySettings {
@@ -296,6 +306,8 @@ impl Default for HistorySettings {
             video_percent: 10,
             count_paused: true,
             heatmap: true,
+            heatmap_min_percent: 25,
+            heatmap_per_play: 10,
             show_stats: true,
         }
     }
@@ -2484,7 +2496,7 @@ impl MediaViewer {
     }
 
     /// How much each equal part of the video shown has been watched, from 0 to 100, counting this visit as well as the
-    /// history. A part's heat is 1 once it has been watched at all, and grows by `HEAT_PER_PLAY` for each time it is
+    /// history. A part's heat is 1 once it has been watched at all, and grows by `heatmap_per_play` for each time it is
     /// watched through, at whatever speed.
     /// The most heat is `HEAT_MAX`, which takes many plays through, and the controls colour it by band.
     fn watch_heat_levels(&self, duration_seconds: f64) -> Vec<u8> {
@@ -2499,7 +2511,7 @@ impl MediaViewer {
         // Time kept for parts of another length, as for a video whose length has changed, cannot be told apart by part.
         let part_seconds = heat_part_seconds(duration_seconds);
         let stored = if (stored.0 - part_seconds).abs() < 1e-6 { stored.1.as_slice() } else { &[] };
-        let session = if (session.part_seconds() - part_seconds).abs() < 1e-6 { session.seconds() } else { Vec::new() };
+        let session = if (session.part_seconds() - part_seconds).abs() < 1e-6 { session.seconds(settings.heatmap_min_watched()) } else { Vec::new() };
         if stored.iter().chain(&session).all(|&seconds| seconds <= 0.0) {
             return Vec::new();
         }
@@ -2511,7 +2523,7 @@ impl MediaViewer {
                 }
                 // The last part may be shorter than the rest, and is watched through in less time.
                 let length = (duration_seconds - index as f64 * part_seconds).min(part_seconds);
-                (1.0 + seconds / length * HEAT_PER_PLAY).round().clamp(1.0, HEAT_MAX) as u8
+                (1.0 + seconds / length * f64::from(settings.heatmap_per_play)).round().clamp(1.0, HEAT_MAX) as u8
             })
             .collect()
     }
@@ -2998,7 +3010,7 @@ impl MediaViewer {
         let imp = self.imp();
         let session = imp.watch_session.replace(WatchSession::default());
         let heat = imp.watch_heat.take();
-        let heat_seconds = heat.seconds();
+        let heat_seconds = heat.seconds(imp.history.get().heatmap_min_watched());
         imp.watch_last_tick.set(None);
         if session.seconds < 0.5 && !session.counted {
             return;

@@ -129,8 +129,6 @@ impl WatchHistory {
 const HEAT_TARGET_PARTS: f64 = 200.0;
 /// The shortest and longest a part of a video is, in seconds.
 pub const HEAT_PART_SECONDS: (f64, f64) = (5.0, 30.0);
-/// The share of a part that a visit has to watch before the time it spent there counts.
-const HEAT_MIN_WATCHED: f64 = 0.25;
 /// How many pieces a part is divided into to tell how much of it was watched. A part's pieces are bits of one word.
 const WATCH_PIECES: usize = 64;
 
@@ -200,23 +198,24 @@ impl SessionHeat {
         self.part_seconds
     }
 
-    /// The time spent at each part, first part first, with that of a part that was not watched enough left out.
-    pub fn seconds(&self) -> Vec<f64> {
+    /// The time spent at each part, first part first, with that of a part that has less than the share `min_watched`
+    /// of it, from 0 to 1, watched left out.
+    pub fn seconds(&self, min_watched: f64) -> Vec<f64> {
         self.parts
             .iter()
             .enumerate()
-            .map(|(index, &(seconds, pieces))| if self.watched_enough(index, pieces) { seconds } else { 0.0 })
+            .map(|(index, &(seconds, pieces))| if self.watched_enough(index, pieces, min_watched) { seconds } else { 0.0 })
             .collect()
     }
 
-    /// Whether `pieces`, the pieces played of part `index`, are enough of its pieces. The last part may be shorter
-    /// than the rest, and has fewer.
-    fn watched_enough(&self, index: usize, pieces: u64) -> bool {
+    /// Whether `pieces`, the pieces played of part `index`, are the share `min_watched` of its pieces or more. The last
+    /// part may be shorter than the rest, and has fewer.
+    fn watched_enough(&self, index: usize, pieces: u64, min_watched: f64) -> bool {
         let length = (self.duration - index as f64 * self.part_seconds).min(self.part_seconds);
         let piece = self.part_seconds / WATCH_PIECES as f64;
         let existing = (0..WATCH_PIECES).filter(|&bit| (bit as f64 + 0.5) * piece < length).count().max(1);
         let played = (pieces.count_ones() as usize).min(existing);
-        played as f64 >= existing as f64 * HEAT_MIN_WATCHED
+        played as f64 >= existing as f64 * min_watched
     }
 }
 
@@ -350,7 +349,7 @@ mod tests {
             for &(from, to) in spans {
                 heat.add(60.0, from, to, to - from);
             }
-            heat.seconds()
+            heat.seconds(0.25)
         };
         let first_part = |heat: Vec<f64>| heat[0];
         assert_eq!(first_part(watched(&[(0.0, 1.0)])), 0.0, "less than a quarter");
@@ -368,7 +367,7 @@ mod tests {
         assert_eq!((across[0], across[1]), (1.25, 0.0), "a quarter of the first part counts, a twentieth of the second does not");
         let mut heat = SessionHeat::default();
         heat.add(60.0, 12.0, 12.0, 0.25);
-        assert_eq!(heat.seconds().iter().sum::<f64>(), 0.0);
+        assert_eq!(heat.seconds(0.25).iter().sum::<f64>(), 0.0);
     }
 
     #[test]
@@ -376,10 +375,10 @@ mod tests {
         // 62 seconds: twelve parts of 5 and a last one of 2.
         let mut heat = SessionHeat::default();
         heat.add(62.0, 60.0, 60.6, 0.6);
-        assert_eq!(heat.seconds()[12], 0.6);
+        assert_eq!(heat.seconds(0.25)[12], 0.6);
         let mut heat = SessionHeat::default();
         heat.add(62.0, 60.0, 60.4, 0.4);
-        assert_eq!(heat.seconds()[12], 0.0);
+        assert_eq!(heat.seconds(0.25)[12], 0.0);
     }
 
     #[test]

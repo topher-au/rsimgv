@@ -734,6 +734,16 @@
       <default>true</default>
       <summary>Track which parts of a video are watched, and colour the position slider by it</summary>
     </key>
+    <key name="heatmap-min-percent" type="i">
+      <range min="1" max="100"/>
+      <default>25</default>
+      <summary>How much of a part of a video a visit has to watch before it heats that part, as a percentage, in any pieces</summary>
+    </key>
+    <key name="heatmap-per-play" type="i">
+      <range min="1" max="100"/>
+      <default>10</default>
+      <summary>How much heat a part of a video gains each time it is watched through, at any speed; a part starts at 1 and tops out at 100</summary>
+    </key>
     <key name="dialog-sort-column" type="s">
       <choices>
         <choice value="none"/>
