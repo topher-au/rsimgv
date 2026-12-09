@@ -229,7 +229,7 @@ SECTIONS = [
     ]),
     ("Viewing history", [
         "history.enabled", "history.images", "history.image-seconds", "history.videos",
-        "history.video-seconds", "history.video-percent", "history.count-paused", "history.show-stats",
+        "history.video-seconds", "history.video-percent", "history.count-paused", "history.heatmap", "history.show-stats",
     ]),
     ("Playlist", [
         "playlist.fetch-in-background", "playlist.repeat", "playlist.shown", "playlist.width",

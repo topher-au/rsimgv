@@ -279,6 +279,8 @@ pub struct HistorySettings {
     pub video_percent: i32,
     /// Whether a paused video keeps adding to its watch time while the window has focus.
     pub count_paused: bool,
+    /// Whether the parts of a video that are watched are tracked and shown on the position slider.
+    pub heatmap: bool,
     /// Whether the views and time watched for the item shown are shown in the status bar and overlays.
     pub show_stats: bool,
 }
@@ -293,6 +295,7 @@ impl Default for HistorySettings {
             video_seconds: 20,
             video_percent: 10,
             count_paused: true,
+            heatmap: true,
             show_stats: true,
         }
     }
@@ -2489,7 +2492,8 @@ impl MediaViewer {
         let imp = self.imp();
         let stored = imp.watch_heat_stored.borrow();
         let session = imp.watch_heat.borrow();
-        if duration_seconds <= 0.0 {
+        let settings = imp.history.get();
+        if duration_seconds <= 0.0 || !(settings.enabled && settings.videos && settings.heatmap) {
             return Vec::new();
         }
         // Time kept for parts of another length, as for a video whose length has changed, cannot be told apart by part.
@@ -2925,11 +2929,13 @@ impl MediaViewer {
                     // The heat is the video time played, not the time spent, so slow motion heats a part no faster than
                     // normal speed. It goes to the parts the tick played through; after a seek, to where the video is now.
                     let step = session.last_position.map(|last| position - last).filter(|step| *step > 0.0 && *step <= WATCH_MEDIA_STEP_MAX);
-                    match (session.last_position, step) {
-                        (Some(last), Some(step)) => imp.watch_heat.borrow_mut().add(duration, last, position, step),
-                        _ => {
-                            let speed = media.downcast_ref::<crate::mpv::MpvStream>().and_then(|stream| stream.speed()).unwrap_or(1.0);
-                            imp.watch_heat.borrow_mut().add(duration, position, position, delta * speed);
+                    if settings.heatmap {
+                        match (session.last_position, step) {
+                            (Some(last), Some(step)) => imp.watch_heat.borrow_mut().add(duration, last, position, step),
+                            _ => {
+                                let speed = media.downcast_ref::<crate::mpv::MpvStream>().and_then(|stream| stream.speed()).unwrap_or(1.0);
+                                imp.watch_heat.borrow_mut().add(duration, position, position, delta * speed);
+                            }
                         }
                     }
                     // Only the part that played counts, not a jump made by seeking.

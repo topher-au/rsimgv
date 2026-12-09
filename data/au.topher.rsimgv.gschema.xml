@@ -730,6 +730,10 @@
       <default>true</default>
       <summary>Keep counting the time watched while a video is paused, as long as the window still has focus</summary>
     </key>
+    <key name="heatmap" type="b">
+      <default>true</default>
+      <summary>Track which parts of a video are watched, and colour the position slider by it</summary>
+    </key>
     <key name="dialog-sort-column" type="s">
       <choices>
         <choice value="none"/>

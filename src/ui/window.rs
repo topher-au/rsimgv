@@ -1188,6 +1188,7 @@ impl Window {
             video_seconds: settings.int("history.video-seconds"),
             video_percent: settings.int("history.video-percent"),
             count_paused: settings.boolean("history.count-paused"),
+            heatmap: settings.boolean("history.heatmap"),
             show_stats: settings.boolean("history.show-stats"),
         });
         let crop_method = crate::mpv::framing::CropMethod::from_name(&settings.string("video.crop.method"));
@@ -4742,7 +4743,7 @@ thread_local! {
 const WINDOW_DRAG_DISTANCE: f64 = 4.0;
 
 /// The settings the viewer and the window title are set from, applied again whenever one changes.
-const VIEWER_SETTINGS: [&str; 61] = [
+const VIEWER_SETTINGS: [&str; 62] = [
     "video.crop.enabled",
     "video.crop.method",
     "video.crop.trim",
@@ -4766,6 +4767,7 @@ const VIEWER_SETTINGS: [&str; 61] = [
     "history.video-seconds",
     "history.video-percent",
     "history.count-paused",
+    "history.heatmap",
     "history.show-stats",
     "window.sidebar.animations",
     "window.sidebar.animation-ms",
