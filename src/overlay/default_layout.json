@@ -294,7 +294,7 @@
     "percent",
     "speed"
    ],
-   "visibility": "always",
+   "visibility": "paused",
    "seconds": 2.0,
    "items": "all",
    "fullscreen-only": false,
