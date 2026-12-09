@@ -872,15 +872,21 @@
                                 <child>
                                   <object class="AdwSpinRow" id="thumbnail_bar_size_row">
                                     <property name="title">Thumbnail size</property>
-                                    <property name="subtitle">Size in pixels of each thumbnail</property>
+                                    <property name="subtitle">Size in pixels of each thumbnail; the bar can also be dragged by its edge, and shows less of its header the thinner it gets</property>
                                     <property name="adjustment">
                                       <object class="GtkAdjustment">
-                                        <property name="lower">48</property>
+                                        <property name="lower">24</property>
                                         <property name="upper">256</property>
                                         <property name="step-increment">8</property>
                                         <property name="page-increment">16</property>
                                       </object>
                                     </property>
+                                  </object>
+                                </child>
+                                <child>
+                                  <object class="AdwSwitchRow" id="thumbnail_bar_names_row">
+                                    <property name="title">Show file names</property>
+                                    <property name="subtitle">Under each thumbnail, shortened to fit its width</property>
                                   </object>
                                 </child>
                               </object>

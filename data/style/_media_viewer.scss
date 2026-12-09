@@ -94,6 +94,12 @@ thumbnail-bar .thumbnail-bar-scroller scrollbar {
   }
 }
 
+// A file name under a thumbnail: small and pale, so it reads under the picture and not over it.
+thumbnail-bar .thumbnail-name {
+  color: rgba(255, 255, 255, 0.8);
+  font-size: 0.8em;
+}
+
 thumbnail-bar .thumbnail-bar-header {
   padding: 4px;
   color: #fff;

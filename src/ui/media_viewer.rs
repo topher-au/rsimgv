@@ -1101,6 +1101,11 @@ impl MediaViewer {
         self.imp().thumbnail_bar.set_thumbnail_size(size);
     }
 
+    /// Shows the file name under each thumbnail, or not.
+    pub fn set_thumbnail_names(&self, shown: bool) {
+        self.imp().thumbnail_bar.set_names(shown);
+    }
+
     /// Shows the thumbnail bar for a moment, then leaves it to the pointer.
     fn peek_thumbnail_bar(&self) {
         let imp = self.imp();

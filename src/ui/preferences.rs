@@ -44,6 +44,8 @@ mod imp {
         #[template_child]
         pub thumbnail_bar_pinned_row: TemplateChild<adw::SwitchRow>,
         #[template_child]
+        pub thumbnail_bar_names_row: TemplateChild<adw::SwitchRow>,
+        #[template_child]
         pub thumbnail_bar_size_row: TemplateChild<adw::SpinRow>,
         #[template_child]
         pub blurred_background_row: TemplateChild<adw::SwitchRow>,
@@ -1177,6 +1179,7 @@ fn bind_switches(settings: &Settings, imp: &imp::PreferencesDialog) {
         ("viewer.thumbnail-bar.shown", &imp.thumbnail_bar_shown_row),
         ("viewer.thumbnail-bar.overlay", &imp.thumbnail_bar_overlay_row),
         ("viewer.thumbnail-bar.pinned", &imp.thumbnail_bar_pinned_row),
+        ("viewer.thumbnail-bar.names", &imp.thumbnail_bar_names_row),
         ("browse.rating-badges", &imp.rating_badges_row),
         ("thumbnails.crop-video", &imp.thumbnail_crop_video_row),
         ("video.scaled-times", &imp.video_scaled_times_row),

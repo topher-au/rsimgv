@@ -420,9 +420,13 @@
       <summary>Keep the floating thumbnail bar shown, rather than only while the pointer is near it</summary>
     </key>
     <key name="size" type="i">
-      <range min="48" max="256"/>
+      <range min="24" max="256"/>
       <default>80</default>
       <summary>The size of the thumbnails in the viewer's thumbnail bar, in pixels</summary>
+    </key>
+    <key name="names" type="b">
+      <default>false</default>
+      <summary>Show each file's name under its thumbnail in the viewer's thumbnail bar, shortened to fit</summary>
     </key>
   </schema>
   <schema id="au.topher.rsimgv.image" path="/au/topher/rsimgv/image/">

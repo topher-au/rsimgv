@@ -474,6 +474,7 @@ impl Window {
                     settings.boolean("viewer.thumbnail-bar.pinned"),
                 );
                 window.imp().viewer.set_thumbnail_size(settings.int("viewer.thumbnail-bar.size"));
+                window.imp().viewer.set_thumbnail_names(settings.boolean("viewer.thumbnail-bar.names"));
             }
         };
         apply_thumbnail_bar(settings, "viewer.thumbnail-bar.side");
@@ -483,6 +484,7 @@ impl Window {
             "viewer.thumbnail-bar.size",
             "viewer.thumbnail-bar.overlay",
             "viewer.thumbnail-bar.pinned",
+            "viewer.thumbnail-bar.names",
         ] {
             settings.connect_changed(key, apply_thumbnail_bar.clone());
         }

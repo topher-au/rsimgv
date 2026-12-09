@@ -204,7 +204,7 @@ SECTIONS = [
         "viewer.slideshow-delay", "viewer.slideshow-shuffle",
         "viewer.status-bar.shown", "viewer.status-bar.overlay-position",
         "viewer.thumbnail-bar.side", "viewer.thumbnail-bar.shown", "viewer.thumbnail-bar.overlay",
-        "viewer.thumbnail-bar.pinned", "viewer.thumbnail-bar.size",
+        "viewer.thumbnail-bar.pinned", "viewer.thumbnail-bar.size", "viewer.thumbnail-bar.names",
     ]),
     ("Pictures", [
         "image.fit", "image.keep-fit", "image.original-focus", "image.unlock-minimum-zoom",
