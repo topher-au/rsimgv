@@ -330,6 +330,8 @@ struct WatchSession {
     seconds: f64,
     /// The part of the video that has actually played in this visit, in seconds of its own length, ignoring seeks.
     media_seconds: f64,
+    /// The real time the video has spent playing in this visit, in seconds, whatever the playback speed.
+    playing_seconds: f64,
     /// Where the video was when the timer last looked, to tell playing from a seek.
     last_position: Option<f64>,
     /// Whether the item has been watched long enough, or far enough, to count as a view.
@@ -2938,6 +2940,7 @@ impl MediaViewer {
                 }
                 if playing {
                     session.seconds += delta;
+                    session.playing_seconds += delta;
                     // The heat is the video time played, not the time spent, so slow motion heats a part no faster than
                     // normal speed. It goes to the parts the tick played through; after a seek, to where the video is now.
                     let step = session.last_position.map(|last| position - last).filter(|step| *step > 0.0 && *step <= WATCH_MEDIA_STEP_MAX);
@@ -2960,7 +2963,7 @@ impl MediaViewer {
                     if !session.counted {
                         let percent = f64::from(settings.video_percent.clamp(1, 100));
                         let by_percent = duration > 0.0 && session.media_seconds >= duration * percent / 100.0;
-                        let by_seconds = session.media_seconds >= f64::from(settings.video_seconds.max(0));
+                        let by_seconds = session.playing_seconds >= f64::from(settings.video_seconds.max(0));
                         // A short clip can count by either measure, so a long video is not the only one that does.
                         if by_percent || by_seconds {
                             session.counted = true;
