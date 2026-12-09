@@ -63,6 +63,19 @@ impl Scope {
         }
     }
 
+    /// A short description of when the scope is active.
+    pub fn description(self) -> &'static str {
+        match self {
+            Scope::Global => "Anywhere in the application window",
+            Scope::Browse => "When the file browser pane is active",
+            Scope::View => "When the media viewer is active",
+            Scope::Image => "When the media viewer is showing a picture",
+            Scope::Video => "When the media viewer is playing a video",
+            Scope::Playlist => "When the playlist pane is active",
+            Scope::Tree => "When the folder tree pane is active",
+        }
+    }
+
     /// A small icon for the scope.
     pub fn icon(self) -> &'static str {
         match self {

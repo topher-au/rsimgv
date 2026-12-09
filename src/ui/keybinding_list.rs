@@ -286,14 +286,26 @@ mod imp {
                         return;
                     }
                     let Some(context) = context else { return };
-                    let heading = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-                    heading.set_margin_top(14);
-                    heading.set_margin_bottom(4);
-                    heading.set_margin_start(12);
-                    heading.append(&gtk::Image::from_icon_name(context.icon()));
+                    // The name on the left and when it applies on the right, then a thin rule before the bindings. The
+                    // first context needs less room above it than the ones after it.
+                    let line = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+                    line.set_margin_start(12);
+                    line.set_margin_end(12);
+                    line.append(&gtk::Image::from_icon_name(context.icon()));
                     let title = gtk::Label::new(Some(context.title()));
                     title.add_css_class("heading");
-                    heading.append(&title);
+                    line.append(&title);
+                    let description = gtk::Label::new(Some(context.description()));
+                    description.add_css_class("dim-label");
+                    description.set_hexpand(true);
+                    description.set_xalign(1.0);
+                    description.set_ellipsize(gtk::pango::EllipsizeMode::End);
+                    line.append(&description);
+                    let heading = gtk::Box::new(gtk::Orientation::Vertical, 6);
+                    heading.set_margin_top(if before.is_some() { 24 } else { 10 });
+                    heading.set_margin_bottom(2);
+                    heading.append(&line);
+                    heading.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
                     row.set_header(Some(&heading));
                 }
             });
