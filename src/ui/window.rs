@@ -3811,7 +3811,9 @@ impl Window {
             self.report_script_problem(&format!("{name} needs an item to run on, and none is selected"));
             return;
         }
-        match target.filter(|_| script.uses_file()) {
+        let target = target.filter(|_| script.uses_file());
+        let values = target.as_ref().map(|target| self.script_values(target)).unwrap_or_default();
+        match target {
             // A script is given a path, so a file without one is copied to the cache first.
             Some(target) if !target.is_local() => {
                 let (weak, name) = (self.downgrade(), name.to_owned());
@@ -3819,18 +3821,42 @@ impl Window {
                     let copy = vfs::local_copy(&target, &vfs::Cancel::new()).await;
                     let Some(window) = weak.upgrade() else { return };
                     match copy {
-                        Ok(path) => window.start_script(&name, script, Some(&path)),
+                        Ok(path) => window.start_script(&name, script, Some(&path), &values),
                         Err(err) => window.report_script_problem(&format!("Could not run {name}: {err}")),
                     }
                 });
             }
-            target => self.start_script(name, script, target.as_ref().and_then(Location::as_local_path)),
+            target => self.start_script(name, script, target.as_ref().and_then(Location::as_local_path), &values),
         }
     }
 
+    /// The parameters a script can use that are not found in the item's path, for the item at `target`: what the
+    /// history and the favourites hold of it, and what the viewer shows of it, if it is the item the viewer shows.
+    /// One with no value is empty.
+    fn script_values(&self, target: &Location) -> Vec<(&'static str, String)> {
+        let history = crate::storage::watch_history::WatchHistory::shared();
+        let rating = history.as_ref().and_then(|history| history.rating_at(target).ok().flatten());
+        let (views, watched) = history.as_ref().and_then(|history| history.totals_at(target).ok().flatten()).unwrap_or((0, 0.0));
+        let favourite = crate::storage::favourites::is_favourite(target);
+        let shown = self.viewer_item().filter(|item| &item.path == target);
+        let number = |value: Option<f64>| value.map(|value| format!("{value:.3}").trim_end_matches('0').trim_end_matches('.').to_owned()).unwrap_or_default();
+        let playback = shown.as_ref().and_then(|item| item.playback.as_ref());
+        vec![
+            ("rating", rating.map(|rating| rating.to_string()).unwrap_or_default()),
+            ("favourite", if favourite { "1" } else { "0" }.to_owned()),
+            ("views", views.to_string()),
+            ("watched", format!("{}", watched.round() as u64)),
+            ("position", number(playback.map(|playback| playback.position))),
+            ("duration", number(playback.and_then(|playback| playback.duration))),
+            ("speed", number(playback.and_then(|playback| playback.speed))),
+            ("width", shown.as_ref().map(|item| item.width.to_string()).unwrap_or_default()),
+            ("height", shown.as_ref().map(|item| item.height.to_string()).unwrap_or_default()),
+        ]
+    }
+
     /// Starts `script`, called `name`, on the file at `target`, and follows it if it is one that waits.
-    fn start_script(&self, name: &str, script: crate::services::scripts::Script, target: Option<&std::path::Path>) {
-        let mut child = match script.spawn(target) {
+    fn start_script(&self, name: &str, script: crate::services::scripts::Script, target: Option<&std::path::Path>, values: &[(&str, String)]) {
+        let mut child = match script.spawn(target, values) {
             Ok(child) => child,
             Err(err) => {
                 self.report_script_problem(&format!("Could not run {name}: {err}"));

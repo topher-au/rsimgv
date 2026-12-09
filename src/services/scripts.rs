@@ -1,14 +1,38 @@
 //! The scripts listed on the Scripts page: a name, a command, and whether to wait for it to finish. A command is run
-//! by the shell, with `%file%` standing for the path of the item it is run on.
+//! by the shell. Parameters such as `%file%` in it stand for the item it is run on: the path, and what is known of the
+//! item. Each is also an environment variable, `RSIMGV_FILE` and so on.
 
 use crate::settings::Settings;
 
 use std::path::Path;
 use std::process::{Child, Command};
 
-
 /// What `%file%` in a command becomes: the shell's first argument, which is the item's path.
 const FILE_ARGUMENT: &str = "\"$1\"";
+
+/// The parameters a command can use, as `%name%`, with what each stands for. An item that has no value for one, such
+/// as a picture's `%duration%`, gives it an empty one. A parameter is passed as an argument or an environment variable
+/// and never pasted into the command line, so a value with spaces or quotes in it is safe.
+pub const PARAMETERS: &[(&str, &str)] = &[
+    ("file", "The path of the item"),
+    ("dir", "The folder the item is in"),
+    ("name", "The file name of the item"),
+    ("stem", "The file name without its extension"),
+    ("rating", "The rating from 1 to 100, or nothing if it has none"),
+    ("favourite", "1 if the item is a favourite, otherwise 0"),
+    ("views", "How many times the item has been viewed"),
+    ("watched", "Seconds spent watching the item"),
+    ("position", "Where a video shown in the viewer is, in seconds"),
+    ("duration", "How long a video shown in the viewer is, in seconds"),
+    ("speed", "The speed a video shown in the viewer plays at, 1 being normal"),
+    ("width", "The width in pixels of the item shown in the viewer"),
+    ("height", "The height in pixels of the item shown in the viewer"),
+];
+
+/// The environment variable that holds the parameter `name`.
+fn variable(name: &str) -> String {
+    format!("RSIMGV_{}", name.to_uppercase())
+}
 
 /// One script: what it is called, the command it runs, and whether to wait for it to finish.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -34,26 +58,63 @@ impl Script {
         })
     }
 
-    /// Whether the command is run on an item, rather than on nothing.
+    /// Whether the command is run on an item, rather than on nothing: it uses a parameter, or reads one of the
+    /// environment variables.
     pub fn uses_file(&self) -> bool {
-        self.command.contains("%file%")
+        self.command.contains("RSIMGV_") || PARAMETERS.iter().any(|(name, _)| self.command.contains(&format!("%{name}%")))
     }
 
-    /// The command as the shell runs it. The path is not pasted into it but passed as an argument, so a name with
-    /// spaces, quotes or other characters the shell treats specially is still one path.
+    /// The command as the shell runs it. A parameter is not pasted into it but passed as an argument or a variable,
+    /// so a value with spaces, quotes or other characters the shell treats specially is still one word.
     fn program(&self) -> String {
-        self.command.replace("%file%", FILE_ARGUMENT)
+        let mut program = self.command.clone();
+        for (name, _) in PARAMETERS {
+            let reference = if *name == "file" { FILE_ARGUMENT.to_owned() } else { format!("\"${}\"", variable(name)) };
+            program = program.replace(&format!("%{name}%"), &reference);
+        }
+        program
     }
 
-    /// Starts the script on `file`, if it uses one, without waiting for it.
-    pub fn spawn(&self, file: Option<&Path>) -> std::io::Result<Child> {
+    /// Starts the script on `file`, if it uses one, without waiting for it. `values` are the parameters that are not
+    /// found in the path, as the item's rating is; the path's own are worked out here. Each is a variable in the
+    /// script's environment.
+    pub fn spawn(&self, file: Option<&Path>, values: &[(&str, String)]) -> std::io::Result<Child> {
         let mut command = Command::new("sh");
         command.arg("-c").arg(self.program()).arg("sh");
         if let Some(file) = file {
             command.arg(file);
+            let text = |part: Option<&std::ffi::OsStr>| part.map(|part| part.to_string_lossy().into_owned()).unwrap_or_default();
+            command.env(variable("file"), file);
+            command.env(variable("dir"), text(file.parent().map(Path::as_os_str)));
+            command.env(variable("name"), text(file.file_name()));
+            command.env(variable("stem"), text(file.file_stem()));
+            for (name, value) in values {
+                command.env(variable(name), value);
+            }
         }
         command.spawn()
     }
+}
+
+/// The parameters in `command`, written as `%name%`, that are not ones, such as a misspelt `%flie%`. Each is given once.
+pub fn unknown_parameters(command: &str) -> Vec<String> {
+    let mut unknown: Vec<String> = Vec::new();
+    let mut rest = command;
+    while let Some(start) = rest.find('%') {
+        let after = &rest[start + 1..];
+        let Some(end) = after.find('%') else { break };
+        let name = &after[..end];
+        if !name.is_empty() && name.chars().all(|c| c.is_ascii_lowercase()) {
+            if !PARAMETERS.iter().any(|(known, _)| *known == name) && !unknown.iter().any(|seen| seen == name) {
+                unknown.push(name.to_owned());
+            }
+            rest = &after[end + 1..];
+        } else {
+            // Not a parameter, so the second percent sign may begin one.
+            rest = after;
+        }
+    }
+    unknown
 }
 
 /// The scripts in the `scripts` setting, in order. Entries that are not scripts are skipped.
@@ -98,13 +159,41 @@ mod tests {
     }
 
     #[test]
+    fn every_parameter_is_passed_as_a_word_of_its_own() {
+        let script = Script { name: "Show".into(), command: "echo %dir% %name% %rating%".into(), wait: false };
+        assert!(script.uses_file());
+        assert_eq!(script.program(), "echo \"$RSIMGV_DIR\" \"$RSIMGV_NAME\" \"$RSIMGV_RATING\"");
+        assert!(Script { command: "echo $RSIMGV_FILE".into(), ..Script::default() }.uses_file());
+    }
+
+    #[test]
+    fn misspelt_parameters_are_found() {
+        assert_eq!(unknown_parameters("echo %file% %flie% %flie% 100%"), vec!["flie".to_owned()]);
+        assert!(unknown_parameters("date +%Y-%m-%d %file%").is_empty());
+    }
+
+    #[test]
+    fn the_item_reaches_the_script_as_variables_too() {
+        let directory = std::env::temp_dir().join(format!("rsimgv-script-env-{}", std::process::id()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let file = directory.join("holiday photo.tar.png");
+        let output = directory.join("out");
+        let command = format!("printf '%s|%s|%s|%s' %dir% %name% %stem% %rating% > '{}'", output.display());
+        let script = Script { name: "Env".into(), command, wait: true };
+        script.spawn(Some(&file), &[("rating", "80".to_owned())]).unwrap().wait().unwrap();
+        let expected = format!("{}|holiday photo.tar.png|holiday photo.tar|80", directory.display());
+        assert_eq!(std::fs::read_to_string(&output).unwrap(), expected);
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    #[test]
     fn a_path_the_shell_would_split_reaches_the_script_whole() {
         let directory = std::env::temp_dir().join(format!("rsimgv-scripts-{}", std::process::id()));
         std::fs::create_dir_all(&directory).unwrap();
         let file = directory.join("a b; $(echo x).png");
         let output = directory.join("out");
         let script = Script { name: "Copy".into(), command: format!("printf '%s' %file% > '{}'", output.display()), wait: true };
-        script.spawn(Some(&file)).unwrap().wait().unwrap();
+        script.spawn(Some(&file), &[]).unwrap().wait().unwrap();
         assert_eq!(std::fs::read_to_string(&output).unwrap(), file.to_string_lossy());
         let _ = std::fs::remove_dir_all(&directory);
     }
