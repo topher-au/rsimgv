@@ -929,7 +929,7 @@ impl KeybindingList {
         let content = gtk::Box::new(gtk::Orientation::Horizontal, 12);
         content.set_margin_top(2);
         content.set_margin_bottom(2);
-        content.set_margin_start(12);
+        content.set_margin_start(20);
 
         // The target the binding chooses, for an action that takes one, as it is called.
         let target = target_info(action.name).map(|info| info.title(binding.target.as_deref()));

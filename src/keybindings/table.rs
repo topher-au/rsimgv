@@ -446,6 +446,23 @@ mod tests {
     }
 
     #[test]
+    fn contexts_that_are_never_active_together_do_not_clash() {
+        let mut table = BindingTable::defaults();
+        // The folder tree, the playlist and browsing take one key for different actions without clashing, as only one
+        // of them has the focus.
+        assert!(table.add("cursor.move", "f9", Scope::Tree, None));
+        assert!(table.add("cursor.move", "f9", Scope::Playlist, None));
+        assert!(table.add("cursor.activate", "f9", Scope::Browse, None));
+        assert!(table.conflicts("cursor.activate", "f9", Scope::Browse).is_empty());
+        // Global is active with them, so a key bound there does clash.
+        assert!(table.add("cursor.activate", "f9", Scope::Global, None));
+        assert!(!table.conflicts("cursor.activate", "f9", Scope::Global).is_empty());
+        assert!(!Scope::Tree.overlaps(Scope::Browse) && !Scope::Playlist.overlaps(Scope::View) && !Scope::Tree.overlaps(Scope::Playlist));
+        // Global is active with every one of them, and the viewer with the picture and video inside it.
+        assert!(Scope::Global.overlaps(Scope::Tree) && Scope::View.overlaps(Scope::Image) && !Scope::Image.overlaps(Scope::Video));
+    }
+
+    #[test]
     fn the_default_keys_clash_only_where_a_deeper_context_takes_them_on_purpose() {
         let table = BindingTable::defaults();
         for action in all() {

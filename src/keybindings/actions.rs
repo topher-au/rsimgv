@@ -100,12 +100,12 @@ impl Scope {
     }
 
     /// Whether a chord bound in one scope could also be pressed in the other, so binding it in both is a
-    /// conflict. Global overlaps everything, and so do the playlist and the folder tree, which have the focus while browsing or viewing;
-    /// the viewer overlaps the picture and video scopes inside it.
+    /// conflict. Global overlaps everything. Browsing, the playlist, the folder tree and the viewer are never active
+    /// together, so they do not overlap one another; the viewer overlaps the picture and video scopes inside it.
     pub fn overlaps(self, other: Scope) -> bool {
         self == other
-            || matches!(self, Scope::Global | Scope::Playlist | Scope::Tree)
-            || matches!(other, Scope::Global | Scope::Playlist | Scope::Tree)
+            || matches!(self, Scope::Global)
+            || matches!(other, Scope::Global)
             || matches!((self, other), (Scope::View, Scope::Image | Scope::Video) | (Scope::Image | Scope::Video, Scope::View))
     }
 }
