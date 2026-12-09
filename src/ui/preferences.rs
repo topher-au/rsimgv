@@ -356,9 +356,7 @@ mod imp {
         #[template_child]
         pub add_script_button: TemplateChild<gtk::Button>,
         #[template_child]
-        pub edit_script_button: TemplateChild<gtk::Button>,
-        #[template_child]
-        pub remove_script_button: TemplateChild<gtk::Button>,
+        pub scripts_search: TemplateChild<gtk::SearchEntry>,
         /// The handler that keeps the size row in step with the setting; removed when the dialog closes.
         pub(super) size_handler: RefCell<Option<ChangedHandler>>,
         /// The handler that rebuilds the info list when the setting changes; removed when the dialog closes.
@@ -1073,53 +1071,67 @@ impl PreferencesDialog {
             }
         });
 
-        let list = imp.scripts_list.clone();
-        let selected_index = move || list.selected_row().map(|row| row.index() as usize);
         imp.add_script_button.connect_clicked({
             let show = show.clone();
             move |_| show(None)
         });
-        imp.edit_script_button.connect_clicked({
-            let (show, selected_index) = (show.clone(), selected_index.clone());
-            move |_| {
-                if let Some(index) = selected_index() {
-                    show(Some(index));
-                }
-            }
-        });
-        imp.remove_script_button.connect_clicked({
-            let (settings, selected_index) = (settings.clone(), selected_index.clone());
-            move |_| {
-                if let Some(index) = selected_index() {
-                    let mut scripts = read_scripts(&settings);
-                    if index < scripts.len() {
-                        scripts.remove(index);
-                        write_scripts(&settings, &scripts);
-                    }
-                }
-            }
-        });
+        // A script's row opens its editor; its button takes the script away.
+        imp.scripts_list.connect_row_activated(move |_, row| show(Some(row.index() as usize)));
 
-        // Only a selected script can be edited or removed.
-        imp.scripts_list.connect_row_selected({
-            let (edit, remove) = (imp.edit_script_button.clone(), imp.remove_script_button.clone());
-            move |_, row| {
-                edit.set_sensitive(row.is_some());
-                remove.set_sensitive(row.is_some());
+        // The list shows the scripts whose name or command has the search text.
+        let search = imp.scripts_search.clone();
+        imp.scripts_list.set_filter_func({
+            let search = search.clone();
+            move |row| {
+                let needle = search.text().to_lowercase();
+                let row = row.downcast_ref::<adw::ActionRow>();
+                needle.is_empty()
+                    || row.is_some_and(|row| {
+                        row.title().to_lowercase().contains(&needle) || row.subtitle().is_some_and(|text| text.to_lowercase().contains(&needle))
+                    })
             }
         });
+        let list = imp.scripts_list.clone();
+        search.connect_search_changed(move |_| list.invalidate_filter());
 
         // The list is rebuilt from the setting now, and again whenever the setting changes.
         let list = imp.scripts_list.clone();
+        let placeholder = gtk::Label::builder().margin_top(24).margin_bottom(24).wrap(true).css_classes(["dim-label"]).build();
+        list.set_placeholder(Some(&placeholder));
         let rebuild = move |settings: &Settings| {
             while let Some(child) = list.first_child() {
                 list.remove(&child);
             }
-            for script in read_scripts(settings) {
+            let scripts = read_scripts(settings);
+            placeholder.set_label(if scripts.is_empty() { "No scripts yet. Add one to run a command on an item." } else { "No script matches the search." });
+            for (index, script) in scripts.iter().enumerate() {
                 // A command of several lines shows its first.
                 let first = script.command.lines().next().unwrap_or_default();
                 let subtitle = if script.command.lines().nth(1).is_some() { format!("{first} …") } else { first.to_owned() };
-                let row = adw::ActionRow::builder().title(script.name.as_str()).subtitle(subtitle.as_str()).subtitle_lines(1).build();
+                let row = adw::ActionRow::builder()
+                    .title(glib::markup_escape_text(&script.name))
+                    .subtitle(glib::markup_escape_text(&subtitle))
+                    .subtitle_lines(1)
+                    .activatable(true)
+                    .build();
+                let remove = gtk::Button::builder()
+                    .icon_name("user-trash-symbolic")
+                    .tooltip_text("Remove script")
+                    .valign(gtk::Align::Center)
+                    .css_classes(["flat"])
+                    .build();
+                remove.connect_clicked({
+                    let settings = settings.clone();
+                    move |_| {
+                        let mut scripts = read_scripts(&settings);
+                        if index < scripts.len() {
+                            scripts.remove(index);
+                            write_scripts(&settings, &scripts);
+                        }
+                    }
+                });
+                row.add_suffix(&remove);
+                row.add_suffix(&gtk::Image::from_icon_name("go-next-symbolic"));
                 list.append(&row);
             }
         };
