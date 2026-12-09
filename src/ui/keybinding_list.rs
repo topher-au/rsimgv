@@ -272,6 +272,31 @@ mod imp {
                 let weak = weak.clone();
                 move |_| with_list(&weak, |list| list.update_search())
             });
+            // A header above the first of each context's rows names the context. It follows the rows that are shown,
+            // so a filtered list has a header for the contexts left.
+            list.set_header_func({
+                let weak = weak.clone();
+                move |row, before| {
+                    let Some(obj) = weak.upgrade() else { return };
+                    let bindings = obj.imp().bindings.borrow();
+                    let context_of = |row: &gtk::ListBoxRow| bindings.get(row.index() as usize).map(|(_, binding)| binding.context);
+                    let context = context_of(row);
+                    if context.is_some() && context == before.and_then(context_of) {
+                        row.set_header(None::<&gtk::Widget>);
+                        return;
+                    }
+                    let Some(context) = context else { return };
+                    let heading = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+                    heading.set_margin_top(14);
+                    heading.set_margin_bottom(4);
+                    heading.set_margin_start(12);
+                    heading.append(&gtk::Image::from_icon_name(context.icon()));
+                    let title = gtk::Label::new(Some(context.title()));
+                    title.add_css_class("heading");
+                    heading.append(&title);
+                    row.set_header(Some(&heading));
+                }
+            });
             // A row shows when its binding has the keybind and context filtered to, if any, and its action or chord
             // matches the search text.
             list.set_filter_func({
@@ -368,6 +393,11 @@ mod imp {
     }
 
     /// The position of `group` in `GROUPS`, so the groups sort in the order the picker lists them.
+    /// Where `scope` comes in the order the contexts are listed in.
+    pub(super) fn scope_rank(scope: Scope) -> usize {
+        Scope::ALL.iter().position(|other| *other == scope).unwrap_or(Scope::ALL.len())
+    }
+
     fn group_rank(group: &str) -> usize {
         GROUPS.iter().position(|(label, _)| *label == group).unwrap_or(usize::MAX)
     }
@@ -566,12 +596,17 @@ impl KeybindingList {
         let mut bindings = Vec::new();
         for action in all() {
             for binding in keybindings::with_table(|table| table.bindings(action.name).to_vec()) {
-                let clashes = keybindings::with_table(|table| table.conflicts(action.name, &binding.chord, binding.context));
-                list.append(&self.binding_row(action, &binding, &clashes));
                 bindings.push((action, binding));
             }
         }
+        // The bindings go context by context, and alphabetically by action within each, as the headers show them.
+        bindings.sort_by_cached_key(|(action, binding)| (imp::scope_rank(binding.context), action.label.to_lowercase(), binding.chord.clone()));
+        for (action, binding) in &bindings {
+            let clashes = keybindings::with_table(|table| table.conflicts(action.name, &binding.chord, binding.context));
+            list.append(&self.binding_row(action, binding, &clashes));
+        }
         imp.bindings.replace(bindings);
+        list.invalidate_headers();
         list.invalidate_filter();
         self.update_conflicts();
         let changed = imp.snapshot.borrow().as_ref().is_some_and(|snapshot| keybindings::with_table(|table| *table != *snapshot));
@@ -873,8 +908,8 @@ impl KeybindingList {
         });
     }
 
-    /// A row: the action's icon and label, the value it passes if it takes one, then the context it is active in and
-    /// the binding's keys.
+    /// A row: the action's icon and label, the value it passes if it takes one, then the binding's keys. The context
+    /// it is active in is the header above it.
     fn binding_row(&self, action: &'static ActionInfo, binding: &Binding, clashes: &[(&'static ActionInfo, Scope)]) -> gtk::ListBoxRow {
         // The tooltip outlives this call, so it keeps its own copy.
         let clashes = clashes.to_vec();
@@ -918,20 +953,7 @@ impl KeybindingList {
         }
         content.append(&label);
 
-        // The context has a fixed width, with its icon before its name. The binding is right-aligned in a slot that
-        // shares its width with every other row's, so the column is as wide as its widest binding.
         let context = binding.context;
-        let context_cell = gtk::Box::new(gtk::Orientation::Horizontal, 0);
-        context_cell.add_css_class("binding-context");
-        context_cell.set_width_request(130);
-        // The cell keeps its width, and its name fills it, pushed to the right.
-        context_cell.set_hexpand(false);
-        let context_label = gtk::Label::new(Some(context.title()));
-        context_label.add_css_class("dim-label");
-        context_label.set_xalign(1.0);
-        context_label.set_hexpand(true);
-        context_cell.append(&context_label);
-        content.append(&context_cell);
 
         let binding_keys = KeybindLabel::new(chord);
         binding_keys.set_halign(gtk::Align::End);
