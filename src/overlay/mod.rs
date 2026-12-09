@@ -1121,17 +1121,6 @@ impl Element {
     }
 }
 
-/// What the older, separate settings of the status overlay said.
-#[derive(Debug, Clone, PartialEq)]
-pub struct Legacy {
-    pub status_enabled: bool,
-    pub status_position: String,
-}
-
-/// The text of the status bar under the picture as a template: the item's number, its name, and what is known of the file.
-const FILE_INFO_TEMPLATE: &str =
-    "[${playlist-pos}/${playlist-count}]  ${filename}${?resolution:  ${resolution}}${?fps:  ${fps}}${?file-size:  ${file-size}}";
-
 /// The space between the frame's edge and the elements, in pixels, unless a place says otherwise, and the most it can be.
 pub const DEFAULT_MARGIN: i32 = 12;
 pub const MARGIN_RANGE: (i32, i32) = (0, 200);
@@ -1150,27 +1139,10 @@ impl Default for Layout {
 }
 
 impl Layout {
-    /// The layout that looks as the older settings did, with elements that are off, to turn on and change.
-    pub fn from_legacy(legacy: &Legacy) -> Self {
-        let mut info = Element::new("File info", Slot::from_name(&legacy.status_position).unwrap_or(Slot::BOTTOM_MIDDLE), FILE_INFO_TEMPLATE);
-        info.enabled = legacy.status_enabled;
-        info.fullscreen_only = true;
-        info.style.background_opacity = 0.45;
-
-        let mut elements = vec![info, Element::of_kind(Kind::Messages, Slot::BOTTOM_MIDDLE)];
-        elements.extend(Self::examples());
-        Self { elements, ..Self::default() }
-    }
-
-    /// Elements that are off, to turn on and change: the playback status at the top left, and the speed at the top right.
-    pub fn examples() -> Vec<Element> {
-        let mut status = Element::of_kind(Kind::Status, Slot::TOP_LEFT);
-        let mut speed = Element::new("Speed", Slot::TOP_RIGHT, "${speed}x");
-        speed.items = Items::Videos;
-        for element in [&mut status, &mut speed] {
-            element.enabled = false;
-        }
-        vec![status, speed]
+    /// The layout rsimgv starts with, and the one the settings have while none is saved: the playback status, the
+    /// notification messages, the media info bar, the volume, the view history and the slideshow countdown.
+    pub fn standard() -> Self {
+        Self::from_json(include_str!("default_layout.json")).unwrap_or_default()
     }
 
     /// The space between the frame's edge and the elements in `slot`, in pixels. A place in the middle of a side has none on
@@ -1241,13 +1213,6 @@ impl Layout {
 mod tests {
     use super::*;
 
-    fn legacy() -> Legacy {
-        Legacy {
-            status_enabled: false,
-            status_position: "bottom-middle".to_owned(),
-        }
-    }
-
     #[test]
     fn slots_are_named_and_found_by_name() {
         assert_eq!(Slot::all().count(), 9);
@@ -1261,7 +1226,7 @@ mod tests {
 
     #[test]
     fn a_layout_survives_being_saved() {
-        let mut layout = Layout::from_legacy(&legacy());
+        let mut layout = Layout::standard();
         layout.elements[0].style.opacity = 0.5;
         layout.elements[3].enabled = true;
         layout.elements[3].visibility = Visibility::Paused;
@@ -1425,13 +1390,28 @@ mod tests {
     }
 
     #[test]
-    fn the_older_settings_become_elements() {
-        let layout = Layout::from_legacy(&Legacy { status_enabled: true, status_position: "top-left".to_owned(), ..legacy() });
-        let (info, messages) = (&layout.elements[0], &layout.elements[1]);
-        assert!(info.enabled && info.fullscreen_only);
-        assert_eq!(info.slot, Slot::TOP_LEFT);
-        assert_eq!((messages.kind, messages.slot, messages.enabled), (Kind::Messages, Slot::BOTTOM_MIDDLE, true));
-        assert!(layout.elements[2..].iter().all(|element| !element.enabled), "the examples are off");
+    fn the_standard_layout_has_the_usual_elements_in_their_places() {
+        let layout = Layout::standard();
+        let found: Vec<(&str, Kind, Slot)> = layout.elements.iter().map(|element| (element.name.as_str(), element.kind, element.slot)).collect();
+        assert_eq!(
+            found,
+            [
+                ("Media status", Kind::Status, Slot::TOP_LEFT),
+                ("Notification messages", Kind::Messages, Slot::BOTTOM_RIGHT),
+                ("Media Info Bar", Kind::Template, Slot::BOTTOM_LEFT),
+                ("Volume display", Kind::Volume, Slot { row: 1, column: 2 }),
+                ("View History", Kind::History, Slot::TOP_RIGHT),
+                ("Slideshow countdown", Kind::Countdown, Slot::TOP_MIDDLE),
+            ]
+        );
+        assert!(layout.elements.iter().all(|element| element.enabled));
+        let info = &layout.elements[2];
+        assert!(info.fullscreen_only && info.style.opacity == 0.65 && info.style.font_size == 12.0);
+        assert!(info.template.starts_with("[ ${?playlist-pos:"));
+        let status = &layout.elements[0];
+        assert_eq!((status.items, status.spacing, status.style.font_size, status.style.stroke_on), (Items::Videos, 0, 24.0, true));
+        assert!(Slot::all().all(|slot| layout.margin(slot) == DEFAULT_MARGIN));
+        assert_eq!(Layout::from_json(&layout.to_json()), Some(layout), "it survives being saved");
     }
 
     #[test]

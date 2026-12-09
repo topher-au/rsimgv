@@ -17,23 +17,16 @@ use super::media_viewer::MAX_VOLUME;
 use super::rotated_label::RotatedLabel;
 
 use crate::overlay::template::Template;
-use crate::overlay::{ChildAlign, CountdownShape, TRIGGERS, DEFAULT_MARGIN, plain_icon, sample, Element, FilenameWrap, IconStyle, Items, Kind, Layout, Legacy, Slot, Style, TextAlign, Visibility};
+use crate::overlay::{ChildAlign, CountdownShape, TRIGGERS, DEFAULT_MARGIN, plain_icon, sample, Element, FilenameWrap, IconStyle, Items, Kind, Layout, Slot, Style, TextAlign, Visibility};
 
 /// The space between one element and the next, in pixels.
 const SPACING: i32 = 6;
 /// The width of a media status's state icon, in characters.
 const ICON_CHARS: i32 = 2;
 
-/// The layout the settings say: the one saved by the configuration page, or the older settings' while none is saved.
+/// The layout the settings say: the one saved by the configuration page, or the standard one while none is saved.
 pub fn layout_from_settings(settings: &Settings) -> Layout {
-    let saved = settings.string("viewer.overlay-layout");
-    if let Some(layout) = Layout::from_json(&saved) {
-        return layout;
-    }
-    Layout::from_legacy(&Legacy {
-        status_enabled: settings.boolean("viewer.status-bar.shown"),
-        status_position: settings.string("viewer.status-bar.overlay-position").to_string(),
-    })
+    Layout::from_json(&settings.string("viewer.overlay-layout")).unwrap_or_else(Layout::standard)
 }
 
 /// Keeps the column of the place `slot` `margin` pixels from the edges of the frame that it is at. A place in the middle

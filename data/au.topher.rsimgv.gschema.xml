@@ -347,7 +347,7 @@
     </key>
     <key name="overlay-layout" type="s">
       <default>""</default>
-      <summary>The elements of the media overlay and where they sit, as JSON. While empty, the older status overlay settings make the layout</summary>
+      <summary>The elements of the media overlay and where they sit, as nested settings; what an element leaves out takes its usual value. While empty, the standard layout is used</summary>
     </key>
     <key name="folder-end" type="s">
       <choices>
