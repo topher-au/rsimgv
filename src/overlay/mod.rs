@@ -82,8 +82,8 @@ pub fn sample(name: &str) -> Option<String> {
         "favourite" => "yes",
         "countdown" => "3",
         "history" => return Some(format!("{}  {}", sample("history-views")?, sample("history-time")?)),
-        "history-views" => return Some(format!("{} 3 views", plain_icon("\u{1f441}"))),
-        "history-time" => return Some(format!("{} viewed 2m 50s", plain_icon("\u{23f1}"))),
+        "history-views" => return Some(format!("{} 3 views", "\u{1f441}\u{fe0f}")),
+        "history-time" => return Some(format!("{} viewed 2m 50s", "\u{23f1}\u{fe0f}")),
         _ => return None,
     };
     Some(value.to_owned())

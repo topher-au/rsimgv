@@ -2400,12 +2400,12 @@ impl MediaViewer {
         if counted {
             let mut parts = Vec::new();
             if views > 0 {
-                let text = format!("{} {views} view{}", crate::overlay::plain_icon("\u{1f441}"), if views == 1 { "" } else { "s" });
+                let text = format!("{} {views} view{}", "\u{1f441}\u{fe0f}", if views == 1 { "" } else { "s" });
                 values.insert("history-views", text.clone());
                 parts.push(text);
             }
             if watched >= 0.5 {
-                let text = format!("{} viewed {}", crate::overlay::plain_icon("\u{23f1}"), format_duration(watched));
+                let text = format!("{} viewed {}", "\u{23f1}\u{fe0f}", format_duration(watched));
                 values.insert("history-time", text.clone());
                 parts.push(text);
             }
