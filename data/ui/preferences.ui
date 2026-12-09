@@ -196,8 +196,8 @@
                         </child>
                         <child>
                           <object class="AdwPreferencesPage">
-                            <property name="title">Remembered</property>
-                            <property name="icon-name">document-open-recent-symbolic</property>
+                            <property name="title">Per-File Settings</property>
+                            <property name="icon-name">view-visible-symbolic</property>
                             <child>
                               <object class="AdwPreferencesGroup">
                                 <property name="title">File settings</property>
