@@ -1,8 +1,8 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <interface>
   <template class="RsimgvPreferencesDialog" parent="AdwDialog">
-    <property name="content-width">760</property>
-    <property name="content-height">620</property>
+    <property name="content-width">960</property>
+    <property name="content-height">780</property>
     <property name="child">
       <object class="AdwNavigationSplitView">
         <property name="sidebar">
