@@ -116,7 +116,8 @@ impl State {
             next.retain(|other, _| !other.starts_with(&below));
             match value {
                 Some(value) => {
-                    next.insert(path, storage::from_variant(&value));
+                    let written = storage::from_variant_at(&path, &value);
+                    next.insert(path, written);
                 }
                 None => {
                     next.remove(&path);
