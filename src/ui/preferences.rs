@@ -7,7 +7,7 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use adw::prelude::{
-    ActionRowExt, AdwDialogExt, AlertDialogExt, ComboRowExt, EntryRowExt, PreferencesGroupExt, PreferencesPageExt,
+    ActionRowExt, AdwDialogExt, AlertDialogExt, ComboRowExt, EntryRowExt, ExpanderRowExt, PreferencesGroupExt, PreferencesPageExt,
     PreferencesRowExt,
 };
 use adw::subclass::prelude::*;
@@ -913,52 +913,142 @@ impl PreferencesDialog {
         let editing: Rc<Cell<Option<usize>>> = Rc::new(Cell::new(None));
 
         let name_row = adw::EntryRow::builder().title("Name").build();
-        let command_row = adw::EntryRow::builder().title("Command").build();
-        let wait_row = adw::SwitchRow::builder().title("Wait to finish").build();
-        let fields = adw::PreferencesGroup::builder().description("Keywords: %file%").build();
-        fields.add(&name_row);
-        fields.add(&command_row);
-        fields.add(&wait_row);
+        let name_group = adw::PreferencesGroup::new();
+        name_group.add(&name_row);
+
+        // The command is a few lines of shell, so it gets a box of its own, in a monospace font.
+        let command_view = gtk::TextView::builder()
+            .monospace(true)
+            .wrap_mode(gtk::WrapMode::WordChar)
+            .accepts_tab(false)
+            .top_margin(8)
+            .bottom_margin(8)
+            .left_margin(10)
+            .right_margin(10)
+            .build();
+        let command_box = gtk::ScrolledWindow::builder()
+            .child(&command_view)
+            .min_content_height(110)
+            .hscrollbar_policy(gtk::PolicyType::Never)
+            .css_classes(["card"])
+            .build();
+        let command_hint = gtk::Label::builder().xalign(0.0).wrap(true).margin_top(6).css_classes(["caption", "dim-label"]).build();
+        let command_group = adw::PreferencesGroup::builder()
+            .title("Command")
+            .description("Run by your shell. Parameters such as %file% stand for the item it is run on.")
+            .build();
+        command_group.add(&command_box);
+        command_group.add(&command_hint);
+
+        let wait_row = adw::SwitchRow::builder()
+            .title("Wait to finish")
+            .subtitle("Lists the folder again when the script ends, so what it changes shows in the grid")
+            .build();
+        let wait_group = adw::PreferencesGroup::new();
+        wait_group.add(&wait_row);
+
+        // Each parameter is a row that adds it to the command where the cursor is.
+        let parameters = adw::ExpanderRow::builder()
+            .title("Parameters")
+            .subtitle("Choose one to add it to the command")
+            .build();
+        for (name, description) in crate::services::scripts::PARAMETERS {
+            let row = adw::ActionRow::builder()
+                .title(format!("%{name}%"))
+                .subtitle(*description)
+                .activatable(true)
+                .css_classes(["monospace"])
+                .build();
+            row.add_suffix(&gtk::Image::from_icon_name("list-add-symbolic"));
+            let (buffer, view) = (command_view.buffer(), command_view.clone());
+            let text = format!("%{name}%");
+            row.connect_activated(move |_| {
+                buffer.insert_at_cursor(&text);
+                view.grab_focus();
+            });
+            parameters.add_row(&row);
+        }
+        let parameter_group = adw::PreferencesGroup::builder()
+            .description("Each parameter is also in the script's environment, as a variable such as $RSIMGV_FILE. One that the item has no value for is empty.")
+            .build();
+        parameter_group.add(&parameters);
+
         let page = adw::PreferencesPage::new();
-        page.add(&fields);
+        for group in [&name_group, &command_group, &wait_group, &parameter_group] {
+            page.add(group);
+        }
         let cancel = gtk::Button::with_label("Cancel");
         let save = gtk::Button::builder().label("Create").css_classes(["suggested-action"]).sensitive(false).build();
         let header = adw::HeaderBar::new();
+        header.set_show_start_title_buttons(false);
+        header.set_show_end_title_buttons(false);
         header.pack_start(&cancel);
         header.pack_end(&save);
         let view = adw::ToolbarView::new();
         view.add_top_bar(&header);
         view.set_content(Some(&page));
-        let script_dialog = adw::Dialog::builder().content_width(420).child(&view).build();
+        let script_dialog = adw::Dialog::builder().content_width(520).content_height(640).child(&view).build();
 
-        // Saving needs a name and a command.
-        let update_save = {
-            let (name_row, command_row, save) = (name_row.clone(), command_row.clone(), save.clone());
-            move || save.set_sensitive(!name_row.text().trim().is_empty() && !command_row.text().trim().is_empty())
+        // The text of the command, whatever lines it has.
+        let command_text = {
+            let buffer = command_view.buffer();
+            move || buffer.text(&buffer.start_iter(), &buffer.end_iter(), false).trim().to_owned()
+        };
+
+        // Saving needs a name and a command, and the hint says what the command will do.
+        let update = {
+            let (name_row, save, command_hint, command_text) = (name_row.clone(), save.clone(), command_hint.clone(), command_text.clone());
+            move || {
+                let command = command_text();
+                save.set_sensitive(!name_row.text().trim().is_empty() && !command.is_empty());
+                let unknown = crate::services::scripts::unknown_parameters(&command);
+                let uses_item = Script { command, ..Script::default() }.uses_file();
+                command_hint.set_visible(true);
+                if unknown.is_empty() {
+                    command_hint.remove_css_class("error");
+                    command_hint.add_css_class("dim-label");
+                    command_hint.set_label(if uses_item {
+                        "Runs on the item in front of you: the picture or video that is open, or the one selected in the browser."
+                    } else {
+                        "Does not use an item, so it runs on its own."
+                    });
+                } else {
+                    let names: Vec<String> = unknown.iter().map(|name| format!("%{name}%")).collect();
+                    command_hint.remove_css_class("dim-label");
+                    command_hint.add_css_class("error");
+                    command_hint.set_label(&format!("Not a parameter: {}. It stays in the command as it is.", names.join(", ")));
+                }
+            }
         };
         name_row.connect_changed({
-            let update_save = update_save.clone();
-            move |_| update_save()
+            let update = update.clone();
+            move |_| update()
         });
-        command_row.connect_changed(move |_| update_save());
+        command_view.buffer().connect_changed({
+            let update = update.clone();
+            move |_| update()
+        });
 
         // Opens the dialog empty for a new script, or filled in for the script at `index`.
         let parent = self.downgrade();
         let show = {
-            let (script_dialog, name_row, command_row, wait_row, save, editing) =
-                (script_dialog.clone(), name_row.clone(), command_row.clone(), wait_row.clone(), save.clone(), editing.clone());
+            let (script_dialog, name_row, command_view, wait_row, save, editing, parameters) =
+                (script_dialog.clone(), name_row.clone(), command_view.clone(), wait_row.clone(), save.clone(), editing.clone(), parameters.clone());
             let settings = settings.clone();
             move |index: Option<usize>| {
                 let script = index.and_then(|index| read_scripts(&settings).get(index).cloned()).unwrap_or_default();
                 name_row.set_text(&script.name);
-                command_row.set_text(&script.command);
+                command_view.buffer().set_text(&script.command);
                 wait_row.set_active(script.wait);
-                script_dialog.set_title(if index.is_some() { "Edit script" } else { "New application/script" });
+                parameters.set_expanded(false);
+                script_dialog.set_title(if index.is_some() { "Edit Script" } else { "New Script" });
                 save.set_label(if index.is_some() { "Save" } else { "Create" });
                 editing.set(index);
+                update();
                 if let Some(parent) = parent.upgrade() {
                     script_dialog.present(Some(&parent));
                 }
+                name_row.grab_focus();
             }
         };
 
@@ -969,15 +1059,10 @@ impl PreferencesDialog {
             }
         });
         save.connect_clicked({
-            let (script_dialog, name_row, command_row, wait_row, editing) =
-                (script_dialog.clone(), name_row.clone(), command_row.clone(), wait_row.clone(), editing.clone());
+            let (script_dialog, name_row, wait_row, editing) = (script_dialog.clone(), name_row.clone(), wait_row.clone(), editing.clone());
             let settings = settings.clone();
             move |_| {
-                let script = Script {
-                    name: name_row.text().trim().to_owned(),
-                    command: command_row.text().trim().to_owned(),
-                    wait: wait_row.is_active(),
-                };
+                let script = Script { name: name_row.text().trim().to_owned(), command: command_text(), wait: wait_row.is_active() };
                 let mut scripts = read_scripts(&settings);
                 match editing.get() {
                     Some(index) if index < scripts.len() => scripts[index] = script,
@@ -1031,7 +1116,10 @@ impl PreferencesDialog {
                 list.remove(&child);
             }
             for script in read_scripts(settings) {
-                let row = adw::ActionRow::builder().title(script.name.as_str()).subtitle(script.command.as_str()).build();
+                // A command of several lines shows its first.
+                let first = script.command.lines().next().unwrap_or_default();
+                let subtitle = if script.command.lines().nth(1).is_some() { format!("{first} …") } else { first.to_owned() };
+                let row = adw::ActionRow::builder().title(script.name.as_str()).subtitle(subtitle.as_str()).subtitle_lines(1).build();
                 list.append(&row);
             }
         };

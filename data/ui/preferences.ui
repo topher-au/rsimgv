@@ -1844,7 +1844,7 @@
                             <property name="icon-name">utilities-terminal-symbolic</property>
                             <child>
                               <object class="AdwPreferencesGroup">
-                                <property name="description">A script is an external command, run by your shell, that can take parameters: %file% in a command stands for the path of the item it is run on. Scripts do nothing on their own; each one becomes an action that you trigger with a keybinding or from the playlistwith a keybinding, a button or the playlist&apos;s Open with menuapos;s Open with menu.</property>
+                                <property name="description">A script is an external command, run by your shell, that can take parameters: %file% in a command stands for the path of the item it is run on, and %dir%, %name%, %rating% and others for more about it. Scripts do nothing on their own; each one becomes an action that you trigger with a keybinding or from the playlistwith a keybinding, a button or the playlist&apos;s Open with menuapos;s Open with menu.</property>
                                 <child>
                                   <object class="GtkBox">
                                     <property name="spacing">6</property>
