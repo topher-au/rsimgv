@@ -39,6 +39,9 @@ pub const PROPERTIES: &[(&str, &str)] = &[
     ("rating", "The item's rating as stars, such as ★★★☆☆, or nothing if it has none"),
     ("rating-percent", "The item's rating from 1 to 100, or nothing if it has none"),
     ("favourite", "yes, while the item is a favourite"),
+    ("history", "The views and the watch time as 👁 3 views and ⏱ viewed 2m 50s, leaving out what the history settings do not count"),
+    ("history-views", "The views as 👁 3 views, or nothing while they are not counted or there are none"),
+    ("history-time", "The watch time as ⏱ viewed 2m 50s, or nothing while it is not counted or there is none"),
     ("countdown", "The seconds left before the slideshow moves on from a picture"),
 ];
 
@@ -78,6 +81,9 @@ pub fn sample(name: &str) -> Option<String> {
         "rating-percent" => "80",
         "favourite" => "yes",
         "countdown" => "3",
+        "history" => return Some(format!("{}  {}", sample("history-views")?, sample("history-time")?)),
+        "history-views" => return Some(format!("{} 3 views", plain_icon("\u{1f441}"))),
+        "history-time" => return Some(format!("{} viewed 2m 50s", plain_icon("\u{23f1}"))),
         _ => return None,
     };
     Some(value.to_owned())
@@ -140,6 +146,8 @@ pub enum Kind {
     Messages,
     /// The time left before the slideshow moves on from a picture, as a bar or a circle, and as text.
     Countdown,
+    /// How many times the item has been viewed and how long it has been watched, with an icon for each.
+    History,
 }
 
 /// What an element that comes up for a while after a change is waiting for the change of.
@@ -156,8 +164,8 @@ pub enum Trigger {
 pub const TRIGGERS: usize = 5;
 
 impl Kind {
-    pub const ALL: [Kind; 8] =
-        [Kind::Volume, Kind::Speed, Kind::Rotation, Kind::Zoom, Kind::Status, Kind::Messages, Kind::Countdown, Kind::Template];
+    pub const ALL: [Kind; 9] =
+        [Kind::Volume, Kind::Speed, Kind::Rotation, Kind::Zoom, Kind::Status, Kind::Messages, Kind::Countdown, Kind::History, Kind::Template];
 
     pub fn name(self) -> &'static str {
         match self {
@@ -169,6 +177,7 @@ impl Kind {
             Kind::Status => "status",
             Kind::Messages => "messages",
             Kind::Countdown => "countdown",
+            Kind::History => "history",
         }
     }
 
@@ -183,6 +192,7 @@ impl Kind {
             Kind::Status => "Media status",
             Kind::Messages => "Notification messages",
             Kind::Countdown => "Slideshow countdown",
+            Kind::History => "View History",
         }
     }
 
@@ -212,6 +222,7 @@ impl Kind {
             "status" => Kind::Status,
             "messages" => Kind::Messages,
             "countdown" => Kind::Countdown,
+            "history" => Kind::History,
             _ => Kind::Template,
         }
     }
@@ -842,7 +853,7 @@ impl Element {
                 element.spacing = 10;
             }
             Kind::Template => element.template = "${filename}".to_owned(),
-            Kind::Messages => {}
+            Kind::Messages | Kind::History => {}
             Kind::Countdown => {
                 element.template = DEFAULT_COUNTDOWN_TEMPLATE.to_owned();
                 element.items = Items::Pictures;
@@ -868,6 +879,7 @@ impl Element {
             Kind::Speed => self.speed_format.template().to_owned(),
             Kind::Rotation => self.rotation_format.template().to_owned(),
             Kind::Zoom => "${zoom}%".to_owned(),
+            Kind::History => "${history}".to_owned(),
             Kind::Status => {
                 let mut pieces = Vec::new();
                 if self.shows_part("time") {

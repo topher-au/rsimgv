@@ -2394,6 +2394,25 @@ impl MediaViewer {
         values.insert("views", views.to_string());
         values.insert("rating", imp.watch_rating.get().map_or_else(String::new, rating_text));
         values.insert("watch-time", format_duration(watched));
+        // The history as the widget shows it, each part left out while the settings do not count it, or it is empty.
+        let history = imp.history.get();
+        let counted = history.enabled && history.show_stats && if imp.media.borrow().is_some() { history.videos } else { history.images };
+        if counted {
+            let mut parts = Vec::new();
+            if views > 0 {
+                let text = format!("{} {views} view{}", crate::overlay::plain_icon("\u{1f441}"), if views == 1 { "" } else { "s" });
+                values.insert("history-views", text.clone());
+                parts.push(text);
+            }
+            if watched >= 0.5 {
+                let text = format!("{} viewed {}", crate::overlay::plain_icon("\u{23f1}"), format_duration(watched));
+                values.insert("history-time", text.clone());
+                parts.push(text);
+            }
+            if !parts.is_empty() {
+                values.insert("history", parts.join("  "));
+            }
+        }
         if let Some(rating) = imp.watch_rating.get() {
             values.insert("rating-percent", rating.to_string());
         }

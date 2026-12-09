@@ -214,7 +214,8 @@ impl Editor {
             Kind::Countdown => {
                 tabs.add_titled_with_icon(&self.countdown_tab(&element), Some("content"), "Countdown", "alarm-symbolic");
             }
-            Kind::Messages => {}
+            // The text is the history's own, so there is nothing to choose of it.
+            Kind::Messages | Kind::History => {}
         }
         tabs.add_titled_with_icon(&self.look_tab(&element), Some("look"), "Look", "applications-graphics-symbolic");
         tabs.add_titled_with_icon(&self.effects_tab(&element), Some("effects"), "Effects", "display-brightness-symbolic");
@@ -1271,7 +1272,7 @@ pub(crate) mod tests {
             for name in ["general", "look", "effects"] {
                 assert!(tabs.child_by_name(name).is_some(), "{kind:?} has {name}");
             }
-            assert_eq!(tabs.child_by_name("content").is_some(), kind != Kind::Messages, "{kind:?}'s own tab");
+            assert_eq!(tabs.child_by_name("content").is_some(), !matches!(kind, Kind::Messages | Kind::History), "{kind:?}'s own tab");
             assert_eq!(tabs.child_by_name("filename").is_some(), kind == Kind::Status, "{kind:?}'s filename tab");
             editor.close_editor();
         }
