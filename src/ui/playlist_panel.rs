@@ -457,6 +457,9 @@ impl PlaylistPanel {
         self.scroll_target.set(Some(row));
         let target = self.scroll_target.clone();
         let frames = Cell::new(0u32);
+        // Which edge the row is brought to is decided once, as the view's idea of where the row is changes while it
+        // lays out, and a scroll that went one way must not be undone by one the other way.
+        let edge: Cell<Option<Edge>> = Cell::new(None);
         let view = self.view.downgrade();
         self.view.add_tick_callback(move |_, _| {
             if revision.get() != this {
@@ -464,7 +467,7 @@ impl PlaylistPanel {
             }
             frames.set(frames.get() + 1);
             if let Some(view) = view.upgrade() {
-                reveal_row(&view, row);
+                edge.set(reveal_row(&view, row, edge.get()));
             }
             if frames.get() < FRAMES {
                 return glib::ControlFlow::Continue;
@@ -495,24 +498,39 @@ impl PlaylistPanel {
     }
 }
 
-/// The number cell's text: the item's place, or the marker for the one shown.
+/// The edge of the visible rows that a row is brought to.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Edge {
+    Top,
+    Bottom,
+}
+
 /// Scrolls `view` just far enough to show `row`: to the row at the top edge if it is above the visible rows, to the row at
 /// the bottom edge if it is below them, and not at all if it is already shown. The rows are taken to be of equal height.
-fn reveal_row(view: &gtk::ColumnView, row: u32) {
-    let Some(adjustment) = view.vadjustment() else { return };
+/// With `edge`, the edge an earlier call chose, it only scrolls that way. Returns the edge the row is being brought to.
+fn reveal_row(view: &gtk::ColumnView, row: u32, edge: Option<Edge>) -> Option<Edge> {
+    let adjustment = view.vadjustment()?;
     let count = view.model().map_or(0, |model| model.n_items());
     if count == 0 {
-        return;
+        return edge;
     }
     let height = (adjustment.upper() - adjustment.lower()) / f64::from(count);
     let top = adjustment.lower() + height * f64::from(row);
     let bottom = top + height;
     let (value, page) = (adjustment.value(), adjustment.page_size());
-    if top < value {
-        adjustment.set_value(top);
+    let edge = edge.or(if top < value {
+        Some(Edge::Top)
     } else if bottom > value + page {
-        adjustment.set_value(bottom - page);
+        Some(Edge::Bottom)
+    } else {
+        None
+    });
+    match edge {
+        Some(Edge::Top) if top < value => adjustment.set_value(top),
+        Some(Edge::Bottom) if bottom > value + page => adjustment.set_value(bottom - page),
+        _ => {}
     }
+    edge
 }
 
 /// Gives the row that `list_item` is in the `current-item` class while `current` is set, so the current item can be styled.
@@ -532,6 +550,7 @@ fn mark_current_row(list_item: &gtk::ListItem, current: bool) {
     }
 }
 
+/// The number cell's text: the item's place, or the marker for the one shown.
 fn number_text(position: u32) -> String {
     (position + 1).to_string()
 }

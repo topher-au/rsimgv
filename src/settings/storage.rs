@@ -12,6 +12,10 @@
 //! A mapping is always a group. Booleans, numbers and strings are YAML scalars, and arrays and tuples of them are
 //! sequences. A value of any other type, such as a dictionary, is a string holding its GVariant text.
 //!
+//! A few settings are strings that hold JSON, such as the overlay layout. They are written as the nested YAML the JSON
+//! describes, so the file can be read and edited by hand, and read back as the JSON text; an older file that has them as
+//! a string holding JSON is still read. They are the ones `STRUCTURED` lists.
+//!
 //! The file is read without the schema, and each value takes its type when GSettings asks for it, which says the type.
 //! A value that does not fit reads as absent, and stays as it was written, so a save never discards it.
 
@@ -22,6 +26,14 @@ use anyhow::{bail, Context};
 use glib::prelude::ToVariant;
 use gtk::glib;
 use serde_yaml_ng::{Mapping, Value};
+
+/// The settings that are strings of JSON, which the file holds as nested YAML. They are named by the end of their key path.
+const STRUCTURED: &[&str] = &["/viewer/overlay-layout"];
+
+/// Whether the setting at `path` is one of the `STRUCTURED` settings.
+fn is_structured(path: &str) -> bool {
+    STRUCTURED.iter().any(|name| path.ends_with(name))
+}
 
 /// The settings in a file, by full key path, as they were written.
 pub type Document = BTreeMap<String, Value>;
@@ -48,7 +60,7 @@ fn walk(node: &Mapping, prefix: &str, document: &mut Document) {
         };
         let path = format!("{prefix}{name}");
         match value {
-            Value::Mapping(inner) => walk(inner, &format!("{path}/"), document),
+            Value::Mapping(inner) if !is_structured(&path) => walk(inner, &format!("{path}/"), document),
             _ => {
                 document.insert(path, value.clone());
             }
@@ -87,7 +99,8 @@ pub fn to_variant(value: &Value, ty: &glib::VariantTy) -> Option<glib::Variant> 
         "x" => value.as_i64().map(|n| n.to_variant()),
         "t" => value.as_u64().map(|n| n.to_variant()),
         "d" => value.as_f64().map(|n| n.to_variant()),
-        "s" => value.as_str().map(|s| s.to_variant()),
+        // A string of JSON may be written as the nested YAML it describes.
+        "s" => value.as_str().map(str::to_owned).or_else(|| structured_text(value)).map(|s| s.to_variant()),
         _ if ty.is_array() => {
             let items: Option<Vec<_>> = value.as_sequence()?.iter().map(|item| to_variant(item, ty.element())).collect();
             Some(glib::Variant::array_from_iter_with_type(ty.element(), items?))
@@ -101,6 +114,22 @@ pub fn to_variant(value: &Value, ty: &glib::VariantTy) -> Option<glib::Variant> 
             Some(glib::Variant::tuple_from_iter(items?))
         }
     }
+}
+
+/// The JSON text of a YAML mapping or sequence, with its keys in the order they were written, or nothing for any other value.
+fn structured_text(value: &Value) -> Option<String> {
+    matches!(value, Value::Mapping(_) | Value::Sequence(_)).then(|| serde_json::to_string(value).ok()).flatten()
+}
+
+/// The value to write for `variant`, the setting at `path`. A string of JSON that is one of the `STRUCTURED` settings is
+/// written as the nested YAML it describes.
+pub fn from_variant_at(path: &str, variant: &glib::Variant) -> Value {
+    let structured = Some(variant)
+        .filter(|variant| is_structured(path) && variant.type_().as_str() == "s")
+        .and_then(|variant| variant.str())
+        .and_then(|text| serde_json::from_str::<Value>(text).ok())
+        .filter(|value| matches!(value, Value::Mapping(_)));
+    structured.unwrap_or_else(|| from_variant(variant))
 }
 
 /// The value to write for `variant`.
@@ -256,6 +285,25 @@ mod tests {
         assert_eq!(written("as", "['size', 'modified']"), yaml("[size, modified]"));
         assert_eq!(written("(sb)", "('name', true)"), yaml("[name, true]"));
         assert_eq!(written("a{si}", "{'a': 1}"), Value::String("{'a': 1}".to_owned()), "a dictionary is its GVariant text");
+    }
+
+    #[test]
+    fn json_settings_are_written_as_nested_yaml_and_read_back_as_json() {
+        let json = r#"{"version":1,"elements":[{"name":"Media status","enabled":true,"slot":"top-left","bar-width":360}]}"#;
+        let path = "/test/viewer/overlay-layout";
+        let mut document = Document::new();
+        document.insert(path.to_owned(), from_variant_at(path, &json.to_variant()));
+        let text = serialize(&document, ROOT).unwrap();
+        assert!(text.contains("elements:\n  - name: Media status"), "the layout is nested, not a string:\n{text}");
+        let parsed = parse(&text, ROOT).unwrap();
+        assert_eq!(parsed.len(), 1, "the layout is one setting, not a group of them");
+        let back = to_variant(&parsed[path], ty("s")).unwrap();
+        let (before, after): (serde_json::Value, serde_json::Value) =
+            (serde_json::from_str(json).unwrap(), serde_json::from_str(back.str().unwrap()).unwrap());
+        assert_eq!(before, after);
+        // Another string setting stays a string, and a layout an older file holds as a string still reads.
+        assert_eq!(from_variant_at("/test/other", &json.to_variant()), Value::String(json.to_owned()));
+        assert_eq!(to_variant(&Value::String(json.to_owned()), ty("s")), Some(json.to_variant()));
     }
 
     #[test]

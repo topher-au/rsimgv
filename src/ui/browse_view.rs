@@ -406,23 +406,52 @@ fn heart_of(cell: &gtk::Box) -> Option<gtk::Image> {
     cell.first_child().and_then(|visual| visual.first_child()).and_then(|icon| icon.next_sibling()).and_downcast::<gtk::Image>()
 }
 
-/// Shows the heart on `cell` if `entry` is a favourite. A folder is never one.
-fn update_favourite(cell: &gtk::Box, entry: &FileEntry) {
-    let Some(heart) = heart_of(cell) else { return };
+/// The rating badge in a cell's visual part, which is just after the heart.
+fn rating_of(cell: &gtk::Box) -> Option<gtk::Label> {
+    heart_of(cell).and_then(|heart| heart.next_sibling()).and_downcast::<gtk::Label>()
+}
+
+/// The largest a badge is, in pixels, and the smallest it is made for a thumbnail too small to carry that.
+const BADGE_MAX: i32 = 32;
+const BADGE_MIN: i32 = 12;
+
+/// The size of the badges on a thumbnail `thumbnail` pixels across: a quarter of it, so a small thumbnail is not covered.
+fn badge_size(thumbnail: i32) -> i32 {
+    (thumbnail / 4).clamp(BADGE_MIN, BADGE_MAX)
+}
+
+/// The rating as a badge writes it: its whole stars after one star, such as `★4`.
+fn rating_badge_text(rating: u8) -> String {
+    format!("★{}", ((u32::from(rating) + 10) / 20).clamp(1, 5))
+}
+
+/// Shows the heart on `cell` if `entry` is a favourite, and the rating badge if ratings are shown and it has one. A
+/// folder has neither.
+fn update_favourite(view: &BrowseView, cell: &gtk::Box, entry: &FileEntry) {
+    let (Some(heart), Some(badge)) = (heart_of(cell), rating_of(cell)) else { return };
     // Everything in the favourites folder is one, so it need not be looked up.
     let favourite = entry.location().scheme() == crate::vfs::FAVOURITES_SCHEME || is_favourite(entry.location());
     heart.set_visible(!entry.is_dir() && favourite);
-    place_heart(cell);
+    let rating = (view.rating_badges() && !entry.is_dir())
+        .then(|| WatchHistory::shared().and_then(|history| history.rating_at(entry.location()).ok().flatten()))
+        .flatten();
+    match rating {
+        Some(rating) => badge.set_label(&rating_badge_text(rating)),
+        None => badge.set_label(""),
+    }
+    badge.set_visible(rating.is_some());
+    place_badges(cell);
 }
 
-/// Moves the heart on `cell` to the corner of the thumbnail, which a picture narrower or shorter than the item leaves
-/// inset from the item's own corner.
-fn place_heart(cell: &gtk::Box) {
-    let (Some(heart), Some(icon)) = (heart_of(cell), icon_of(cell)) else { return };
+/// Sizes the badges on `cell` for its thumbnail, and moves them to the corners of the thumbnail, which a picture
+/// narrower or shorter than the item leaves inset from the item's own corners.
+fn place_badges(cell: &gtk::Box) {
+    let (Some(heart), Some(badge), Some(icon)) = (heart_of(cell), rating_of(cell), icon_of(cell)) else { return };
     let (mut inset_x, mut inset_y) = (0, 0);
+    let size = icon.pixel_size().max(0);
     if let Some(paintable) = icon.paintable() {
         let ratio = paintable.intrinsic_aspect_ratio();
-        let size = icon.pixel_size().max(0) as f64;
+        let size = f64::from(size);
         // The picture is fitted within the icon's square, which is centred in the item.
         if ratio > 0.0 && size > 0.0 {
             let (width, height) = if ratio >= 1.0 { (size, size / ratio) } else { (size * ratio, size) };
@@ -430,8 +459,16 @@ fn place_heart(cell: &gtk::Box) {
             inset_y = ((size - height) / 2.0).round() as i32;
         }
     }
+    let badge_size = badge_size(size);
+    heart.set_pixel_size(badge_size);
     heart.set_margin_end(inset_x);
     heart.set_margin_top(inset_y);
+    // The rating's text is about half the height of the heart, so a pill is as tall as a heart's half.
+    let attributes = gtk::pango::AttrList::new();
+    attributes.insert(gtk::pango::AttrSize::new_size_absolute(badge_size * gtk::pango::SCALE / 2));
+    badge.set_attributes(Some(&attributes));
+    badge.set_margin_start(inset_x);
+    badge.set_margin_bottom(inset_y);
 }
 
 /// The picture in a cell's visual part, where an embedded video preview is shown.
@@ -488,7 +525,7 @@ fn request_thumbnail(
                 if let Some(visual) = icon.parent() {
                     visual.add_css_class("has-thumbnail");
                     if let Some(cell) = visual.parent().and_downcast::<gtk::Box>() {
-                        place_heart(&cell);
+                        place_badges(&cell);
                     }
                 }
             }
@@ -820,7 +857,7 @@ fn request_scattered(view: &BrowseView, cell: &gtk::Box, entry: &FileEntry, icon
         wanted: Box::new(wanted),
         on_ready: Box::new(move |media| {
             if let (Some(view), Some(cell), Some(icon)) = (weak_view.upgrade(), weak_cell.upgrade(), weak_icon.upgrade()) {
-                show_scattered(&view, &cell, &entry, &icon, size, media);
+                show_scattered(&view, &cell, &entry, &icon, size, &view.visible_media(media.clone()));
             }
         }),
     };
@@ -1108,6 +1145,9 @@ mod imp {
         /// Crop each picture and video thumbnail to a square that fills the item's visual part.
         #[property(get, set)]
         thumbnail_crop: Cell<bool>,
+        /// Show each rated item's rating as a badge on it.
+        #[property(get, set)]
+        rating_badges: Cell<bool>,
         /// How a video previews while it is the active item: `none`, `frames` or `embedded`.
         #[property(get, set)]
         video_frame_previews: RefCell<String>,
@@ -1556,9 +1596,17 @@ mod imp {
                 view.relist_if_tree();
             });
             obj.connect_media_only_notify(|view| view.refresh_filter());
-            obj.connect_show_images_notify(|view| view.refresh_filter());
-            obj.connect_show_videos_notify(|view| view.refresh_filter());
+            // The previews of folders only show the kinds of file that are shown, so they are laid out again.
+            obj.connect_show_images_notify(|view| {
+                view.refresh_filter();
+                view.refresh_folder_previews();
+            });
+            obj.connect_show_videos_notify(|view| {
+                view.refresh_filter();
+                view.refresh_folder_previews();
+            });
             obj.connect_thumbnail_crop_notify(|view| view.refresh_items());
+            obj.connect_rating_badges_notify(|view| view.refresh_favourites());
             obj.connect_directory_previews_notify(|view| view.refresh_items());
             obj.connect_folder_preview_cycle_notify(|view| view.update_cycle());
             obj.connect_video_frame_previews_notify(|view| {
@@ -1738,7 +1786,7 @@ fn style_item(view: &BrowseView, cell: &gtk::Box, entry: &FileEntry) {
     info.set_wrap_mode(gtk::pango::WrapMode::WordChar);
 
     update_info(view, cell, entry, &info);
-    update_favourite(cell, entry);
+    update_favourite(view, cell, entry);
 }
 
 /// The label under `cell`'s name, which shows the info fields.
@@ -2092,7 +2140,7 @@ impl BrowseView {
                 if let Some(visual) = icon.parent() {
                     visual.add_css_class("has-thumbnail");
                 }
-                place_heart(&cell);
+                place_badges(&cell);
             },
         );
     }
@@ -2425,7 +2473,7 @@ impl BrowseView {
         for cell in self.imp().grid.shown_cells() {
             let Some(cell) = cell.downcast_ref::<gtk::Box>() else { continue };
             if let Some(entry) = entry_in(self, cell) {
-                update_favourite(cell, &entry);
+                update_favourite(self, cell, &entry);
             }
         }
     }
@@ -2919,7 +2967,22 @@ impl BrowseView {
     /// The pictures and videos scanned for `folder`'s previews, if the scan is kept and the folder has not changed since
     /// it was made, which its modification time `modified` tells.
     fn cached_scan(&self, folder: &Location, modified: i64) -> Option<Rc<Vec<Picture>>> {
-        self.imp().folder_scans.borrow_mut().get(folder, modified)
+        let media = self.imp().folder_scans.borrow_mut().get(folder, modified)?;
+        Some(self.visible_media(media))
+    }
+
+    /// `media` without the pictures or the videos that the settings hide, so a folder's previews only show what the
+    /// browser lists. The scan keeps both, so showing them again needs no new scan.
+    fn visible_media(&self, media: Rc<Vec<Picture>>) -> Rc<Vec<Picture>> {
+        let visibility = self.imp().visibility.get();
+        let shown = |kind: &ThumbnailMedia| match kind {
+            ThumbnailMedia::Picture => visibility.show_images,
+            ThumbnailMedia::Video => visibility.show_videos,
+        };
+        if media.iter().all(|(_, _, _, kind)| shown(kind)) {
+            return media;
+        }
+        Rc::new(media.iter().filter(|(_, _, _, kind)| shown(kind)).cloned().collect())
     }
 
     /// Starts cycling the previews of the folder in `cell`, if they are up and there is more than one picture to cycle.
@@ -3334,6 +3397,14 @@ impl BrowseView {
         let waiting = self.imp().pending_embedded.borrow().as_ref().and_then(|(waiting_cell, _)| waiting_cell.upgrade());
         if ours.as_ref() == Some(cell) || waiting.as_ref() == Some(cell) {
             self.stop_embedded();
+        }
+    }
+
+    /// Rebinds the items when the previews of folders change, which they do when the kinds of file shown do.
+    fn refresh_folder_previews(&self) {
+        if self.directory_previews() {
+            self.stop_cycle();
+            self.refresh_items();
         }
     }
 

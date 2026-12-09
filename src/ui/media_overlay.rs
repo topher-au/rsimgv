@@ -17,31 +17,16 @@ use super::media_viewer::MAX_VOLUME;
 use super::rotated_label::RotatedLabel;
 
 use crate::overlay::template::Template;
-use crate::overlay::{ChildAlign, CountdownShape, TRIGGERS, DEFAULT_MARGIN, plain_icon, sample, Element, FilenameWrap, IconStyle, Items, Kind, Layout, Legacy, Slot, Style, TextAlign, Visibility};
+use crate::overlay::{ChildAlign, CountdownShape, TRIGGERS, DEFAULT_MARGIN, plain_icon, sample, Element, FilenameWrap, IconStyle, Items, Kind, Layout, Slot, Style, TextAlign, Visibility};
 
 /// The space between one element and the next, in pixels.
 const SPACING: i32 = 6;
 /// The width of a media status's state icon, in characters.
 const ICON_CHARS: i32 = 2;
 
-/// The layout the settings say: the one saved by the configuration page, or the older settings' while none is saved.
+/// The layout the settings say: the one saved by the configuration page, or the standard one while none is saved.
 pub fn layout_from_settings(settings: &Settings) -> Layout {
-    let saved = settings.string("viewer.overlay-layout");
-    if let Some(layout) = Layout::from_json(&saved) {
-        return layout;
-    }
-    Layout::from_legacy(&Legacy {
-        seek_enabled: settings.boolean("video.seek-overlay.enabled"),
-        seek_bar: settings.boolean("video.seek-overlay.bar"),
-        seek_time: settings.boolean("video.seek-overlay.time"),
-        seek_time_format: settings.string("video.seek-overlay.time-format").to_string(),
-        seek_position: settings.string("video.seek-overlay.position").to_string(),
-        seek_seconds: settings.double("video.seek-overlay.seconds"),
-        seek_width: settings.int("video.seek-overlay.width"),
-        seek_always: settings.boolean("video.seek-overlay.always"),
-        status_enabled: settings.boolean("viewer.status-bar.shown"),
-        status_position: settings.string("viewer.status-bar.overlay-position").to_string(),
-    })
+    Layout::from_json(&settings.string("viewer.overlay-layout")).unwrap_or_else(Layout::standard)
 }
 
 /// Keeps the column of the place `slot` `margin` pixels from the edges of the frame that it is at. A place in the middle
@@ -308,8 +293,6 @@ const APP_VOLUME_ICON: &str = "applications-system-symbolic";
 pub struct Frame<'a> {
     /// The value of each property a template reads, or `None` while it has none.
     pub values: &'a dyn Fn(&str) -> Option<String>,
-    /// How far through the video it is, for a progress element's bar.
-    pub fraction: f64,
     pub is_video: bool,
     pub playing: bool,
     pub fullscreen: bool,
@@ -466,7 +449,6 @@ impl MediaOverlay {
             let sampled = |name: &str| (frame.values)(name).or_else(|| sample(name));
             let shown = Frame {
                 values: &sampled,
-                fraction: frame.fraction.max(0.28),
                 volume_fraction: frame.volume_fraction.max(0.8),
                 app_volume_fraction: frame.app_volume_fraction.max(0.6),
                 countdown: Some(frame.countdown.unwrap_or(0.6)),
@@ -570,8 +552,6 @@ fn fill(item: &Placed, frame: &Frame) -> bool {
             }
         } else if item.element.kind == Kind::Countdown {
             bar.set_fraction(countdown_shown(frame.countdown.unwrap_or(0.0), item.element.fill_up));
-        } else {
-            bar.set_fraction(frame.fraction);
         }
     }
     if let Some((area, left)) = &item.ring {
@@ -698,7 +678,7 @@ fn build(index: usize, element: &Element) -> Placed {
     card.add_css_class(&class);
     // A bar can stand upright, and its text sits above, below or beside it.
     let beside = element.text_position.is_beside();
-    if matches!(element.kind, Kind::Seek | Kind::Volume | Kind::Countdown) && beside {
+    if matches!(element.kind, Kind::Volume | Kind::Countdown) && beside {
         card.set_orientation(gtk::Orientation::Horizontal);
     }
     let upright = element.bar_vertical;
@@ -716,7 +696,7 @@ fn build(index: usize, element: &Element) -> Placed {
         }
         bar
     };
-    let bar = ((matches!(element.kind, Kind::Seek | Kind::Volume) || (element.kind == Kind::Countdown && element.countdown_shape == CountdownShape::Bar)) && element.bar).then(make_bar);
+    let bar = ((element.kind == Kind::Volume || (element.kind == Kind::Countdown && element.countdown_shape == CountdownShape::Bar)) && element.bar).then(make_bar);
     let ring = (element.kind == Kind::Countdown && element.countdown_shape == CountdownShape::Circle && element.bar).then(|| countdown_ring(element));
     // A volume bar has a second one under it, in a darker colour, which only shows past full volume.
     let boost_bar = (element.kind == Kind::Volume && bar.is_some()).then(|| {
@@ -884,7 +864,6 @@ mod tests {
     fn frame<'a>(values: &'a dyn Fn(&str) -> Option<String>) -> Frame<'a> {
         Frame {
             values,
-            fraction: 0.0,
             volume_fraction: 0.0,
             app_volume_fraction: 0.0,
             video_volume_tracked: false,

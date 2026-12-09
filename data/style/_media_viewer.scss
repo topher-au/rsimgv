@@ -94,6 +94,12 @@ thumbnail-bar .thumbnail-bar-scroller scrollbar {
   }
 }
 
+// A file name under a thumbnail: small and pale, so it reads under the picture and not over it.
+thumbnail-bar .thumbnail-name {
+  color: rgba(255, 255, 255, 0.8);
+  font-size: 0.8em;
+}
+
 thumbnail-bar .thumbnail-bar-header {
   padding: 4px;
   color: #fff;
@@ -150,4 +156,41 @@ scale trough fill {
 // The favourite button in the video controls turns red while the item is a favourite.
 .favourite-button:checked {
   color: #e01b24;
+}
+
+// The position slider in the video controls: a thicker trough, so the watch heat painted on it can be seen, with the knob
+// drawn as a caret above and a caret below it rather than a disc over it.
+scale.position-scale.horizontal {
+  min-height: 20px;
+
+  trough {
+    min-height: 7px;
+    border-radius: 4px;
+  }
+
+  slider {
+    min-width: 14px;
+    min-height: 20px;
+    margin: 0;
+    padding: 0;
+    border: none;
+    outline: none;
+    box-shadow: none;
+    border-radius: 0;
+    background-color: transparent;
+    background-image:
+      linear-gradient(to bottom left, #fff 50%, transparent 50%),
+      linear-gradient(to bottom right, #fff 50%, transparent 50%),
+      linear-gradient(to top left, #fff 50%, transparent 50%),
+      linear-gradient(to top right, #fff 50%, transparent 50%);
+    background-size: 50% 6px;
+    background-repeat: no-repeat;
+    background-position: left top, right top, left bottom, right bottom;
+
+    &:hover,
+    &:active {
+      background-color: transparent;
+      box-shadow: none;
+    }
+  }
 }

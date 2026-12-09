@@ -81,9 +81,19 @@
   }
 }
 
-// A favourite has a small red heart in the corner of its item.
+// A favourite has a red heart in the corner of its item. Its size is set from the item's.
 .favourite-badge {
   margin: 4px;
   color: #e01b24;
   -gtk-icon-shadow: 0 1px 2px rgba(0, 0, 0, 0.6);
+}
+
+// A rated item has its rating in a pill in the opposite corner. The text size is set from the item's.
+.rating-badge {
+  margin: 4px;
+  padding: 0 0.4em;
+  border-radius: 99px;
+  font-weight: bold;
+  color: #f9f06b;
+  background-color: rgba(0, 0, 0, 0.6);
 }

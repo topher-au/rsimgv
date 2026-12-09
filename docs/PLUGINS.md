@@ -177,7 +177,7 @@ otherwise.
 
 `history.changed` is sent when a file's rating or viewing history changes, whether in the viewer or by `history.set`.
 Unlike the other events it names the file by `path` alone, in the form `history.get` takes (a local path or a URI), and
-holds what `history.get` answers: `hash`, `rating`, `views`, `watched_seconds` and `plays`.
+holds what `history.get` answers: `hash`, `rating`, `views`, `watched_seconds`, `plays`, `heat` and `heat_part_seconds`.
 
 ## Filesystems
 

@@ -63,6 +63,19 @@ impl Scope {
         }
     }
 
+    /// A short description of when the scope is active.
+    pub fn description(self) -> &'static str {
+        match self {
+            Scope::Global => "Anywhere in the application window",
+            Scope::Browse => "When the file browser pane is active",
+            Scope::View => "When the media viewer is active",
+            Scope::Image => "When the media viewer is showing a picture",
+            Scope::Video => "When the media viewer is playing a video",
+            Scope::Playlist => "When the playlist pane is active",
+            Scope::Tree => "When the folder tree pane is active",
+        }
+    }
+
     /// A small icon for the scope.
     pub fn icon(self) -> &'static str {
         match self {
@@ -87,12 +100,12 @@ impl Scope {
     }
 
     /// Whether a chord bound in one scope could also be pressed in the other, so binding it in both is a
-    /// conflict. Global overlaps everything, and so do the playlist and the folder tree, which have the focus while browsing or viewing;
-    /// the viewer overlaps the picture and video scopes inside it.
+    /// conflict. Global overlaps everything. Browsing, the playlist, the folder tree and the viewer are never active
+    /// together, so they do not overlap one another; the viewer overlaps the picture and video scopes inside it.
     pub fn overlaps(self, other: Scope) -> bool {
         self == other
-            || matches!(self, Scope::Global | Scope::Playlist | Scope::Tree)
-            || matches!(other, Scope::Global | Scope::Playlist | Scope::Tree)
+            || matches!(self, Scope::Global)
+            || matches!(other, Scope::Global)
             || matches!((self, other), (Scope::View, Scope::Image | Scope::Video) | (Scope::Image | Scope::Video, Scope::View))
     }
 }

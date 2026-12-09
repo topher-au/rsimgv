@@ -204,7 +204,7 @@ SECTIONS = [
         "viewer.slideshow-delay", "viewer.slideshow-shuffle",
         "viewer.status-bar.shown", "viewer.status-bar.overlay-position",
         "viewer.thumbnail-bar.side", "viewer.thumbnail-bar.shown", "viewer.thumbnail-bar.overlay",
-        "viewer.thumbnail-bar.pinned", "viewer.thumbnail-bar.size",
+        "viewer.thumbnail-bar.pinned", "viewer.thumbnail-bar.size", "viewer.thumbnail-bar.names",
     ]),
     ("Pictures", [
         "image.fit", "image.keep-fit", "image.original-focus", "image.unlock-minimum-zoom",
@@ -218,11 +218,6 @@ SECTIONS = [
         "video.backdrop.enabled", "video.backdrop.zoom", "video.backdrop.blur", "video.backdrop.dim",
         "video.controls.locked", "video.controls.x", "video.controls.y", "video.controls.width",
     ]),
-    ("Seek overlay (older layout)", [
-        "video.seek-overlay.enabled", "video.seek-overlay.bar", "video.seek-overlay.time",
-        "video.seek-overlay.time-format", "video.seek-overlay.position", "video.seek-overlay.seconds",
-        "video.seek-overlay.width", "video.seek-overlay.always",
-    ]),
     ("SVP", [
         "video.svp.enabled", "video.svp.nvof", "video.svp.plugin-directory",
         "video.svp.fps.mode", "video.svp.fps.target", "video.svp.fps.minimum", "video.svp.fps.maximum",
@@ -234,7 +229,7 @@ SECTIONS = [
     ]),
     ("Viewing history", [
         "history.enabled", "history.images", "history.image-seconds", "history.videos",
-        "history.video-seconds", "history.video-percent", "history.count-paused", "history.show-stats",
+        "history.video-seconds", "history.video-percent", "history.count-paused", "history.heatmap", "history.heatmap-min-percent", "history.heatmap-per-play", "history.show-stats",
     ]),
     ("Playlist", [
         "playlist.fetch-in-background", "playlist.repeat", "playlist.shown", "playlist.width",

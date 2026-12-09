@@ -164,6 +164,10 @@ const POSITION_MARGIN: f64 = 2.0;
 
 /// How long after a skip the overlay shows where it went, rather than where the video is, which lags behind it.
 const SEEK_SETTLE: std::time::Duration = std::time::Duration::from_millis(400);
+/// The most heat a part of a video has.
+const HEAT_MAX: f64 = 100.0;
+/// How long the video controls stay up after a skip.
+const SKIP_PEEK: std::time::Duration = std::time::Duration::from_millis(2000);
 /// How long the playback speed has to stay put before SVP is rebuilt for it, as each rebuild holds up the video.
 const SVP_SPEED_SETTLE: std::time::Duration = std::time::Duration::from_millis(300);
 /// How long, in milliseconds, a video waits to start by default after the viewer steps to it.
@@ -274,8 +278,21 @@ pub struct HistorySettings {
     pub video_percent: i32,
     /// Whether a paused video keeps adding to its watch time while the window has focus.
     pub count_paused: bool,
+    /// Whether the parts of a video that are watched are tracked and shown on the position slider.
+    pub heatmap: bool,
+    /// How much of a part of a video a visit has to watch, as a percentage, before the time it spent there counts, and
+    /// how much heat a part gains each time it is watched through.
+    pub heatmap_min_percent: i32,
+    pub heatmap_per_play: i32,
     /// Whether the views and time watched for the item shown are shown in the status bar and overlays.
     pub show_stats: bool,
+}
+
+impl HistorySettings {
+    /// The share of a part of a video, from 0 to 1, that a visit has to watch before the time it spent there counts.
+    fn heatmap_min_watched(&self) -> f64 {
+        f64::from(self.heatmap_min_percent.clamp(1, 100)) / 100.0
+    }
 }
 
 impl Default for HistorySettings {
@@ -288,6 +305,9 @@ impl Default for HistorySettings {
             video_seconds: 20,
             video_percent: 10,
             count_paused: true,
+            heatmap: true,
+            heatmap_min_percent: 25,
+            heatmap_per_play: 10,
             show_stats: true,
         }
     }
@@ -310,6 +330,8 @@ struct WatchSession {
     seconds: f64,
     /// The part of the video that has actually played in this visit, in seconds of its own length, ignoring seeks.
     media_seconds: f64,
+    /// The real time the video has spent playing in this visit, in seconds, whatever the playback speed.
+    playing_seconds: f64,
     /// Where the video was when the timer last looked, to tell playing from a seek.
     last_position: Option<f64>,
     /// Whether the item has been watched long enough, or far enough, to count as a view.
@@ -529,6 +551,8 @@ mod imp {
         pub(super) bar_peek: RefCell<Option<glib::SourceId>>,
         /// Hides the bar once the pointer has been away from it for a while.
         pub(super) bar_hide: RefCell<Option<glib::SourceId>>,
+        /// The timer that keeps the video controls up for a moment after the video is skipped, to show where it went.
+        pub(super) controls_peek: RefCell<Option<glib::SourceId>>,
         /// Where the pointer last was in the viewer, or `None` once it left.
         pub(super) pointer: Cell<Option<(f64, f64)>>,
         /// Stops the copy being made of the video that is about to be shown.
@@ -623,6 +647,10 @@ mod imp {
         pub(super) watch_stored: Cell<(u64, f64)>,
         /// How much of the item shown has been watched in this visit.
         pub(super) watch_session: Cell<WatchSession>,
+        /// The time spent watching each part of the video shown in this visit, as `WatchHistory::record_heat` takes it.
+        pub(super) watch_heat: RefCell<crate::storage::watch_history::SessionHeat>,
+        /// The time watched at each part of the video shown that the history held before this visit.
+        pub(super) watch_heat_stored: RefCell<(f64, Vec<f64>)>,
         /// When the in-app watch timer last added to the session.
         pub(super) watch_last_tick: Cell<Option<std::time::Instant>>,
         /// The in-app timer that counts the time the item shown is watched.
@@ -1073,6 +1101,11 @@ impl MediaViewer {
         self.imp().thumbnail_bar.set_thumbnail_size(size);
     }
 
+    /// Shows the file name under each thumbnail, or not.
+    pub fn set_thumbnail_names(&self, shown: bool) {
+        self.imp().thumbnail_bar.set_names(shown);
+    }
+
     /// Shows the thumbnail bar for a moment, then leaves it to the pointer.
     fn peek_thumbnail_bar(&self) {
         let imp = self.imp();
@@ -1436,6 +1469,7 @@ impl MediaViewer {
             return;
         }
         self.imp().controls.set_favourite(favourite);
+        self.refresh_overlay();
         self.announce(if favourite { "Added to favourites" } else { "Removed from favourites" }, false);
         self.emit_by_name::<()>("favourite-changed", &[]);
     }
@@ -2215,9 +2249,26 @@ impl MediaViewer {
             let now = std::time::Instant::now();
             self.imp().seek_landing.set(Some((target, now)));
             self.note_change(Trigger::Seek);
+            self.peek_controls();
             self.imp().seek_forward.set(micros >= 0);
             self.refresh_overlay();
         }
+    }
+
+    /// Brings the video controls up for a moment, so the position slider shows where a skip went.
+    fn peek_controls(&self) {
+        let imp = self.imp();
+        if let Some(source) = imp.controls_peek.take() {
+            source.remove();
+        }
+        let weak = self.downgrade();
+        let timer = glib::timeout_add_local_once(SKIP_PEEK, move || {
+            let Some(viewer) = weak.upgrade() else { return };
+            viewer.imp().controls_peek.take();
+            viewer.reveal_near(viewer.imp().pointer.get());
+        });
+        imp.controls_peek.replace(Some(timer));
+        self.reveal_near(imp.pointer.get());
     }
 
     /// Whether `widget`, such as the one under a click, is the picture or video frame itself, not the controls or anything
@@ -2262,6 +2313,7 @@ impl MediaViewer {
         }
         self.imp().seek_forward.set(frames > 0);
         self.note_change(Trigger::Seek);
+        self.peek_controls();
         self.refresh_overlay();
     }
 
@@ -2342,6 +2394,31 @@ impl MediaViewer {
         values.insert("views", views.to_string());
         values.insert("rating", imp.watch_rating.get().map_or_else(String::new, rating_text));
         values.insert("watch-time", format_duration(watched));
+        // The history as the widget shows it, each part left out while the settings do not count it, or it is empty.
+        let history = imp.history.get();
+        let counted = history.enabled && history.show_stats && if imp.media.borrow().is_some() { history.videos } else { history.images };
+        if counted {
+            let mut parts = Vec::new();
+            if views > 0 {
+                let text = format!("{} {views} view{}", "\u{1f441}\u{fe0f}", if views == 1 { "" } else { "s" });
+                values.insert("history-views", text.clone());
+                parts.push(text);
+            }
+            if watched >= 0.5 {
+                let text = format!("{} viewed {}", "\u{23f1}\u{fe0f}", format_duration(watched));
+                values.insert("history-time", text.clone());
+                parts.push(text);
+            }
+            if !parts.is_empty() {
+                values.insert("history", parts.join("  "));
+            }
+        }
+        if let Some(rating) = imp.watch_rating.get() {
+            values.insert("rating-percent", rating.to_string());
+        }
+        if is_favourite(&path) {
+            values.insert("favourite", "yes".to_owned());
+        }
         // How the item is turned, and for a picture how far it is zoomed.
         let media = imp.media.borrow().clone();
         let orientation = match media.as_ref().map(|media| media.downcast_ref::<crate::mpv::MpvStream>().map(crate::mpv::MpvStream::orientation)) {
@@ -2426,15 +2503,12 @@ impl MediaViewer {
         self.track_changes();
         let values = self.overlay_values();
         let media = imp.media.borrow().clone();
-        let position_fraction = media.as_ref().map_or(0.0, |media| {
-            let landing = imp.seek_landing.get().filter(|(_, when)| when.elapsed() < SEEK_SETTLE);
-            fraction(landing.map_or_else(|| media.timestamp(), |(target, _)| target), media.duration())
-        });
         let lookup = |name: &str| values.get(name).cloned();
         let remember = imp.remember.get();
+        let heat = media.as_ref().map_or_else(Vec::new, |media| self.watch_heat_levels(media.duration() as f64 / MICROS));
+        imp.controls.set_heat(&heat);
         overlay.update(&Frame {
             values: &lookup,
-            fraction: position_fraction,
             is_video: media.is_some(),
             playing: media.as_ref().is_some_and(|media| media.is_playing()),
             fullscreen: imp.fullscreen.get(),
@@ -2445,6 +2519,39 @@ impl MediaViewer {
             since_change: imp.changed_at.get().map(|when| when.map(|when| when.elapsed())),
             countdown: self.slideshow_left().map(|(left, _)| left),
         });
+    }
+
+    /// How much each equal part of the video shown has been watched, from 0 to 100, counting this visit as well as the
+    /// history. A part's heat is 1 once it has been watched at all, and grows by `heatmap_per_play` for each time it is
+    /// watched through, at whatever speed.
+    /// The most heat is `HEAT_MAX`, which takes many plays through, and the controls colour it by band.
+    fn watch_heat_levels(&self, duration_seconds: f64) -> Vec<u8> {
+        use crate::storage::watch_history::{heat_part_seconds, heat_parts};
+        let imp = self.imp();
+        let stored = imp.watch_heat_stored.borrow();
+        let session = imp.watch_heat.borrow();
+        let settings = imp.history.get();
+        if duration_seconds <= 0.0 || !(settings.enabled && settings.videos && settings.heatmap) {
+            return Vec::new();
+        }
+        // Time kept for parts of another length, as for a video whose length has changed, cannot be told apart by part.
+        let part_seconds = heat_part_seconds(duration_seconds);
+        let stored = if (stored.0 - part_seconds).abs() < 1e-6 { stored.1.as_slice() } else { &[] };
+        let session = if (session.part_seconds() - part_seconds).abs() < 1e-6 { session.seconds(settings.heatmap_min_watched()) } else { Vec::new() };
+        if stored.iter().chain(&session).all(|&seconds| seconds <= 0.0) {
+            return Vec::new();
+        }
+        (0..heat_parts(duration_seconds))
+            .map(|index| {
+                let seconds = stored.get(index).unwrap_or(&0.0) + session.get(index).unwrap_or(&0.0);
+                if seconds <= 0.0 {
+                    return 0;
+                }
+                // The last part may be shorter than the rest, and is watched through in less time.
+                let length = (duration_seconds - index as f64 * part_seconds).min(part_seconds);
+                (1.0 + seconds / length * f64::from(settings.heatmap_per_play)).round().clamp(1.0, HEAT_MAX) as u8
+            })
+            .collect()
     }
 
     /// Notes that `trigger`'s change just happened, for the elements that come up after it.
@@ -2753,9 +2860,21 @@ impl MediaViewer {
     }
 
     /// Sets what is counted in the viewing history, and whether its totals are shown.
+    /// The item shown starts or stops being tracked at once if the change turns that on or off for it: time already
+    /// watched is saved when tracking stops, and counting starts from now when it starts.
     pub fn set_history(&self, history: HistorySettings) {
-        self.imp().history.set(history);
+        let imp = self.imp();
+        let before = imp.history.replace(history);
+        let video = imp.media.borrow().is_some();
+        let tracked = |settings: HistorySettings| settings.enabled && if video { settings.videos } else { settings.images };
+        match (tracked(before), tracked(history)) {
+            (true, false) => self.finish_watch_session(),
+            (false, true) => self.begin_watch_session(),
+            _ => {}
+        }
         self.refresh_watch_stats();
+        // The heatmap on the position slider and the overlay's history follow what is tracked.
+        self.refresh_overlay();
     }
 
     /// Reads what the history already holds for the item that is about to be shown, whose settings are `settings`. The
@@ -2772,8 +2891,26 @@ impl MediaViewer {
         imp.watch_rating.set(rating);
         imp.watch_stored.set(stored);
         imp.watch_session.set(WatchSession::default());
+        imp.watch_heat.take();
+        let stored_heat = imp.watch_hash.borrow().as_deref().and_then(|hash| WatchHistory::shared()?.heat(hash).ok()).unwrap_or_default();
+        imp.watch_heat_stored.replace(stored_heat);
         imp.watch_shown.set((u64::MAX, u64::MAX, false, u8::MAX));
         self.refresh_watch_stats();
+    }
+
+    /// Forgets what the item shown has recorded of its viewing, if its history was just removed from the history, so that
+    /// it is not saved again, and shows the heat it no longer has.
+    pub fn forget_watch(&self, hashes: &[String]) {
+        let imp = self.imp();
+        if !imp.watch_hash.borrow().as_ref().is_some_and(|hash| hashes.contains(hash)) {
+            return;
+        }
+        imp.watch_session.set(WatchSession::default());
+        imp.watch_heat.take();
+        imp.watch_heat_stored.take();
+        imp.watch_stored.set((0, 0.0));
+        self.refresh_watch_stats();
+        self.refresh_overlay();
     }
 
     /// Starts the in-app timer that counts how long the item shown is watched. It counts a picture while it is on
@@ -2832,11 +2969,26 @@ impl MediaViewer {
                 let playing = media.is_playing();
                 // A paused video only counts while the window has focus, so one left open behind other windows does
                 // not keep adding time.
+                let duration = media.duration() as f64 / MICROS;
                 if !playing && settings.count_paused && self.window_has_focus() {
+                    // Time with the video paused counts towards the total, but heats no part of it.
                     session.seconds += delta;
                 }
                 if playing {
                     session.seconds += delta;
+                    session.playing_seconds += delta;
+                    // The heat is the video time played, not the time spent, so slow motion heats a part no faster than
+                    // normal speed. It goes to the parts the tick played through; after a seek, to where the video is now.
+                    let step = session.last_position.map(|last| position - last).filter(|step| *step > 0.0 && *step <= WATCH_MEDIA_STEP_MAX);
+                    if settings.heatmap {
+                        match (session.last_position, step) {
+                            (Some(last), Some(step)) => imp.watch_heat.borrow_mut().add(duration, last, position, step),
+                            _ => {
+                                let speed = media.downcast_ref::<crate::mpv::MpvStream>().and_then(|stream| stream.speed()).unwrap_or(1.0);
+                                imp.watch_heat.borrow_mut().add(duration, position, position, delta * speed);
+                            }
+                        }
+                    }
                     // Only the part that played counts, not a jump made by seeking.
                     if let Some(last) = session.last_position {
                         let step = position - last;
@@ -2844,11 +2996,10 @@ impl MediaViewer {
                             session.media_seconds += step;
                         }
                     }
-                    let duration = media.duration() as f64 / MICROS;
                     if !session.counted {
                         let percent = f64::from(settings.video_percent.clamp(1, 100));
                         let by_percent = duration > 0.0 && session.media_seconds >= duration * percent / 100.0;
-                        let by_seconds = session.media_seconds >= f64::from(settings.video_seconds.max(0));
+                        let by_seconds = session.playing_seconds >= f64::from(settings.video_seconds.max(0));
                         // A short clip can count by either measure, so a long video is not the only one that does.
                         if by_percent || by_seconds {
                             session.counted = true;
@@ -2897,6 +3048,8 @@ impl MediaViewer {
         }
         let imp = self.imp();
         let session = imp.watch_session.replace(WatchSession::default());
+        let heat = imp.watch_heat.take();
+        let heat_seconds = heat.seconds(imp.history.get().heatmap_min_watched());
         imp.watch_last_tick.set(None);
         if session.seconds < 0.5 && !session.counted {
             return;
@@ -2908,6 +3061,12 @@ impl MediaViewer {
             eprintln!("rsimgv: could not save the viewing history: {err}");
             return;
         }
+        if heat_seconds.iter().any(|&seconds| seconds > 0.0) {
+            if let Err(err) = history.record_heat(&hash, heat.part_seconds(), &heat_seconds) {
+                eprintln!("rsimgv: could not save the parts of the video watched: {err}");
+            }
+        }
+        imp.watch_heat_stored.replace(history.heat(&hash).unwrap_or_default());
         if let Ok(Some(entry)) = history.entry(&hash) {
             imp.watch_stored.set((entry.views, entry.watched_seconds));
         }
@@ -3605,7 +3764,7 @@ impl MediaViewer {
         };
         self.reveal_header(pointer);
         // Unlocked, the controls stay up to be dragged.
-        imp.controls_revealer.set_reveal_child(bottom || imp.controls.is_volume_open() || imp.controls.is_chapters_open() || !layout.locked);
+        imp.controls_revealer.set_reveal_child(bottom || imp.controls.is_volume_open() || imp.controls.is_chapters_open() || imp.controls_peek.borrow().is_some() || !layout.locked);
 
         if !imp.bar_overlay.get() {
             // Beside the picture, the bar is always shown.

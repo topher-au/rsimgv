@@ -46,6 +46,10 @@
       <default>'first-last'</default>
       <summary>Where folders are listed: not at all, before and after the files as the sort order says, or among the files</summary>
     </key>
+    <key name="rating-badges" type="b">
+      <default>false</default>
+      <summary>Show each rated picture and video's rating as a badge on its item</summary>
+    </key>
     <key name="collapse-on-navigate" type="b">
       <default>false</default>
       <summary>Collapse folders outside the current path when navigating</summary>
@@ -343,7 +347,7 @@
     </key>
     <key name="overlay-layout" type="s">
       <default>""</default>
-      <summary>The elements of the media overlay and where they sit, as JSON. While empty, the older seek overlay and status overlay settings make the layout</summary>
+      <summary>The elements of the media overlay and where they sit, as nested settings; what an element leaves out takes its usual value. While empty, the standard layout is used</summary>
     </key>
     <key name="folder-end" type="s">
       <choices>
@@ -416,9 +420,13 @@
       <summary>Keep the floating thumbnail bar shown, rather than only while the pointer is near it</summary>
     </key>
     <key name="size" type="i">
-      <range min="48" max="256"/>
+      <range min="24" max="256"/>
       <default>80</default>
       <summary>The size of the thumbnails in the viewer's thumbnail bar, in pixels</summary>
+    </key>
+    <key name="names" type="b">
+      <default>false</default>
+      <summary>Show each file's name under its thumbnail in the viewer's thumbnail bar, shortened to fit</summary>
     </key>
   </schema>
   <schema id="au.topher.rsimgv.image" path="/au/topher/rsimgv/image/">
@@ -496,7 +504,6 @@
   <schema id="au.topher.rsimgv.video" path="/au/topher/rsimgv/video/">
     <child name="mpv" schema="au.topher.rsimgv.video.mpv"/>
     <child name="svp" schema="au.topher.rsimgv.video.svp"/>
-    <child name="seek-overlay" schema="au.topher.rsimgv.video.seek-overlay"/>
     <child name="crop" schema="au.topher.rsimgv.video.crop"/>
     <child name="backdrop" schema="au.topher.rsimgv.video.backdrop"/>
     <child name="controls" schema="au.topher.rsimgv.video.controls"/>
@@ -582,56 +589,6 @@
       <range min="0.1" max="10.0"/>
       <default>1.0</default>
       <summary>How many seconds after the last seek SVP comes back</summary>
-    </key>
-  </schema>
-  <schema id="au.topher.rsimgv.video.seek-overlay" path="/au/topher/rsimgv/video/seek-overlay/">
-    <key name="enabled" type="b">
-      <default>true</default>
-      <summary>Show a progress bar and the time over a video when it is skipped through</summary>
-    </key>
-    <key name="bar" type="b">
-      <default>true</default>
-      <summary>Show a progress bar in the seek overlay</summary>
-    </key>
-    <key name="time" type="b">
-      <default>true</default>
-      <summary>Show the time in the seek overlay</summary>
-    </key>
-    <key name="time-format" type="s">
-      <choices>
-        <choice value="elapsed-total"/>
-        <choice value="remaining-total"/>
-        <choice value="elapsed"/>
-        <choice value="remaining"/>
-      </choices>
-      <default>'elapsed-total'</default>
-      <summary>How the seek overlay writes the time: elapsed and total, remaining and total, or just one of them</summary>
-    </key>
-    <key name="position" type="s">
-      <choices>
-        <choice value="top-left"/>
-        <choice value="top-middle"/>
-        <choice value="top-right"/>
-        <choice value="bottom-left"/>
-        <choice value="bottom-middle"/>
-        <choice value="bottom-right"/>
-      </choices>
-      <default>'top-middle'</default>
-      <summary>Where the seek overlay sits over the video</summary>
-    </key>
-    <key name="seconds" type="d">
-      <range min="0.5" max="10.0"/>
-      <default>2.0</default>
-      <summary>How long the seek overlay stays up after a skip, in seconds</summary>
-    </key>
-    <key name="width" type="i">
-      <range min="120" max="1200"/>
-      <default>360</default>
-      <summary>The width of the seek overlay's progress bar, in pixels</summary>
-    </key>
-    <key name="always" type="b">
-      <default>false</default>
-      <summary>Keep the seek overlay up while a video plays, rather than only after a skip</summary>
     </key>
   </schema>
   <schema id="au.topher.rsimgv.video.crop" path="/au/topher/rsimgv/video/crop/">
@@ -776,6 +733,34 @@
     <key name="count-paused" type="b">
       <default>true</default>
       <summary>Keep counting the time watched while a video is paused, as long as the window still has focus</summary>
+    </key>
+    <key name="heatmap" type="b">
+      <default>true</default>
+      <summary>Track which parts of a video are watched, and colour the position slider by it</summary>
+    </key>
+    <key name="heatmap-min-percent" type="i">
+      <range min="1" max="100"/>
+      <default>25</default>
+      <summary>How much of a part of a video a visit has to watch before it heats that part, as a percentage, in any pieces</summary>
+    </key>
+    <key name="heatmap-per-play" type="i">
+      <range min="1" max="100"/>
+      <default>10</default>
+      <summary>How much heat a part of a video gains each time it is watched through, at any speed; a part starts at 1 and tops out at 100</summary>
+    </key>
+    <key name="dialog-sort-column" type="s">
+      <choices>
+        <choice value="none"/>
+        <choice value="filename"/>
+        <choice value="views"/>
+        <choice value="watched"/>
+      </choices>
+      <default>'none'</default>
+      <summary>The column the viewing history dialog is sorted by; none keeps the most recently viewed first</summary>
+    </key>
+    <key name="dialog-sort-descending" type="b">
+      <default>false</default>
+      <summary>Whether the viewing history dialog sorts its column from the largest or last value down</summary>
     </key>
     <key name="show-stats" type="b">
       <default>true</default>

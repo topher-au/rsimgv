@@ -1,7 +1,8 @@
 //! The dialog that adds or changes a binding of an action: a chord captured from the keyboard, the context the
 //! binding is active in, for an action that takes a value, the value the binding passes, for the action that runs a
 //! script, the script, and for the action that shows a notification, its message, level and duration. It warns when
-//! the chord is already bound to an action whose context overlaps.
+//! the chord is already bound to an action whose context overlaps, and says which binding wins. A binding that
+//! shares its chord and context with another action's replaces it.
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -112,6 +113,7 @@ pub fn show(
         let capture = capture.clone();
         let conflict = conflict.clone();
         let contexts = contexts.clone();
+        let existing = existing.clone();
         let message_field = notification_fields.as_ref().map(|(message, ..)| message.clone());
         Rc::new(move || {
             let Some(text) = chord.borrow().clone() else {
@@ -126,8 +128,27 @@ pub fn show(
             dialog.set_response_enabled("save", can_save && has_message);
             let clashes = keybindings::with_table(|table| table.conflicts(action.name, &text, selected_context(action, &contexts)));
             conflict.set_visible(!clashes.is_empty());
-            let names: Vec<&str> = clashes.iter().map(|(clash, _)| clash.label).collect();
-            conflict.set_label(&format!("Already bound to {}", names.join(", ")));
+            let context = selected_context(action, &contexts);
+            // The action may not have the same key twice in a context; that is the one clash that cannot be saved.
+            let canonical = crate::keybindings::chord::canonical(&text).unwrap_or_else(|| text.clone());
+            let kept = existing.as_deref().zip(existing_context).is_some_and(|(chord, was)| crate::keybindings::chord::canonical(chord).as_deref() == Some(canonical.as_str()) && was == context);
+            let twice = !kept && keybindings::with_table(|table| table.bindings(action.name).iter().any(|bound| bound.chord == canonical && bound.context == context));
+            if twice {
+                dialog.set_response_enabled("save", false);
+                conflict.set_visible(true);
+                conflict.set_use_markup(true);
+                conflict.set_label(&format!("<b>{}</b> already has this key in the <b>{}</b> context.", glib::markup_escape_text(action.label), context.title()));
+                return;
+            }
+            let lines: Vec<String> = clashes
+                .iter()
+                .map(|(clash, clash_context)| {
+                    let last_key = keybindings::with_table(|table| table.binding_count(clash.name)) == 1;
+                    keybindings::BindingTable::describe_conflict(context, clash, *clash_context, last_key)
+                })
+                .collect();
+            conflict.set_use_markup(true);
+            conflict.set_label(&lines.join("\n"));
         })
     };
     refresh();

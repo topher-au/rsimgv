@@ -7,7 +7,7 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use adw::prelude::{
-    ActionRowExt, AdwDialogExt, AlertDialogExt, ComboRowExt, EntryRowExt, PreferencesGroupExt, PreferencesPageExt,
+    ActionRowExt, AdwDialogExt, AlertDialogExt, ComboRowExt, EntryRowExt, ExpanderRowExt, PreferencesGroupExt, PreferencesPageExt,
     PreferencesRowExt,
 };
 use adw::subclass::prelude::*;
@@ -43,6 +43,8 @@ mod imp {
         pub thumbnail_bar_overlay_row: TemplateChild<adw::SwitchRow>,
         #[template_child]
         pub thumbnail_bar_pinned_row: TemplateChild<adw::SwitchRow>,
+        #[template_child]
+        pub thumbnail_bar_names_row: TemplateChild<adw::SwitchRow>,
         #[template_child]
         pub thumbnail_bar_size_row: TemplateChild<adw::SpinRow>,
         #[template_child]
@@ -111,6 +113,8 @@ mod imp {
         pub thumbnail_max_video_size_row: TemplateChild<adw::ComboRow>,
         #[template_child]
         pub thumbnail_crop_row: TemplateChild<adw::SwitchRow>,
+        #[template_child]
+        pub rating_badges_row: TemplateChild<adw::SwitchRow>,
         #[template_child]
         pub thumbnail_crop_video_row: TemplateChild<adw::SwitchRow>,
         #[template_child]
@@ -250,6 +254,12 @@ mod imp {
         #[template_child]
         pub history_count_paused_row: TemplateChild<adw::SwitchRow>,
         #[template_child]
+        pub history_heatmap_row: TemplateChild<adw::SwitchRow>,
+        #[template_child]
+        pub history_heatmap_min_percent_row: TemplateChild<adw::SpinRow>,
+        #[template_child]
+        pub history_heatmap_per_play_row: TemplateChild<adw::SpinRow>,
+        #[template_child]
         pub history_show_stats_row: TemplateChild<adw::SwitchRow>,
         #[template_child]
         pub controls_locked_row: TemplateChild<adw::SwitchRow>,
@@ -348,9 +358,7 @@ mod imp {
         #[template_child]
         pub add_script_button: TemplateChild<gtk::Button>,
         #[template_child]
-        pub edit_script_button: TemplateChild<gtk::Button>,
-        #[template_child]
-        pub remove_script_button: TemplateChild<gtk::Button>,
+        pub scripts_search: TemplateChild<gtk::SearchEntry>,
         /// The handler that keeps the size row in step with the setting; removed when the dialog closes.
         pub(super) size_handler: RefCell<Option<ChangedHandler>>,
         /// The handler that rebuilds the info list when the setting changes; removed when the dialog closes.
@@ -502,6 +510,8 @@ impl PreferencesDialog {
         bind_port(settings, &imp.history_image_seconds_row, "history.image-seconds");
         bind_port(settings, &imp.history_video_seconds_row, "history.video-seconds");
         bind_port(settings, &imp.history_video_percent_row, "history.video-percent");
+        bind_port(settings, &imp.history_heatmap_min_percent_row, "history.heatmap-min-percent");
+        bind_port(settings, &imp.history_heatmap_per_play_row, "history.heatmap-per-play");
         bind_port(settings, &imp.slideshow_delay_row, "viewer.slideshow-delay");
         bind_text(settings, &imp.screenshot_directory_row, "screenshot.directory");
         bind_text(settings, &imp.screenshot_filename_row, "screenshot.filename");
@@ -513,6 +523,8 @@ impl PreferencesDialog {
             let (videos, video_seconds) = (imp.history_videos_row.clone(), imp.history_video_seconds_row.clone());
             let video_percent = imp.history_video_percent_row.clone();
             let count_paused = imp.history_count_paused_row.clone();
+            let heatmap = imp.history_heatmap_row.clone();
+            let heatmap_options = [imp.history_heatmap_min_percent_row.clone(), imp.history_heatmap_per_play_row.clone()];
             let show_stats = imp.history_show_stats_row.clone();
             let update = move || {
                 let enabled = watch_settings.boolean("history.enabled");
@@ -524,9 +536,14 @@ impl PreferencesDialog {
                 video_seconds.set_sensitive(videos_enabled);
                 video_percent.set_sensitive(videos_enabled);
                 count_paused.set_sensitive(videos_enabled);
+                heatmap.set_sensitive(videos_enabled);
+                let heatmap_enabled = videos_enabled && watch_settings.boolean("history.heatmap");
+                for row in &heatmap_options {
+                    row.set_sensitive(heatmap_enabled);
+                }
             };
             update();
-            for key in ["history.enabled", "history.images", "history.videos"] {
+            for key in ["history.enabled", "history.images", "history.videos", "history.heatmap"] {
                 settings.connect_changed(key, {
                     let update = update.clone();
                     move |_, _| update()
@@ -896,52 +913,142 @@ impl PreferencesDialog {
         let editing: Rc<Cell<Option<usize>>> = Rc::new(Cell::new(None));
 
         let name_row = adw::EntryRow::builder().title("Name").build();
-        let command_row = adw::EntryRow::builder().title("Command").build();
-        let wait_row = adw::SwitchRow::builder().title("Wait to finish").build();
-        let fields = adw::PreferencesGroup::builder().description("Keywords: %file%").build();
-        fields.add(&name_row);
-        fields.add(&command_row);
-        fields.add(&wait_row);
+        let name_group = adw::PreferencesGroup::new();
+        name_group.add(&name_row);
+
+        // The command is a few lines of shell, so it gets a box of its own, in a monospace font.
+        let command_view = gtk::TextView::builder()
+            .monospace(true)
+            .wrap_mode(gtk::WrapMode::WordChar)
+            .accepts_tab(false)
+            .top_margin(8)
+            .bottom_margin(8)
+            .left_margin(10)
+            .right_margin(10)
+            .build();
+        let command_box = gtk::ScrolledWindow::builder()
+            .child(&command_view)
+            .min_content_height(110)
+            .hscrollbar_policy(gtk::PolicyType::Never)
+            .css_classes(["card"])
+            .build();
+        let command_hint = gtk::Label::builder().xalign(0.0).wrap(true).margin_top(6).css_classes(["caption", "dim-label"]).build();
+        let command_group = adw::PreferencesGroup::builder()
+            .title("Command")
+            .description("Run by your shell. Parameters such as %file% stand for the item it is run on.")
+            .build();
+        command_group.add(&command_box);
+        command_group.add(&command_hint);
+
+        let wait_row = adw::SwitchRow::builder()
+            .title("Wait to finish")
+            .subtitle("Lists the folder again when the script ends, so what it changes shows in the grid")
+            .build();
+        let wait_group = adw::PreferencesGroup::new();
+        wait_group.add(&wait_row);
+
+        // Each parameter is a row that adds it to the command where the cursor is.
+        let parameters = adw::ExpanderRow::builder()
+            .title("Parameters")
+            .subtitle("Choose one to add it to the command")
+            .build();
+        for (name, description) in crate::services::scripts::PARAMETERS {
+            let row = adw::ActionRow::builder()
+                .title(format!("%{name}%"))
+                .subtitle(*description)
+                .activatable(true)
+                .css_classes(["monospace"])
+                .build();
+            row.add_suffix(&gtk::Image::from_icon_name("list-add-symbolic"));
+            let (buffer, view) = (command_view.buffer(), command_view.clone());
+            let text = format!("%{name}%");
+            row.connect_activated(move |_| {
+                buffer.insert_at_cursor(&text);
+                view.grab_focus();
+            });
+            parameters.add_row(&row);
+        }
+        let parameter_group = adw::PreferencesGroup::builder()
+            .description("Each parameter is also in the script's environment, as a variable such as $RSIMGV_FILE. One that the item has no value for is empty.")
+            .build();
+        parameter_group.add(&parameters);
+
         let page = adw::PreferencesPage::new();
-        page.add(&fields);
+        for group in [&name_group, &command_group, &wait_group, &parameter_group] {
+            page.add(group);
+        }
         let cancel = gtk::Button::with_label("Cancel");
         let save = gtk::Button::builder().label("Create").css_classes(["suggested-action"]).sensitive(false).build();
         let header = adw::HeaderBar::new();
+        header.set_show_start_title_buttons(false);
+        header.set_show_end_title_buttons(false);
         header.pack_start(&cancel);
         header.pack_end(&save);
         let view = adw::ToolbarView::new();
         view.add_top_bar(&header);
         view.set_content(Some(&page));
-        let script_dialog = adw::Dialog::builder().content_width(420).child(&view).build();
+        let script_dialog = adw::Dialog::builder().content_width(520).content_height(640).child(&view).build();
 
-        // Saving needs a name and a command.
-        let update_save = {
-            let (name_row, command_row, save) = (name_row.clone(), command_row.clone(), save.clone());
-            move || save.set_sensitive(!name_row.text().trim().is_empty() && !command_row.text().trim().is_empty())
+        // The text of the command, whatever lines it has.
+        let command_text = {
+            let buffer = command_view.buffer();
+            move || buffer.text(&buffer.start_iter(), &buffer.end_iter(), false).trim().to_owned()
+        };
+
+        // Saving needs a name and a command, and the hint says what the command will do.
+        let update = {
+            let (name_row, save, command_hint, command_text) = (name_row.clone(), save.clone(), command_hint.clone(), command_text.clone());
+            move || {
+                let command = command_text();
+                save.set_sensitive(!name_row.text().trim().is_empty() && !command.is_empty());
+                let unknown = crate::services::scripts::unknown_parameters(&command);
+                let uses_item = Script { command, ..Script::default() }.uses_file();
+                command_hint.set_visible(true);
+                if unknown.is_empty() {
+                    command_hint.remove_css_class("error");
+                    command_hint.add_css_class("dim-label");
+                    command_hint.set_label(if uses_item {
+                        "Runs on the item in front of you: the picture or video that is open, or the one selected in the browser."
+                    } else {
+                        "Does not use an item, so it runs on its own."
+                    });
+                } else {
+                    let names: Vec<String> = unknown.iter().map(|name| format!("%{name}%")).collect();
+                    command_hint.remove_css_class("dim-label");
+                    command_hint.add_css_class("error");
+                    command_hint.set_label(&format!("Not a parameter: {}. It stays in the command as it is.", names.join(", ")));
+                }
+            }
         };
         name_row.connect_changed({
-            let update_save = update_save.clone();
-            move |_| update_save()
+            let update = update.clone();
+            move |_| update()
         });
-        command_row.connect_changed(move |_| update_save());
+        command_view.buffer().connect_changed({
+            let update = update.clone();
+            move |_| update()
+        });
 
         // Opens the dialog empty for a new script, or filled in for the script at `index`.
         let parent = self.downgrade();
         let show = {
-            let (script_dialog, name_row, command_row, wait_row, save, editing) =
-                (script_dialog.clone(), name_row.clone(), command_row.clone(), wait_row.clone(), save.clone(), editing.clone());
+            let (script_dialog, name_row, command_view, wait_row, save, editing, parameters) =
+                (script_dialog.clone(), name_row.clone(), command_view.clone(), wait_row.clone(), save.clone(), editing.clone(), parameters.clone());
             let settings = settings.clone();
             move |index: Option<usize>| {
                 let script = index.and_then(|index| read_scripts(&settings).get(index).cloned()).unwrap_or_default();
                 name_row.set_text(&script.name);
-                command_row.set_text(&script.command);
+                command_view.buffer().set_text(&script.command);
                 wait_row.set_active(script.wait);
-                script_dialog.set_title(if index.is_some() { "Edit script" } else { "New application/script" });
+                parameters.set_expanded(false);
+                script_dialog.set_title(if index.is_some() { "Edit Script" } else { "New Script" });
                 save.set_label(if index.is_some() { "Save" } else { "Create" });
                 editing.set(index);
+                update();
                 if let Some(parent) = parent.upgrade() {
                     script_dialog.present(Some(&parent));
                 }
+                name_row.grab_focus();
             }
         };
 
@@ -952,15 +1059,10 @@ impl PreferencesDialog {
             }
         });
         save.connect_clicked({
-            let (script_dialog, name_row, command_row, wait_row, editing) =
-                (script_dialog.clone(), name_row.clone(), command_row.clone(), wait_row.clone(), editing.clone());
+            let (script_dialog, name_row, wait_row, editing) = (script_dialog.clone(), name_row.clone(), wait_row.clone(), editing.clone());
             let settings = settings.clone();
             move |_| {
-                let script = Script {
-                    name: name_row.text().trim().to_owned(),
-                    command: command_row.text().trim().to_owned(),
-                    wait: wait_row.is_active(),
-                };
+                let script = Script { name: name_row.text().trim().to_owned(), command: command_text(), wait: wait_row.is_active() };
                 let mut scripts = read_scripts(&settings);
                 match editing.get() {
                     Some(index) if index < scripts.len() => scripts[index] = script,
@@ -971,50 +1073,67 @@ impl PreferencesDialog {
             }
         });
 
-        let list = imp.scripts_list.clone();
-        let selected_index = move || list.selected_row().map(|row| row.index() as usize);
         imp.add_script_button.connect_clicked({
             let show = show.clone();
             move |_| show(None)
         });
-        imp.edit_script_button.connect_clicked({
-            let (show, selected_index) = (show.clone(), selected_index.clone());
-            move |_| {
-                if let Some(index) = selected_index() {
-                    show(Some(index));
-                }
-            }
-        });
-        imp.remove_script_button.connect_clicked({
-            let (settings, selected_index) = (settings.clone(), selected_index.clone());
-            move |_| {
-                if let Some(index) = selected_index() {
-                    let mut scripts = read_scripts(&settings);
-                    if index < scripts.len() {
-                        scripts.remove(index);
-                        write_scripts(&settings, &scripts);
-                    }
-                }
-            }
-        });
+        // A script's row opens its editor; its button takes the script away.
+        imp.scripts_list.connect_row_activated(move |_, row| show(Some(row.index() as usize)));
 
-        // Only a selected script can be edited or removed.
-        imp.scripts_list.connect_row_selected({
-            let (edit, remove) = (imp.edit_script_button.clone(), imp.remove_script_button.clone());
-            move |_, row| {
-                edit.set_sensitive(row.is_some());
-                remove.set_sensitive(row.is_some());
+        // The list shows the scripts whose name or command has the search text.
+        let search = imp.scripts_search.clone();
+        imp.scripts_list.set_filter_func({
+            let search = search.clone();
+            move |row| {
+                let needle = search.text().to_lowercase();
+                let row = row.downcast_ref::<adw::ActionRow>();
+                needle.is_empty()
+                    || row.is_some_and(|row| {
+                        row.title().to_lowercase().contains(&needle) || row.subtitle().is_some_and(|text| text.to_lowercase().contains(&needle))
+                    })
             }
         });
+        let list = imp.scripts_list.clone();
+        search.connect_search_changed(move |_| list.invalidate_filter());
 
         // The list is rebuilt from the setting now, and again whenever the setting changes.
         let list = imp.scripts_list.clone();
+        let placeholder = gtk::Label::builder().margin_top(24).margin_bottom(24).wrap(true).css_classes(["dim-label"]).build();
+        list.set_placeholder(Some(&placeholder));
         let rebuild = move |settings: &Settings| {
             while let Some(child) = list.first_child() {
                 list.remove(&child);
             }
-            for script in read_scripts(settings) {
-                let row = adw::ActionRow::builder().title(script.name.as_str()).subtitle(script.command.as_str()).build();
+            let scripts = read_scripts(settings);
+            placeholder.set_label(if scripts.is_empty() { "No scripts yet. Add one to run a command on an item." } else { "No script matches the search." });
+            for (index, script) in scripts.iter().enumerate() {
+                // A command of several lines shows its first.
+                let first = script.command.lines().next().unwrap_or_default();
+                let subtitle = if script.command.lines().nth(1).is_some() { format!("{first} …") } else { first.to_owned() };
+                let row = adw::ActionRow::builder()
+                    .title(glib::markup_escape_text(&script.name))
+                    .subtitle(glib::markup_escape_text(&subtitle))
+                    .subtitle_lines(1)
+                    .activatable(true)
+                    .build();
+                let remove = gtk::Button::builder()
+                    .icon_name("user-trash-symbolic")
+                    .tooltip_text("Remove script")
+                    .valign(gtk::Align::Center)
+                    .css_classes(["flat"])
+                    .build();
+                remove.connect_clicked({
+                    let settings = settings.clone();
+                    move |_| {
+                        let mut scripts = read_scripts(&settings);
+                        if index < scripts.len() {
+                            scripts.remove(index);
+                            write_scripts(&settings, &scripts);
+                        }
+                    }
+                });
+                row.add_suffix(&remove);
+                row.add_suffix(&gtk::Image::from_icon_name("go-next-symbolic"));
                 list.append(&row);
             }
         };
@@ -1060,12 +1179,15 @@ fn bind_switches(settings: &Settings, imp: &imp::PreferencesDialog) {
         ("viewer.thumbnail-bar.shown", &imp.thumbnail_bar_shown_row),
         ("viewer.thumbnail-bar.overlay", &imp.thumbnail_bar_overlay_row),
         ("viewer.thumbnail-bar.pinned", &imp.thumbnail_bar_pinned_row),
+        ("viewer.thumbnail-bar.names", &imp.thumbnail_bar_names_row),
+        ("browse.rating-badges", &imp.rating_badges_row),
         ("thumbnails.crop-video", &imp.thumbnail_crop_video_row),
         ("video.scaled-times", &imp.video_scaled_times_row),
         ("history.enabled", &imp.history_enabled_row),
         ("history.images", &imp.history_images_row),
         ("history.videos", &imp.history_videos_row),
         ("history.count-paused", &imp.history_count_paused_row),
+        ("history.heatmap", &imp.history_heatmap_row),
         ("viewer.slideshow-shuffle", &imp.slideshow_shuffle_row),
         ("history.show-stats", &imp.history_show_stats_row),
     ];

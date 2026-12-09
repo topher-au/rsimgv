@@ -69,12 +69,6 @@ dropdown.action-picker popover listview > row {
   }
 }
 
-// The context column of the keybindings editor's rows: its name is smaller and italic.
-.binding-context {
-  font-size: 0.85em;
-  font-style: italic;
-}
-
 // A keybinding, drawn as its keys (the `keybind` widget). Each key is a raised, darker box with rounded corners, a
 // lit top edge and a thicker bottom edge. Modifiers are dimmer than the key they are held with.
 keybind {

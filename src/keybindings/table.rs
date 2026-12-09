@@ -273,6 +273,47 @@ impl BindingTable {
             .collect()
     }
 
+    /// What a clash means, in Pango markup, for a binding in `context` when the action `other` already has the chord in
+    /// `other_context`: which of the two the key runs, and where. With `last_key`, `other` has no other key, which is
+    /// said too when it loses this one.
+    pub fn describe_conflict(context: Scope, other: &ActionInfo, other_context: Scope, last_key: bool) -> String {
+        let escape = |text: &str| text.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
+        let (label, title, other_title) = (escape(other.label), context.title(), other_context.title());
+        match context.depth().cmp(&other_context.depth()) {
+            std::cmp::Ordering::Greater => {
+                format!("When <b>{title}</b> is active, this binding will override the <b>{other_title}</b> binding for <b>{label}</b>.")
+            }
+            std::cmp::Ordering::Less => {
+                format!("When <b>{other_title}</b> is active, the <b>{other_title}</b> binding for <b>{label}</b> will override this binding.")
+            }
+            std::cmp::Ordering::Equal => {
+                let ending = if last_key { format!(" <b>{label}</b> will have no key left.") } else { String::new() };
+                format!("This binding will replace the <b>{other_title}</b> binding for <b>{label}</b>.{ending}")
+            }
+        }
+    }
+
+    /// Binds the chord of `binding` to the action `name`, as `insert` does, and takes the chord away from the other
+    /// actions it is bound to in the same context, which it replaces. Returns whether it was added, and if not, nothing
+    /// is taken away.
+    pub fn insert_replacing(&mut self, name: &str, binding: Binding) -> bool {
+        let (context, Some(chord)) = (binding.context, canonical(&binding.chord)) else { return false };
+        let replaced: Vec<&'static str> =
+            self.conflicts(name, &chord, context).into_iter().filter(|(_, other)| *other == context).map(|(other, _)| other.name).collect();
+        if !self.insert(name, binding) {
+            return false;
+        }
+        for other in replaced {
+            self.remove(other, &chord, context);
+        }
+        true
+    }
+
+    /// How many bindings the action `name` has.
+    pub fn binding_count(&self, name: &str) -> usize {
+        self.bindings(name).len()
+    }
+
     /// The YAML file text for the bindings that differ from the defaults. A binding with a value, a target, a script or
     /// a context other than the action's own is a mapping of `key`, and `value`, `target`, `script` and `context` when
     /// it has them (a notification is `message`, `level` and `seconds`); any other is just its chord.
@@ -443,6 +484,49 @@ mod tests {
         // The same action bound to the key in another context is no clash: it acts on what each context holds.
         assert!(table.conflicts("zoom.in", "equal", Scope::View).is_empty());
         assert!(table.conflicts("cursor.move", "up", Scope::Browse).is_empty(), "the playlist's and tree's up are the same action");
+    }
+
+    #[test]
+    fn a_clash_says_which_binding_wins_and_where() {
+        let fullscreen = all().into_iter().find(|action| action.name == "win.toggle-fullscreen").unwrap();
+        let higher = BindingTable::describe_conflict(Scope::Browse, fullscreen, Scope::Global, false);
+        assert_eq!(higher, "When <b>Browsing</b> is active, this binding will override the <b>Global</b> binding for <b>Fullscreen</b>.");
+        let same = BindingTable::describe_conflict(Scope::Global, fullscreen, Scope::Global, true);
+        assert!(same.starts_with("This binding will replace the <b>Global</b> binding for <b>Fullscreen</b>."));
+        assert!(same.ends_with("<b>Fullscreen</b> will have no key left."));
+        let lower = BindingTable::describe_conflict(Scope::Global, fullscreen, Scope::Browse, false);
+        assert!(lower.contains("the <b>Browsing</b> binding for <b>Fullscreen</b> will override this binding."));
+    }
+
+    #[test]
+    fn a_binding_replaces_the_other_actions_in_its_own_context_only() {
+        let mut table = BindingTable::defaults();
+        assert!(table.add("cursor.move", "f9", Scope::Browse, None));
+        assert!(table.add("cursor.move", "f9", Scope::Playlist, None));
+        assert!(table.add("win.toggle-fullscreen", "f9", Scope::Global, None));
+        assert!(table.insert_replacing("cursor.activate", Binding::new("f9".to_owned(), Scope::Browse)));
+        let contexts = |name: &str| table.bindings(name).iter().filter(|bound| bound.chord == "f9").map(|bound| bound.context).collect::<Vec<_>>();
+        assert!(contexts("cursor.move") == [Scope::Playlist], "the playlist's binding and not browsing's stays");
+        assert_eq!(contexts("win.toggle-fullscreen"), [Scope::Global], "the global binding is only overridden");
+        assert_eq!(contexts("cursor.activate"), [Scope::Browse]);
+        assert!(!table.insert_replacing("cursor.activate", Binding::new("f9".to_owned(), Scope::Tree)), "the action cannot be bound there");
+    }
+
+    #[test]
+    fn contexts_that_are_never_active_together_do_not_clash() {
+        let mut table = BindingTable::defaults();
+        // The folder tree, the playlist and browsing take one key for different actions without clashing, as only one
+        // of them has the focus.
+        assert!(table.add("cursor.move", "f9", Scope::Tree, None));
+        assert!(table.add("cursor.move", "f9", Scope::Playlist, None));
+        assert!(table.add("cursor.activate", "f9", Scope::Browse, None));
+        assert!(table.conflicts("cursor.activate", "f9", Scope::Browse).is_empty());
+        // Global is active with them, so a key bound there does clash.
+        assert!(table.add("cursor.activate", "f9", Scope::Global, None));
+        assert!(!table.conflicts("cursor.activate", "f9", Scope::Global).is_empty());
+        assert!(!Scope::Tree.overlaps(Scope::Browse) && !Scope::Playlist.overlaps(Scope::View) && !Scope::Tree.overlaps(Scope::Playlist));
+        // Global is active with every one of them, and the viewer with the picture and video inside it.
+        assert!(Scope::Global.overlaps(Scope::Tree) && Scope::View.overlaps(Scope::Image) && !Scope::Image.overlaps(Scope::Video));
     }
 
     #[test]

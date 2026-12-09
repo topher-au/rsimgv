@@ -26,7 +26,7 @@ desc: Where rsimgv keeps its configuration, bookmarks, playlist, per-file settin
   order: descending</code></pre>
 
 <h3 id="per-file-settings">Per-file settings</h3>
-<p>The viewer can keep what you did to a media file: a video's play position, speed, volume and mute state, output aspect ratio, and a picture's or video's turn and mirror, fit mode, zoom and pan. <em>Remembered → File settings</em> chooses which. They are found by the file's <strong>contents</strong>, not its path, so they follow a file that is moved or renamed.</p>
+<p>The viewer can keep what you did to a media file: a video's play position, speed, volume and mute state, output aspect ratio, and a picture's or video's turn and mirror, fit mode, zoom and pan. <em>Per-File Settings → File settings</em> chooses which. They are found by the file's <strong>contents</strong>, not its path, so they follow a file that is moved or renamed.</p>
 <p>A file is known by its <em>content hash</em>, 32 lowercase hexadecimal digits made with XXH3-128 over its size, every 64-bit little-endian word in its first and last 64 KiB, and up to eight 64 KiB samples drawn from its middle. Files too small to hold a middle sample are hashed from the first and last chunks alone. Its settings are one YAML file, <code>file_settings/&lt;first character&gt;/&lt;hash&gt;.yaml</code>, with every value at its root:</p>
 <pre><code>position: 93.5
 speed: 1.25

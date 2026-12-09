@@ -474,6 +474,7 @@ impl Window {
                     settings.boolean("viewer.thumbnail-bar.pinned"),
                 );
                 window.imp().viewer.set_thumbnail_size(settings.int("viewer.thumbnail-bar.size"));
+                window.imp().viewer.set_thumbnail_names(settings.boolean("viewer.thumbnail-bar.names"));
             }
         };
         apply_thumbnail_bar(settings, "viewer.thumbnail-bar.side");
@@ -483,6 +484,7 @@ impl Window {
             "viewer.thumbnail-bar.size",
             "viewer.thumbnail-bar.overlay",
             "viewer.thumbnail-bar.pinned",
+            "viewer.thumbnail-bar.names",
         ] {
             settings.connect_changed(key, apply_thumbnail_bar.clone());
         }
@@ -1188,6 +1190,9 @@ impl Window {
             video_seconds: settings.int("history.video-seconds"),
             video_percent: settings.int("history.video-percent"),
             count_paused: settings.boolean("history.count-paused"),
+            heatmap: settings.boolean("history.heatmap"),
+            heatmap_min_percent: settings.int("history.heatmap-min-percent"),
+            heatmap_per_play: settings.int("history.heatmap-per-play"),
             show_stats: settings.boolean("history.show-stats"),
         });
         let crop_method = crate::mpv::framing::CropMethod::from_name(&settings.string("video.crop.method"));
@@ -1516,7 +1521,10 @@ impl Window {
             "video.timeline-step" => viewer.timeline_seek(target == "next"),
             "video.set-thumbnail-frame" => viewer.set_thumbnail_frame(),
             "item.toggle-favourite" => self.toggle_favourite(),
-            "item.rate" => viewer.set_rating(target.parse::<u8>().ok().filter(|stars| (1..=5).contains(stars)).map(|stars| stars * 20)),
+            "item.rate" => {
+                viewer.set_rating(target.parse::<u8>().ok().filter(|stars| (1..=5).contains(stars)).map(|stars| stars * 20));
+                self.refresh_favourites();
+            }
             "playlist.toggle" => self.toggle_in_playlist(),
             "playlist.play" => self.play_playlist(),
             "playlist.step" => match target {
@@ -1974,7 +1982,7 @@ impl Window {
         self.refresh_favourites();
     }
 
-    /// Shows again which items are favourites, on the browse items and the viewer's button of every window.
+    /// Shows again which items are favourites, and which ratings, on the browse items and the viewer's button of every window.
     pub fn refresh_favourites(&self) {
         for window in self.app_windows() {
             window.imp().viewer.refresh_favourite();
@@ -3805,7 +3813,9 @@ impl Window {
             self.report_script_problem(&format!("{name} needs an item to run on, and none is selected"));
             return;
         }
-        match target.filter(|_| script.uses_file()) {
+        let target = target.filter(|_| script.uses_file());
+        let values = target.as_ref().map(|target| self.script_values(target)).unwrap_or_default();
+        match target {
             // A script is given a path, so a file without one is copied to the cache first.
             Some(target) if !target.is_local() => {
                 let (weak, name) = (self.downgrade(), name.to_owned());
@@ -3813,18 +3823,42 @@ impl Window {
                     let copy = vfs::local_copy(&target, &vfs::Cancel::new()).await;
                     let Some(window) = weak.upgrade() else { return };
                     match copy {
-                        Ok(path) => window.start_script(&name, script, Some(&path)),
+                        Ok(path) => window.start_script(&name, script, Some(&path), &values),
                         Err(err) => window.report_script_problem(&format!("Could not run {name}: {err}")),
                     }
                 });
             }
-            target => self.start_script(name, script, target.as_ref().and_then(Location::as_local_path)),
+            target => self.start_script(name, script, target.as_ref().and_then(Location::as_local_path), &values),
         }
     }
 
+    /// The parameters a script can use that are not found in the item's path, for the item at `target`: what the
+    /// history and the favourites hold of it, and what the viewer shows of it, if it is the item the viewer shows.
+    /// One with no value is empty.
+    fn script_values(&self, target: &Location) -> Vec<(&'static str, String)> {
+        let history = crate::storage::watch_history::WatchHistory::shared();
+        let rating = history.as_ref().and_then(|history| history.rating_at(target).ok().flatten());
+        let (views, watched) = history.as_ref().and_then(|history| history.totals_at(target).ok().flatten()).unwrap_or((0, 0.0));
+        let favourite = crate::storage::favourites::is_favourite(target);
+        let shown = self.viewer_item().filter(|item| &item.path == target);
+        let number = |value: Option<f64>| value.map(|value| format!("{value:.3}").trim_end_matches('0').trim_end_matches('.').to_owned()).unwrap_or_default();
+        let playback = shown.as_ref().and_then(|item| item.playback.as_ref());
+        vec![
+            ("rating", rating.map(|rating| rating.to_string()).unwrap_or_default()),
+            ("favourite", if favourite { "1" } else { "0" }.to_owned()),
+            ("views", views.to_string()),
+            ("watched", format!("{}", watched.round() as u64)),
+            ("position", number(playback.map(|playback| playback.position))),
+            ("duration", number(playback.and_then(|playback| playback.duration))),
+            ("speed", number(playback.and_then(|playback| playback.speed))),
+            ("width", shown.as_ref().map(|item| item.width.to_string()).unwrap_or_default()),
+            ("height", shown.as_ref().map(|item| item.height.to_string()).unwrap_or_default()),
+        ]
+    }
+
     /// Starts `script`, called `name`, on the file at `target`, and follows it if it is one that waits.
-    fn start_script(&self, name: &str, script: crate::services::scripts::Script, target: Option<&std::path::Path>) {
-        let mut child = match script.spawn(target) {
+    fn start_script(&self, name: &str, script: crate::services::scripts::Script, target: Option<&std::path::Path>, values: &[(&str, String)]) {
+        let mut child = match script.spawn(target, values) {
             Ok(child) => child,
             Err(err) => {
                 self.report_script_problem(&format!("Could not run {name}: {err}"));
@@ -4561,6 +4595,7 @@ impl Window {
             settings.bind("browse.show-images", browse, "show-images").build();
             settings.bind("browse.show-videos", browse, "show-videos").build();
             settings.bind("thumbnails.crop", browse, "thumbnail-crop").build();
+            settings.bind("browse.rating-badges", browse, "rating-badges").build();
             settings.bind("browse.video-frame-previews", browse, "video-frame-previews").build();
             settings.bind("video.mpv.args", browse, "mpv-options").build();
             settings.bind("browse.folder-previews.enabled", browse, "directory-previews").build();
@@ -4675,10 +4710,15 @@ impl Window {
         self.present_preferences(None);
     }
 
+    /// Tells the viewer that the history of the files with content hashes `hashes` was removed.
+    pub fn forget_watch(&self, hashes: &[String]) {
+        self.imp().viewer.forget_watch(hashes);
+    }
+
     /// Shows the pictures and videos that have been viewed, and how long each has been watched.
     fn show_viewing_history(&self) {
         match crate::storage::watch_history::WatchHistory::shared() {
-            Some(history) => super::history_dialog::present(self, history),
+            Some(history) => super::history_dialog::present(self, history, self.imp().settings.get()),
             None => self.notify("The viewing history is not available"),
         }
     }
@@ -4733,7 +4773,7 @@ thread_local! {
 const WINDOW_DRAG_DISTANCE: f64 = 4.0;
 
 /// The settings the viewer and the window title are set from, applied again whenever one changes.
-const VIEWER_SETTINGS: [&str; 69] = [
+const VIEWER_SETTINGS: [&str; 64] = [
     "video.crop.enabled",
     "video.crop.method",
     "video.crop.trim",
@@ -4757,6 +4797,9 @@ const VIEWER_SETTINGS: [&str; 69] = [
     "history.video-seconds",
     "history.video-percent",
     "history.count-paused",
+    "history.heatmap",
+    "history.heatmap-min-percent",
+    "history.heatmap-per-play",
     "history.show-stats",
     "window.sidebar.animations",
     "window.sidebar.animation-ms",
@@ -4765,14 +4808,6 @@ const VIEWER_SETTINGS: [&str; 69] = [
     "video.controls.y",
     "video.controls.width",
     "viewer.overlay-layout",
-    "video.seek-overlay.enabled",
-    "video.seek-overlay.bar",
-    "video.seek-overlay.time",
-    "video.seek-overlay.time-format",
-    "video.seek-overlay.position",
-    "video.seek-overlay.seconds",
-    "video.seek-overlay.width",
-    "video.seek-overlay.always",
     "viewer.folder-end",
     "viewer.slideshow-delay",
     "viewer.slideshow-shuffle",

@@ -124,6 +124,19 @@ const WATCH_SCHEMA: &str = "
         hash TEXT PRIMARY KEY,
         value INTEGER NOT NULL
     );
+    -- The time spent watching each part of a video, in seconds, for each part of it that is `heat_length` seconds long.
+    -- A part never watched has no row.
+    CREATE TABLE IF NOT EXISTS heat (
+        hash TEXT NOT NULL,
+        bucket INTEGER NOT NULL,
+        seconds REAL NOT NULL,
+        PRIMARY KEY (hash, bucket)
+    ) WITHOUT ROWID;
+    -- How long each part of the video is that the file's `heat` rows are for. Rows with no length here are not used.
+    CREATE TABLE IF NOT EXISTS heat_length (
+        hash TEXT PRIMARY KEY,
+        seconds REAL NOT NULL
+    );
     CREATE TABLE IF NOT EXISTS thumbnail_frame (
         path BLOB PRIMARY KEY,
         frame INTEGER NOT NULL
@@ -405,6 +418,53 @@ impl MediaIndex {
         Ok(())
     }
 
+    /// Adds to the time the file with content hash `hash` was watched at each part of its length, the parts being
+    /// `part_seconds` long: `seconds[i]` is added to part `i`. Times that are not above zero are ignored. Time kept for
+    /// parts of another length is dropped, as it cannot be added to these.
+    pub fn record_heat(&mut self, hash: &str, part_seconds: f64, seconds: &[f64]) -> rusqlite::Result<()> {
+        let transaction = self.connection.transaction()?;
+        let kept: Option<f64> = transaction
+            .query_row("SELECT seconds FROM heat_length WHERE hash = ?1", params![hash], |row| row.get(0))
+            .optional()?;
+        if kept.is_none_or(|kept| (kept - part_seconds).abs() > 1e-6) {
+            transaction.execute("DELETE FROM heat WHERE hash = ?1", params![hash])?;
+            transaction.execute("INSERT OR REPLACE INTO heat_length (hash, seconds) VALUES (?1, ?2)", params![hash, part_seconds])?;
+        }
+        {
+            let mut statement = transaction.prepare(
+                "INSERT INTO heat (hash, bucket, seconds) VALUES (?1, ?2, ?3)
+                 ON CONFLICT (hash, bucket) DO UPDATE SET seconds = heat.seconds + excluded.seconds",
+            )?;
+            for (bucket, &seconds) in seconds.iter().enumerate() {
+                if seconds > 0.0 {
+                    statement.execute(params![hash, bucket as i64, seconds])?;
+                }
+            }
+        }
+        transaction.commit()
+    }
+
+    /// How long each part is of the file with content hash `hash` that its time watched is kept for, and the time it was
+    /// watched at each part, in seconds, first part first. The time is empty for a file with none recorded.
+    pub fn heat(&self, hash: &str) -> rusqlite::Result<(f64, Vec<f64>)> {
+        let length: Option<f64> =
+            self.connection.query_row("SELECT seconds FROM heat_length WHERE hash = ?1", params![hash], |row| row.get(0)).optional()?;
+        let Some(length) = length else { return Ok((0.0, Vec::new())) };
+        let mut statement = self.connection.prepare("SELECT bucket, seconds FROM heat WHERE hash = ?1")?;
+        let rows = statement.query_map(params![hash], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, f64>(1)?)))?;
+        let mut heat = Vec::new();
+        for row in rows {
+            let (bucket, seconds) = row?;
+            if let Ok(slot) = usize::try_from(bucket) {
+                if slot >= heat.len() {
+                    heat.resize(slot + 1, 0.0);
+                }
+                heat[slot] = seconds;
+            }
+        }
+        Ok((length, heat))
+    }
+
     /// The rating, from 1 to 100, of the file with content hash `hash`, if it has one.
     pub fn rating(&self, hash: &str) -> rusqlite::Result<Option<u8>> {
         self.connection
@@ -450,6 +510,8 @@ impl MediaIndex {
         }
         if views == 0 && watched_seconds < 0.5 {
             transaction.execute("DELETE FROM watch WHERE hash = ?1", params![hash])?;
+            transaction.execute("DELETE FROM heat WHERE hash = ?1", params![hash])?;
+            transaction.execute("DELETE FROM heat_length WHERE hash = ?1", params![hash])?;
         } else {
             let now = now_secs();
             let first = plays.iter().min().copied().unwrap_or(now);
@@ -490,6 +552,18 @@ impl MediaIndex {
         if views > 0 || seconds >= 0.5 { Ok(Some((views, seconds))) } else { Ok(None) }
     }
 
+    /// The rating, from 1 to 100, of the file last seen at `path`. Like `watch_totals_at`, this is for the browse view,
+    /// which cannot read each file to find its content hash; a file that has been rated but never watched is not found.
+    pub fn rating_at(&self, path: &Location) -> rusqlite::Result<Option<u8>> {
+        self.connection
+            .query_row(
+                "SELECT MAX(rating.value) FROM watch JOIN rating ON rating.hash = watch.hash WHERE watch.path = ?1",
+                params![path.key_bytes()],
+                |row| row.get::<_, Option<i64>>(0),
+            )
+            .map(|value| value.map(|value| value.clamp(1, 100) as u8))
+    }
+
     /// The most recently watched files, newest first, at most `limit`.
     pub fn recent_watch(&self, limit: usize) -> rusqlite::Result<Vec<WatchEntry>> {
         let mut statement = self.connection.prepare(
@@ -504,7 +578,22 @@ impl MediaIndex {
     pub fn clear_watch(&self) -> rusqlite::Result<()> {
         self.connection.execute("DELETE FROM watch", [])?;
         self.connection.execute("DELETE FROM play", [])?;
+        self.connection.execute("DELETE FROM heat", [])?;
+        self.connection.execute("DELETE FROM heat_length", [])?;
         Ok(())
+    }
+
+    /// Removes the viewing history of the files with content hashes `hashes`, including the time watched at each part of a
+    /// video. Their ratings are kept.
+    pub fn forget_watch(&mut self, hashes: &[String]) -> rusqlite::Result<()> {
+        let transaction = self.connection.transaction()?;
+        for table in ["watch", "play", "heat", "heat_length"] {
+            let mut statement = transaction.prepare(&format!("DELETE FROM {table} WHERE hash = ?1"))?;
+            for hash in hashes {
+                statement.execute(params![hash])?;
+            }
+        }
+        transaction.commit()
     }
 
     /// The frame set as the video's thumbnail, if one is set.

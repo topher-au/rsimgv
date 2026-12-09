@@ -26,8 +26,15 @@ use crate::vfs::Location;
 
 /// The size of a thumbnail in the bar to start with, and the range it is kept within, in pixels.
 const THUMBNAIL_PIXELS: i32 = 80;
-const THUMBNAIL_MIN: i32 = 48;
+const THUMBNAIL_MIN: i32 = 24;
 const THUMBNAIL_MAX: i32 = 256;
+
+/// What the header's parts need along it, in pixels, to be shown: a button, the position, the pin and overlay toggles
+/// together, and the header's padding. When the bar is too thin for them they are left out, the position first.
+const HEADER_BUTTON: i32 = 34;
+const HEADER_COUNTER: i32 = 72;
+const HEADER_TOGGLES: i32 = 2 * HEADER_BUTTON + 4;
+const HEADER_PADDING: i32 = 8;
 
 /// How deep, in pixels, the band along the bar's inner edge is where a drag resizes the bar.
 const RESIZE_EDGE: f64 = 8.0;
@@ -59,6 +66,11 @@ mod imp {
         pub(super) close_button: gtk::Button,
         pub(super) pin_button: gtk::ToggleButton,
         pub(super) overlay_button: gtk::ToggleButton,
+        /// Whether the close button is wanted, as the bar being floated and not pinned hides it. It is also left out when
+        /// the bar is too thin for it.
+        pub(super) close_wanted: Cell<bool>,
+        /// Whether each thumbnail has its file name under it, shared with the factory.
+        pub(super) names: Rc<Cell<bool>>,
         /// Which item is shown out of how many, as `3 / 120`.
         pub(super) counter: RotatedLabel,
         /// Whether the bar is being dragged to another side.
@@ -88,7 +100,8 @@ mod imp {
             let rows = Rc::new(RefCell::new(Vec::new()));
             let shown = Rc::new(Cell::new(None));
             let stamps = Rc::new(RefCell::new(HashMap::new()));
-            let list = gtk::ListView::new(Some(selection.clone()), Some(factory(size.clone(), rows.clone(), shown.clone(), stamps.clone())));
+            let names = Rc::new(Cell::new(false));
+            let list = gtk::ListView::new(Some(selection.clone()), Some(factory(size.clone(), rows.clone(), shown.clone(), stamps.clone(), names.clone())));
             list.set_single_click_activate(true);
             list.add_css_class("thumbnail-bar-list");
             let scroller = gtk::ScrolledWindow::builder().child(&list).hexpand(true).vexpand(true).build();
@@ -157,6 +170,8 @@ mod imp {
                 close_button,
                 pin_button,
                 overlay_button,
+                close_wanted: Cell::new(true),
+                names,
                 counter,
                 dragging: Cell::new(false),
                 resizing: Cell::new(None),
@@ -406,6 +421,7 @@ impl ThumbnailBar {
             gtk::PositionType::Top | gtk::PositionType::Bottom => gtk::Orientation::Horizontal,
             _ => gtk::Orientation::Vertical,
         });
+        self.update_header();
     }
 
     /// Makes the thumbnails `size` pixels, kept within the bar's range.
@@ -419,7 +435,7 @@ impl ThumbnailBar {
         let start = self.scroll_position();
         imp.size.set(size);
         imp.rows.borrow_mut().retain(|row| {
-            let Some(image) = row.upgrade().and_then(|row| row.child()).and_downcast::<gtk::Image>() else { return false };
+            let Some(image) = row.upgrade().and_then(|row| image_of(&row)) else { return false };
             image.set_pixel_size(size);
             image.set_size_request(size, size);
             true
@@ -430,6 +446,44 @@ impl ThumbnailBar {
         if let Some(start) = start {
             self.restore_scroll(start);
         }
+        self.update_header();
+    }
+
+    /// Shows the file name under each thumbnail, ellipsized to the thumbnail's width, or leaves it out.
+    pub fn set_names(&self, shown: bool) {
+        let imp = self.imp();
+        if imp.names.replace(shown) == shown {
+            return;
+        }
+        imp.rows.borrow_mut().retain(|row| {
+            let Some(label) = row.upgrade().and_then(|row| label_of(&row)) else { return false };
+            label.set_visible(shown);
+            true
+        });
+        // The bar is taller, or wider, with the names, so the thumbnails are fitted to it again.
+        self.update_header();
+        self.queue_resize();
+    }
+
+    /// Shows as much of the header as fits across the bar: the position, the pin and overlay toggles and the close
+    /// button, and less of them the thinner the bar is, down to none, so the bar can be as thin as its thumbnails.
+    fn update_header(&self) {
+        let imp = self.imp();
+        let thickness = imp.size.get() + self.chrome() - HEADER_PADDING;
+        let close = if imp.close_wanted.get() { HEADER_BUTTON } else { 0 };
+        let (counter, toggles, close_shown) = if thickness >= close + HEADER_COUNTER + HEADER_TOGGLES {
+            (true, true, true)
+        } else if thickness >= close + HEADER_TOGGLES {
+            (false, true, true)
+        } else if thickness >= HEADER_TOGGLES {
+            (false, true, false)
+        } else {
+            (false, false, thickness >= close)
+        };
+        imp.counter.set_visible(counter);
+        imp.toggles.set_visible(toggles);
+        imp.close_button.set_visible(imp.close_wanted.get() && close_shown);
+        imp.header.set_visible(counter || toggles || (imp.close_wanted.get() && close_shown));
     }
 
     /// Sizes the thumbnails to fill the bar as the layout gives it: its width, or its height along a row, less what
@@ -495,7 +549,7 @@ impl ThumbnailBar {
         let shown = imp.shown.get();
         imp.rows.borrow_mut().retain(|row| {
             let Some(row) = row.upgrade() else { return false };
-            if let Some(image) = row.child().and_downcast::<gtk::Image>() {
+            if let Some(image) = image_of(&row) {
                 mark_shown_image(&image, shown == Some(row.position()));
             }
             true
@@ -516,7 +570,7 @@ impl ThumbnailBar {
     fn refresh_thumbnails(&self) {
         let imp = self.imp();
         imp.rows.borrow_mut().clear();
-        imp.list.set_factory(Some(&factory(imp.size.clone(), imp.rows.clone(), imp.shown.clone(), imp.stamps.clone())));
+        imp.list.set_factory(Some(&factory(imp.size.clone(), imp.rows.clone(), imp.shown.clone(), imp.stamps.clone(), imp.names.clone())));
         if let Some(position) = (imp.selection.selected() != gtk::INVALID_LIST_POSITION).then(|| imp.selection.selected()) {
             imp.list.scroll_to(position, gtk::ListScrollFlags::NONE, None);
         }
@@ -695,7 +749,8 @@ impl ThumbnailBar {
         imp.overlay_button.set_active(overlay);
         imp.pin_button.set_sensitive(overlay);
         // A floating bar that is not pinned hides itself; any other stays until it is closed.
-        imp.close_button.set_visible(!overlay || pinned);
+        imp.close_wanted.set(!overlay || pinned);
+        self.update_header();
     }
 
     /// Calls `callback` when the pin toggle is clicked, with whether it is now on.
@@ -772,6 +827,16 @@ impl ThumbnailBar {
     }
 }
 
+/// The thumbnail image of `item`'s row, the first thing in it.
+fn image_of(item: &gtk::ListItem) -> Option<gtk::Image> {
+    item.child().and_downcast::<gtk::Box>()?.first_child().and_downcast()
+}
+
+/// The label of `item`'s row that holds its file name, under the thumbnail.
+fn label_of(item: &gtk::ListItem) -> Option<gtk::Label> {
+    item.child().and_downcast::<gtk::Box>()?.last_child().and_downcast()
+}
+
 /// Gives `image`, the thumbnail of the item shown in the viewer, the `shown` class while `shown`, so it can be styled.
 fn mark_shown_image(image: &gtk::Image, shown: bool) {
     if shown {
@@ -799,9 +864,11 @@ fn factory(
     rows: Rc<RefCell<Vec<glib::WeakRef<gtk::ListItem>>>>,
     shown: Rc<Cell<Option<u32>>>,
     stamps: Rc<RefCell<HashMap<Location, i64>>>,
+    names: Rc<Cell<bool>>,
 ) -> gtk::SignalListItemFactory {
     let factory = gtk::SignalListItemFactory::new();
     let setup_size = size.clone();
+    let setup_names = names;
     factory.connect_setup(move |_, item| {
         let Some(item) = item.downcast_ref::<gtk::ListItem>() else { return };
         let pixels = setup_size.get();
@@ -812,13 +879,25 @@ fn factory(
             .height_request(pixels)
             .build();
         image.add_css_class("thumbnail");
+        // The file name goes under the thumbnail, ellipsized to its width: the label asks for almost no width of its own,
+        // so the row is as wide as the thumbnail.
+        let name = gtk::Label::builder()
+            .ellipsize(gtk::pango::EllipsizeMode::Middle)
+            .max_width_chars(1)
+            .xalign(0.5)
+            .visible(setup_names.get())
+            .css_classes(["caption", "thumbnail-name"])
+            .build();
+        let cell = gtk::Box::new(gtk::Orientation::Vertical, 2);
+        cell.append(&image);
+        cell.append(&name);
         rows.borrow_mut().push(item.downgrade());
-        item.set_child(Some(&image));
+        item.set_child(Some(&cell));
     });
     factory.connect_bind(move |_, item| {
         let Some(item) = item.downcast_ref::<gtk::ListItem>() else { return };
         let (Some(image), Some(path)) = (
-            item.child().and_downcast::<gtk::Image>(),
+            image_of(item),
             item.item().and_downcast::<gtk::StringObject>().and_then(|object| path_of(&object)),
         ) else {
             return;
@@ -826,7 +905,11 @@ fn factory(
         mark_shown_image(&image, shown.get() == Some(item.position()));
         let video = is_video(&path);
         image.set_icon_name(Some(if video { "video-x-generic-symbolic" } else { "image-x-generic-symbolic" }));
-        image.set_tooltip_text(path.file_name().as_deref().and_then(|name| name.to_str()));
+        let file_name = path.file_name().map(|name| name.to_string_lossy().into_owned());
+        image.set_tooltip_text(file_name.as_deref());
+        if let Some(label) = label_of(item) {
+            label.set_label(file_name.as_deref().unwrap_or_default());
+        }
         let media = if video { ThumbnailMedia::Video } else { ThumbnailMedia::Picture };
 
         // The thumbnail is still wanted while the row shows the same file.
@@ -865,7 +948,7 @@ fn factory(
         );
     });
     factory.connect_unbind(|_, item| {
-        if let Some(image) = item.downcast_ref::<gtk::ListItem>().and_then(|item| item.child()).and_downcast::<gtk::Image>() {
+        if let Some(image) = item.downcast_ref::<gtk::ListItem>().and_then(image_of) {
             image.set_icon_name(Some("image-x-generic-symbolic"));
         }
         Thumbnails::shared().unload_soon();

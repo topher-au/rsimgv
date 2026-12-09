@@ -1,8 +1,8 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <interface>
   <template class="RsimgvPreferencesDialog" parent="AdwDialog">
-    <property name="content-width">760</property>
-    <property name="content-height">620</property>
+    <property name="content-width">960</property>
+    <property name="content-height">780</property>
     <property name="child">
       <object class="AdwNavigationSplitView">
         <property name="sidebar">
@@ -169,87 +169,6 @@
                             </child>
                             <child>
                               <object class="AdwPreferencesGroup">
-                                <property name="title">Viewing History</property>
-                                <property name="description">Time is counted as it is watched, so faster playback counts less and slower playback counts more.</property>
-                                <child>
-                                  <object class="AdwSwitchRow" id="history_enabled_row">
-                                    <property name="title">Track viewing history</property>
-                                    <property name="subtitle">Keeps how many times and how long each picture and video has been watched</property>
-                                  </object>
-                                </child>
-                                <child>
-                                  <object class="AdwSwitchRow" id="history_images_row">
-                                    <property name="title">Count pictures</property>
-                                    <property name="subtitle">A picture counts as viewed once it has been on screen for the time below</property>
-                                  </object>
-                                </child>
-                                <child>
-                                  <object class="AdwSpinRow" id="history_image_seconds_row">
-                                    <property name="title">Picture view time</property>
-                                    <property name="subtitle">Seconds a picture must stay on screen to count as viewed</property>
-                                    <property name="digits">0</property>
-                                    <property name="adjustment">
-                                      <object class="GtkAdjustment">
-                                        <property name="lower">0</property>
-                                        <property name="upper">60</property>
-                                        <property name="step-increment">1</property>
-                                        <property name="page-increment">5</property>
-                                      </object>
-                                    </property>
-                                  </object>
-                                </child>
-                                <child>
-                                  <object class="AdwSwitchRow" id="history_videos_row">
-                                    <property name="title">Count videos</property>
-                                    <property name="subtitle">A video counts as viewed once it has played for the time below, or the part below has played</property>
-                                  </object>
-                                </child>
-                                <child>
-                                  <object class="AdwSpinRow" id="history_video_seconds_row">
-                                    <property name="title">Video watch time</property>
-                                    <property name="subtitle">Seconds of a video that must play to count as viewed, or 0 once it starts</property>
-                                    <property name="digits">0</property>
-                                    <property name="adjustment">
-                                      <object class="GtkAdjustment">
-                                        <property name="lower">0</property>
-                                        <property name="upper">3600</property>
-                                        <property name="step-increment">5</property>
-                                        <property name="page-increment">30</property>
-                                      </object>
-                                    </property>
-                                  </object>
-                                </child>
-                                <child>
-                                  <object class="AdwSpinRow" id="history_video_percent_row">
-                                    <property name="title">Video watch percentage</property>
-                                    <property name="subtitle">How much of a video has to play in the current playback to count as viewed; either this or the time above is enough</property>
-                                    <property name="digits">0</property>
-                                    <property name="adjustment">
-                                      <object class="GtkAdjustment">
-                                        <property name="lower">1</property>
-                                        <property name="upper">100</property>
-                                        <property name="step-increment">5</property>
-                                        <property name="page-increment">10</property>
-                                      </object>
-                                    </property>
-                                  </object>
-                                </child>
-                                <child>
-                                  <object class="AdwSwitchRow" id="history_count_paused_row">
-                                    <property name="title">Count paused videos</property>
-                                    <property name="subtitle">Keeps adding to a video's watch time while it is paused, as long as the window has focus</property>
-                                  </object>
-                                </child>
-                                <child>
-                                  <object class="AdwSwitchRow" id="history_show_stats_row">
-                                    <property name="title">Show views and watch time</property>
-                                    <property name="subtitle">In the viewer's status bar and overlays</property>
-                                  </object>
-                                </child>
-                              </object>
-                            </child>
-                            <child>
-                              <object class="AdwPreferencesGroup">
                                 <property name="title">Animations</property>
                                 <child>
                                   <object class="AdwSwitchRow" id="sidebar_animations_row">
@@ -277,8 +196,8 @@
                         </child>
                         <child>
                           <object class="AdwPreferencesPage">
-                            <property name="title">Remembered</property>
-                            <property name="icon-name">document-open-recent-symbolic</property>
+                            <property name="title">Per-File Settings</property>
+                            <property name="icon-name">view-visible-symbolic</property>
                             <child>
                               <object class="AdwPreferencesGroup">
                                 <property name="title">File settings</property>
@@ -337,6 +256,144 @@
                                   <object class="AdwSwitchRow" id="remember_pan_row">
                                     <property name="title">Zoom position</property>
                                     <property name="subtitle">Keeps where a zoomed picture was panned to</property>
+                                  </object>
+                                </child>
+                              </object>
+                            </child>
+                          </object>
+                        </child>
+                        <child>
+                          <object class="AdwPreferencesPage">
+                            <property name="title">View History</property>
+                            <property name="icon-name">document-open-recent-symbolic</property>
+                            <child>
+                              <object class="AdwPreferencesGroup">
+                                <property name="description">Watch time is real time, as measured by the clock, not video time: a video played at double speed adds half its length, and one played in slow motion adds more.</property>
+                                <child>
+                                  <object class="AdwSwitchRow" id="history_enabled_row">
+                                    <property name="title">Track viewing history</property>
+                                    <property name="subtitle">Keeps how many times and how long each picture and video has been watched</property>
+                                  </object>
+                                </child>
+                                <child>
+                                  <object class="AdwSwitchRow" id="history_show_stats_row">
+                                    <property name="title">Show views and watch time</property>
+                                    <property name="subtitle">In the viewer's status bar and overlays</property>
+                                  </object>
+                                </child>
+                              </object>
+                            </child>
+                            <child>
+                              <object class="AdwPreferencesGroup">
+                                <property name="title">Pictures</property>
+                                <child>
+                                  <object class="AdwSwitchRow" id="history_images_row">
+                                    <property name="title">Count pictures</property>
+                                    <property name="subtitle">A picture counts as viewed once it has been on screen for the time below</property>
+                                  </object>
+                                </child>
+                                <child>
+                                  <object class="AdwSpinRow" id="history_image_seconds_row">
+                                    <property name="title">Picture view time</property>
+                                    <property name="subtitle">Seconds a picture must stay on screen to count as viewed</property>
+                                    <property name="digits">0</property>
+                                    <property name="adjustment">
+                                      <object class="GtkAdjustment">
+                                        <property name="lower">0</property>
+                                        <property name="upper">60</property>
+                                        <property name="step-increment">1</property>
+                                        <property name="page-increment">5</property>
+                                      </object>
+                                    </property>
+                                  </object>
+                                </child>
+                              </object>
+                            </child>
+                            <child>
+                              <object class="AdwPreferencesGroup">
+                                <property name="title">Videos</property>
+                                <child>
+                                  <object class="AdwSwitchRow" id="history_videos_row">
+                                    <property name="title">Count videos</property>
+                                    <property name="subtitle">A video counts as viewed once it has played for the time below, or the part below has played</property>
+                                  </object>
+                                </child>
+                                <child>
+                                  <object class="AdwSpinRow" id="history_video_seconds_row">
+                                    <property name="title">Video watch time</property>
+                                    <property name="subtitle">Seconds a video must spend playing to count as viewed, at any speed, or 0 once it starts</property>
+                                    <property name="digits">0</property>
+                                    <property name="adjustment">
+                                      <object class="GtkAdjustment">
+                                        <property name="lower">0</property>
+                                        <property name="upper">3600</property>
+                                        <property name="step-increment">5</property>
+                                        <property name="page-increment">30</property>
+                                      </object>
+                                    </property>
+                                  </object>
+                                </child>
+                                <child>
+                                  <object class="AdwSpinRow" id="history_video_percent_row">
+                                    <property name="title">Video watch percentage</property>
+                                    <property name="subtitle">How much of a video has to play in the current playback to count as viewed; either this or the time above is enough</property>
+                                    <property name="digits">0</property>
+                                    <property name="adjustment">
+                                      <object class="GtkAdjustment">
+                                        <property name="lower">1</property>
+                                        <property name="upper">100</property>
+                                        <property name="step-increment">5</property>
+                                        <property name="page-increment">10</property>
+                                      </object>
+                                    </property>
+                                  </object>
+                                </child>
+                                <child>
+                                  <object class="AdwSwitchRow" id="history_count_paused_row">
+                                    <property name="title">Count paused videos</property>
+                                    <property name="subtitle">Keeps adding to a video's watch time while it is paused, as long as the window has focus</property>
+                                  </object>
+                                </child>
+                              </object>
+                            </child>
+                            <child>
+                              <object class="AdwPreferencesGroup">
+                                <property name="title">Heatmap</property>
+                                <property name="description">Records which parts of a video you watch, and colours the video controls&apos; position slider by it: a part watched once is green, and turns yellow, orange and red as you watch it again. Time is recorded for a part only when enough of it plays, and the same at any speed.</property>
+                                <child>
+                                  <object class="AdwSwitchRow" id="history_heatmap_row">
+                                    <property name="title">Track the heatmap</property>
+                                    <property name="subtitle">Records which parts of a video are watched, and colours the position slider by it</property>
+                                  </object>
+                                </child>
+                                <child>
+                                  <object class="AdwSpinRow" id="history_heatmap_min_percent_row">
+                                    <property name="title">Share of a part to watch</property>
+                                    <property name="subtitle">How much of a part of a video must play in a visit, in any pieces, before it heats; skimming or seeking past a part heats nothing</property>
+                                    <property name="digits">0</property>
+                                    <property name="adjustment">
+                                      <object class="GtkAdjustment">
+                                        <property name="lower">1</property>
+                                        <property name="upper">100</property>
+                                        <property name="step-increment">5</property>
+                                        <property name="page-increment">10</property>
+                                      </object>
+                                    </property>
+                                  </object>
+                                </child>
+                                <child>
+                                  <object class="AdwSpinRow" id="history_heatmap_per_play_row">
+                                    <property name="title">Heat per play</property>
+                                    <property name="subtitle">How much heat a part gains each time it is watched through; it starts at 1 and tops out at 100, so 10 takes ten plays to go red</property>
+                                    <property name="digits">0</property>
+                                    <property name="adjustment">
+                                      <object class="GtkAdjustment">
+                                        <property name="lower">1</property>
+                                        <property name="upper">100</property>
+                                        <property name="step-increment">1</property>
+                                        <property name="page-increment">10</property>
+                                      </object>
+                                    </property>
                                   </object>
                                 </child>
                               </object>
@@ -434,6 +491,12 @@
                                   <object class="AdwSwitchRow" id="thumbnail_crop_row">
                                     <property name="title">Crop thumbnails to a square</property>
                                     <property name="subtitle">Fills each item's picture, cutting off its edges</property>
+                                  </object>
+                                </child>
+                                <child>
+                                  <object class="AdwSwitchRow" id="rating_badges_row">
+                                    <property name="title">Show ratings on items</property>
+                                    <property name="subtitle">A badge in the corner of each rated picture and video; only files that have been viewed are found</property>
                                   </object>
                                 </child>
                                 <child>
@@ -809,15 +872,21 @@
                                 <child>
                                   <object class="AdwSpinRow" id="thumbnail_bar_size_row">
                                     <property name="title">Thumbnail size</property>
-                                    <property name="subtitle">Size in pixels of each thumbnail</property>
+                                    <property name="subtitle">Size in pixels of each thumbnail; the bar can also be dragged by its edge, and shows less of its header the thinner it gets</property>
                                     <property name="adjustment">
                                       <object class="GtkAdjustment">
-                                        <property name="lower">48</property>
+                                        <property name="lower">24</property>
                                         <property name="upper">256</property>
                                         <property name="step-increment">8</property>
                                         <property name="page-increment">16</property>
                                       </object>
                                     </property>
+                                  </object>
+                                </child>
+                                <child>
+                                  <object class="AdwSwitchRow" id="thumbnail_bar_names_row">
+                                    <property name="title">Show file names</property>
+                                    <property name="subtitle">Under each thumbnail, shortened to fit its width</property>
                                   </object>
                                 </child>
                               </object>
@@ -1781,36 +1850,53 @@
                             <property name="icon-name">utilities-terminal-symbolic</property>
                             <child>
                               <object class="AdwPreferencesGroup">
-                                <property name="description">Each script is a command. %file% in a command stands for the path of the item.</property>
+                                <property name="description">A script is an external command, run by your shell, that can take parameters: %file% in a command stands for the path of the item it is run on, and %dir%, %name%, %rating% and others for more about it. Scripts do nothing on their own; each one becomes an action that you trigger with a keybinding or from the playlist&apos;s Open with menu.</property>
+                              </object>
+                            </child>
+                            <child>
+                              <object class="AdwPreferencesGroup">
+                                <property name="title">Your scripts</property>
                                 <child>
                                   <object class="GtkBox">
-                                    <property name="spacing">6</property>
-                                    <property name="margin-bottom">6</property>
+                                    <property name="orientation">vertical</property>
+                                    <property name="spacing">8</property>
                                     <child>
-                                      <object class="GtkButton" id="add_script_button">
-                                        <property name="label">Add</property>
+                                      <object class="GtkBox">
+                                        <property name="spacing">8</property>
+                                        <child>
+                                          <object class="GtkSearchEntry" id="scripts_search">
+                                            <property name="hexpand">true</property>
+                                            <property name="placeholder-text">Search scripts</property>
+                                          </object>
+                                        </child>
+                                        <child>
+                                          <object class="GtkButton" id="add_script_button">
+                                            <property name="child">
+                                              <object class="AdwButtonContent">
+                                                <property name="icon-name">list-add-symbolic</property>
+                                                <property name="label">Add Script</property>
+                                              </object>
+                                            </property>
+                                            <style>
+                                              <class name="suggested-action"/>
+                                            </style>
+                                          </object>
+                                        </child>
                                       </object>
                                     </child>
                                     <child>
-                                      <object class="GtkButton" id="edit_script_button">
-                                        <property name="label">Edit</property>
-                                        <property name="sensitive">false</property>
+                                      <object class="GtkScrolledWindow">
+                                        <property name="has-frame">true</property>
+                                        <property name="hscrollbar-policy">never</property>
+                                        <property name="min-content-height">260</property>
+                                        <property name="child">
+                                          <object class="GtkListBox" id="scripts_list">
+                                            <property name="selection-mode">none</property>
+                                            <property name="activate-on-single-click">true</property>
+                                          </object>
+                                        </property>
                                       </object>
                                     </child>
-                                    <child>
-                                      <object class="GtkButton" id="remove_script_button">
-                                        <property name="label">Remove</property>
-                                        <property name="sensitive">false</property>
-                                      </object>
-                                    </child>
-                                  </object>
-                                </child>
-                                <child>
-                                  <object class="GtkListBox" id="scripts_list">
-                                    <property name="selection-mode">single</property>
-                                    <style>
-                                      <class name="boxed-list"/>
-                                    </style>
                                   </object>
                                 </child>
                               </object>

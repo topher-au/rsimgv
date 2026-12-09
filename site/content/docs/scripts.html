@@ -8,15 +8,36 @@ desc: Run your own commands on files from rsimgv, and show notifications and per
 {{shot prefs-scripts "The Scripts page of the preferences"}}
 <dl>
   <dt>Name</dt><dd>What the script is called in the list, in the keybinding editor and in the playlist's Open with menu.</dd>
-  <dt>Command</dt><dd>Run by your shell. <code>%file%</code> stands for the path of the item it is run on, and is safe to use with spaces and other awkward characters in the path, because it is passed to the shell as an argument rather than pasted into the command line.</dd>
+  <dt>Command</dt><dd>Run by your shell, and it may have several lines. Parameters such as <code>%file%</code> stand for the item it is run on, and are safe to use with spaces and other awkward characters, because each is passed to the shell as an argument or a variable rather than pasted into the command line. The editor's <em>Parameters</em> list adds one where the cursor is, and says if a command has one that does not exist.</dd>
   <dt>Wait</dt><dd>Whether rsimgv waits for the command to finish. If it waits, the folder is listed again when the script ends, so a script that renames, converts or deletes files shows its result in the grid.</dd>
 </dl>
+
+<h3>Parameters</h3>
+<p>A command that uses any parameter runs on an item: the picture or video the viewer shows, or the one selected in the browser. One that uses none runs on its own.</p>
+<table>
+<tr><th>Parameter</th><th>Stands for</th></tr>
+<tr><td><code>%file%</code></td><td>The path of the item</td></tr>
+<tr><td><code>%dir%</code></td><td>The folder the item is in</td></tr>
+<tr><td><code>%name%</code></td><td>The file name of the item</td></tr>
+<tr><td><code>%stem%</code></td><td>The file name without its extension</td></tr>
+<tr><td><code>%rating%</code></td><td>The rating from 1 to 100, or nothing if it has none</td></tr>
+<tr><td><code>%favourite%</code></td><td>1 if the item is a favourite, otherwise 0</td></tr>
+<tr><td><code>%views%</code></td><td>How many times the item has been viewed</td></tr>
+<tr><td><code>%watched%</code></td><td>Seconds spent watching the item</td></tr>
+<tr><td><code>%position%</code></td><td>Where a video shown in the viewer is, in seconds</td></tr>
+<tr><td><code>%duration%</code></td><td>How long a video shown in the viewer is, in seconds</td></tr>
+<tr><td><code>%speed%</code></td><td>The speed a video shown in the viewer plays at, 1 being normal</td></tr>
+<tr><td><code>%width%</code>, <code>%height%</code></td><td>The size in pixels of the item shown in the viewer</td></tr>
+</table>
+<p>A parameter the item has no value for, such as <code>%duration%</code> for a picture, or <code>%position%</code> for an item that is not shown in the viewer, is empty. Each parameter is also in the script's environment as a variable named for it, such as <code>$RSIMGV_FILE</code>, <code>$RSIMGV_DIR</code> and <code>$RSIMGV_RATING</code>, so a script file that rsimgv starts can read them without being given arguments. A command that reads one of them runs on an item too.</p>
 
 <h3>Examples</h3>
 <pre><code>gimp %file%
 exiftool %file% | wl-copy
 convert %file% -resize 50% %file%.small.jpg
-notify-send "Rated" "%file%"</code></pre>
+notify-send "Rated" "%file%"
+convert %file% %dir%/%stem%.webp
+[ %favourite% = 1 ] &amp;&amp; cp %file% ~/Pictures/best/</code></pre>
 
 <h3>Running a script from a key</h3>
 <p>In the keybinding editor, the <strong>Run Script</strong> action binds a key to one of your scripts. Each binding picks its script, so one action serves any number of keys. It runs on the item under the cursor while browsing, or on the item the viewer shows. In the playlist, a script appears under <em>Open with</em> for the row's file.</p>

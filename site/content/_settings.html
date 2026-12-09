@@ -61,7 +61,7 @@
 <tr><td><code>viewer.auto-hide-cursor</code><br><span class="muted">auto-hide-cursor</span></td><td>on</td><td>on or off</td><td>Hide the mouse cursor while the viewer is idle</td></tr>
 <tr><td><code>viewer.image-info-in-title</code><br><span class="muted">image-info-in-title</span></td><td>off</td><td>on or off</td><td>Show the image&#x27;s file name in the window title</td></tr>
 <tr><td><code>viewer.blurred-background</code><br><span class="muted">blurred-background</span></td><td>off</td><td>on or off</td><td>Show a blurred, dimmed, cropped copy of the picture behind it in the viewer</td></tr>
-<tr><td><code>viewer.overlay-layout</code><br><span class="muted">overlay-layout</span></td><td><code>&quot;&quot;</code></td><td>text</td><td>The elements of the media overlay and where they sit, as JSON. While empty, the older seek overlay and status overlay settings make the layout</td></tr>
+<tr><td><code>viewer.overlay-layout</code><br><span class="muted">overlay-layout</span></td><td><code>&quot;&quot;</code></td><td>text</td><td>The elements of the media overlay and where they sit, as nested settings. While empty, the standard layout is used</td></tr>
 <tr><td><code>viewer.folder-end</code><br><span class="muted">folder-end</span></td><td><code>stop</code></td><td><code>stop</code>, <code>loop</code>, <code>next-folder</code></td><td>What stepping past either end of a folder in the viewer does: stop, loop around the folder, or go on to the next folder with media</td></tr>
 <tr><td><code>viewer.slideshow-delay</code><br><span class="muted">slideshow-delay</span></td><td><code>5</code></td><td>1 to 3600</td><td>How long a picture stays up before the slideshow (auto-advance) moves to the next item, in seconds</td></tr>
 <tr><td><code>viewer.slideshow-shuffle</code><br><span class="muted">slideshow-shuffle</span></td><td>off</td><td>on or off</td><td>Have the slideshow show the items of the folder in a random order, each once before any comes round again</td></tr>
@@ -71,7 +71,8 @@
 <tr><td><code>viewer.thumbnail-bar.shown</code><br><span class="muted">shown</span></td><td>on</td><td>on or off</td><td>Show the thumbnail bar in the viewer</td></tr>
 <tr><td><code>viewer.thumbnail-bar.overlay</code><br><span class="muted">overlay</span></td><td>on</td><td>on or off</td><td>Float the thumbnail bar over the picture, rather than beside it</td></tr>
 <tr><td><code>viewer.thumbnail-bar.pinned</code><br><span class="muted">pinned</span></td><td>off</td><td>on or off</td><td>Keep the floating thumbnail bar shown, rather than only while the pointer is near it</td></tr>
-<tr><td><code>viewer.thumbnail-bar.size</code><br><span class="muted">size</span></td><td><code>80</code></td><td>48 to 256</td><td>The size of the thumbnails in the viewer&#x27;s thumbnail bar, in pixels</td></tr>
+<tr><td><code>viewer.thumbnail-bar.size</code><br><span class="muted">size</span></td><td><code>80</code></td><td>24 to 256</td><td>The size of the thumbnails in the viewer&#x27;s thumbnail bar, in pixels</td></tr>
+<tr><td><code>viewer.thumbnail-bar.names</code><br><span class="muted">names</span></td><td>off</td><td>on or off</td><td>Show each file's name under its thumbnail in the viewer's thumbnail bar, shortened to fit</td></tr>
 </tbody></table></div>
 <h2 id="pictures">Pictures</h2>
 <div class="table-wrap"><table>
@@ -112,19 +113,6 @@
 <tr><td><code>video.controls.y</code><br><span class="muted">y</span></td><td><code>0.92</code></td><td>0.0 to 1.0</td><td>The centre of the video controls down the video frame, from 0 at the top to 1 at the bottom</td></tr>
 <tr><td><code>video.controls.width</code><br><span class="muted">width</span></td><td><code>0.0</code></td><td>0.0 to 1.0</td><td>The width of the video controls as a share of the video frame, or 0 for the width they need</td></tr>
 </tbody></table></div>
-<h2 id="seek-overlay-older-layout">Seek overlay (older layout)</h2>
-<div class="table-wrap"><table>
-<thead><tr><th>Setting</th><th>Default</th><th>Values</th><th>What it does</th></tr></thead>
-<tbody>
-<tr><td><code>video.seek-overlay.enabled</code><br><span class="muted">enabled</span></td><td>on</td><td>on or off</td><td>Show a progress bar and the time over a video when it is skipped through</td></tr>
-<tr><td><code>video.seek-overlay.bar</code><br><span class="muted">bar</span></td><td>on</td><td>on or off</td><td>Show a progress bar in the seek overlay</td></tr>
-<tr><td><code>video.seek-overlay.time</code><br><span class="muted">time</span></td><td>on</td><td>on or off</td><td>Show the time in the seek overlay</td></tr>
-<tr><td><code>video.seek-overlay.time-format</code><br><span class="muted">time-format</span></td><td><code>elapsed-total</code></td><td><code>elapsed-total</code>, <code>remaining-total</code>, <code>elapsed</code>, <code>remaining</code></td><td>How the seek overlay writes the time: elapsed and total, remaining and total, or just one of them</td></tr>
-<tr><td><code>video.seek-overlay.position</code><br><span class="muted">position</span></td><td><code>top-middle</code></td><td><code>top-left</code>, <code>top-middle</code>, <code>top-right</code>, <code>bottom-left</code>, <code>bottom-middle</code>, <code>bottom-right</code></td><td>Where the seek overlay sits over the video</td></tr>
-<tr><td><code>video.seek-overlay.seconds</code><br><span class="muted">seconds</span></td><td><code>2.0</code></td><td>0.5 to 10.0</td><td>How long the seek overlay stays up after a skip, in seconds</td></tr>
-<tr><td><code>video.seek-overlay.width</code><br><span class="muted">width</span></td><td><code>360</code></td><td>120 to 1200</td><td>The width of the seek overlay&#x27;s progress bar, in pixels</td></tr>
-<tr><td><code>video.seek-overlay.always</code><br><span class="muted">always</span></td><td>off</td><td>on or off</td><td>Keep the seek overlay up while a video plays, rather than only after a skip</td></tr>
-</tbody></table></div>
 <h2 id="svp">SVP</h2>
 <div class="table-wrap"><table>
 <thead><tr><th>Setting</th><th>Default</th><th>Values</th><th>What it does</th></tr></thead>
@@ -162,6 +150,9 @@
 <tr><td><code>history.videos</code><br><span class="muted">videos</span></td><td>on</td><td>on or off</td><td>Count videos in the viewing history</td></tr>
 <tr><td><code>history.video-seconds</code><br><span class="muted">video-seconds</span></td><td><code>20</code></td><td>0 to 3600</td><td>How long a video has to play before it counts as viewed, in seconds; 0 counts it once it starts</td></tr>
 <tr><td><code>history.video-percent</code><br><span class="muted">video-percent</span></td><td><code>10</code></td><td>1 to 100</td><td>How much of a video has to play, in the current playback, before it counts as viewed, as a percentage of its length; either this or the seconds below is enough</td></tr>
+<tr><td><code>history.heatmap</code><br><span class="muted">heatmap</span></td><td>on</td><td>on or off</td><td>Track which parts of a video are watched, and colour the position slider by it</td></tr>
+<tr><td><code>history.heatmap-min-percent</code><br><span class="muted">heatmap-min-percent</span></td><td><code>25</code></td><td>1 to 100</td><td>How much of a part of a video a visit has to watch before it heats that part, as a percentage, in any pieces</td></tr>
+<tr><td><code>history.heatmap-per-play</code><br><span class="muted">heatmap-per-play</span></td><td><code>10</code></td><td>1 to 100</td><td>How much heat a part of a video gains each time it is watched through, at any speed; a part starts at 1 and tops out at 100</td></tr>
 <tr><td><code>history.count-paused</code><br><span class="muted">count-paused</span></td><td>on</td><td>on or off</td><td>Keep counting the time watched while a video is paused, as long as the window still has focus</td></tr>
 <tr><td><code>history.show-stats</code><br><span class="muted">show-stats</span></td><td>on</td><td>on or off</td><td>Show the views and time watched for the item shown in the viewer&#x27;s status bar and overlays</td></tr>
 </tbody></table></div>

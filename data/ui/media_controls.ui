@@ -60,6 +60,7 @@
             <property name="hexpand">true</property>
             <property name="width-request">220</property>
             <property name="valign">center</property>
+            <style><class name="position-scale"/></style>
           </object>
         </child>
         <child>
@@ -96,6 +97,7 @@
         </child>
         <child>
           <object class="GtkToggleButton" id="favourite_button">
+            <property name="visible">false</property>
             <property name="icon-name">emblem-favorite-symbolic</property>
             <property name="tooltip-text">Add to favourites</property>
             <style><class name="flat"/><class name="favourite-button"/></style>

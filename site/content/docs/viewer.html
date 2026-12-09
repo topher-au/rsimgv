@@ -64,7 +64,7 @@ desc: Opening, fitting, zooming, rotating and panning pictures in rsimgv, plus t
 
 <h2>Rotation and mirroring</h2>
 <p>Pictures and videos can be turned and mirrored while you look at them: <code>view.rotate</code> turns by the angle bound to the key (90 clockwise, -90 counter-clockwise), and <code>view.flip</code> mirrors left to right or top to bottom. <code>view.set-rotation</code> turns the item to the angle bound to the key, clockwise from how the file has it: 0, 90, 180 or 270 degrees. None has a default key; bind them in the editor.</p>
-<p>Whether a turn and mirror are kept for the file is <em>Remembered → View → Rotation and mirroring</em> (<code>remember.rotation</code>). Turning a picture never changes the file on disk.</p>
+<p>Whether a turn and mirror are kept for the file is <em>Per-File Settings → View → Rotation and mirroring</em> (<code>remember.rotation</code>). Turning a picture never changes the file on disk.</p>
 
 <h2>Scaling quality</h2>
 <p>When a picture is drawn at a size other than its own, it is resampled. <em>Scaling filter</em> (<code>image.scaling-filter</code>) chooses how:</p>
@@ -82,7 +82,8 @@ desc: Opening, fitting, zooming, rotating and panning pictures in rsimgv, plus t
   <li><strong>Position</strong>: top, bottom, left or right. You can also drag the bar to any edge of the viewer.</li>
   <li><strong>Float over the picture</strong> slides the bar over the picture's edge instead of sitting beside it.</li>
   <li><strong>Keep a floating bar shown</strong> keeps it visible; otherwise it appears only while the pointer is near its edge. The pin button on the bar does the same.</li>
-  <li><strong>Size</strong>: thumbnails in the bar are 48 to 256 pixels, 80 by default.</li>
+  <li><strong>Size</strong>: thumbnails in the bar are 24 to 256 pixels, 80 by default. Drag the bar's edge that faces the picture to make the bar and its thumbnails bigger or smaller. The thinner the bar gets, the less of its header it shows: the position goes first, then the buttons, until only the thumbnails are left.</li>
+  <li><strong>Show file names</strong> (<code>viewer.thumbnail-bar.names</code>) puts each file's name under its thumbnail, shortened to the thumbnail's width.</li>
   <li>The bar keeps its scroll position and fits its thumbnails to the space; a horizontal bar scrolls with the wheel rather than passing the wheel to the viewer.</li>
 </ul>
 {{shot prefs-viewer "Viewer preferences, including the thumbnail bar"}}
@@ -102,4 +103,4 @@ desc: Opening, fitting, zooming, rotating and panning pictures in rsimgv, plus t
 <p>With <em>Blurred background</em> (<code>viewer.blurred-background</code>), a blurred, dimmed, cropped copy of the picture fills the space around it, instead of plain black bars.</p>
 
 <h2>Remembered per file</h2>
-<p>The viewer can keep a picture's fit mode, zoom and pan, and a video's position, speed, volume, aspect ratio, turn and mirror, in a small YAML file per media file. <em>Remembered → File settings</em> chooses which of these are kept. The file is found by its <strong>content hash</strong>, a 32-digit fingerprint of its size, its first and last 64 KiB and samples from its middle, rather than by its path, so the settings follow a file that is moved or renamed. See <a href="files.html#per-file-settings">Files and folders</a>.</p>
+<p>The viewer can keep a picture's fit mode, zoom and pan, and a video's position, speed, volume, aspect ratio, turn and mirror, in a small YAML file per media file. <em>Per-File Settings → File settings</em> chooses which of these are kept. The file is found by its <strong>content hash</strong>, a 32-digit fingerprint of its size, its first and last 64 KiB and samples from its middle, rather than by its path, so the settings follow a file that is moved or renamed. See <a href="files.html#per-file-settings">Files and folders</a>.</p>

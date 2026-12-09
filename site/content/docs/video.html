@@ -47,9 +47,8 @@ desc: Video playback in rsimgv with libmpv or GStreamer: controls, seeking, spee
   <li><em>Scale times by playback speed</em> (<code>video.scaled-times</code>) shows the elapsed and remaining time as the time they take at the current speed, so a ten-minute video at 25% speed shows forty minutes.</li>
 </ul>
 
-<h2>The seek display</h2>
-<p>When you skip through a video, a progress bar and the time appear over it. It shows where you will land, so you can tap the key repeatedly and watch it move. This is one element of the configurable <a href="overlay.html">media overlay</a>; the <em>Overlay</em> page under <em>Viewer</em> places it, chooses whether the bar and text show, its time format, width and how long it stays up, and whether it stays up while a video plays.</p>
-<p>The older settings for it are still in the <a href="settings.html#seek-overlay-older-layout">settings reference</a>. While <code>viewer.overlay-layout</code> is empty, they make the layout.</p>
+<h2>The position slider</h2>
+<p>The <em>Heatmap</em> group of the <em>View History</em> tab in the preferences has these options. Turn off <em>Track the heatmap</em> (<code>history.heatmap</code>) to stop recording it and show no colour; what was recorded is kept. The video controls' position slider is coloured by how much of the video you have watched: grey where you never have. The video is divided into parts of 5 to 30 seconds, and a part only heats once enough of it has been watched in a visit, in any pieces: a quarter by default (<code>history.heatmap-min-percent</code>). A part watched that much has heat 1, each play through adds 10 by default (<code>history.heatmap-per-play</code>), at whatever speed, and the heat tops out at 100. Heat 1–30 is green, 31–65 yellow, 66–85 orange and 86–100 red. Skipping through a video brings the controls up for a moment, so you can tap the key repeatedly and watch where you land. Unlock the controls in the preferences to drag them to any place over the video and drag their left or right edge to change their width.</p>
 
 <h2>Crop, aspect ratio and the backdrop</h2>
 <p>A video often has black bars, or a blurred backdrop, round its picture. rsimgv can crop to the picture and fill the space round it with a blurred copy of itself.</p>
@@ -67,7 +66,7 @@ desc: Video playback in rsimgv with libmpv or GStreamer: controls, seeking, spee
 {{shot video-crop "Editing a video's crop"}}
 
 <h2>Remembered position and speed</h2>
-<p>rsimgv can remember where you left a video, the speed you were playing it at, its volume and mute state, its output aspect ratio, and how it was turned or mirrored. <em>Remembered → File settings</em> chooses which. A video left within two seconds of the start or the end starts from the beginning instead. The memory is keyed by the file's contents rather than its name, so it survives moving or renaming; see <a href="files.html#per-file-settings">per-file settings</a>.</p>
+<p>rsimgv can remember where you left a video, the speed you were playing it at, its volume and mute state, its output aspect ratio, and how it was turned or mirrored. <em>Per-File Settings → File settings</em> chooses which. A video left within two seconds of the start or the end starts from the beginning instead. The memory is keyed by the file's contents rather than its name, so it survives moving or renaming; see <a href="files.html#per-file-settings">per-file settings</a>.</p>
 
 <h2>Settings that change as a video plays</h2>
 <p>A video's turn, mirror, zoom, crop and speed can be set to change at points in its timeline. Position the video, set it up as you want it from there on, and press <kbd>K</kbd> (<code>video.timeline-set</code>). Those settings then apply from that position, in place of any set for about the same place, and the ones before it hold until it.</p>
