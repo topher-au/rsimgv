@@ -268,7 +268,7 @@
                             <property name="icon-name">document-open-recent-symbolic</property>
                             <child>
                               <object class="AdwPreferencesGroup">
-                                <property name="description">Time is counted as it is watched, so faster playback counts less and slower playback counts more.</property>
+                                <property name="description">Watch time is real time, as measured by the clock, not video time: a video played at double speed adds half its length, and one played in slow motion adds more.</property>
                                 <child>
                                   <object class="AdwSwitchRow" id="history_enabled_row">
                                     <property name="title">Track viewing history</property>
