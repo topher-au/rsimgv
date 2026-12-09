@@ -857,7 +857,7 @@ fn request_scattered(view: &BrowseView, cell: &gtk::Box, entry: &FileEntry, icon
         wanted: Box::new(wanted),
         on_ready: Box::new(move |media| {
             if let (Some(view), Some(cell), Some(icon)) = (weak_view.upgrade(), weak_cell.upgrade(), weak_icon.upgrade()) {
-                show_scattered(&view, &cell, &entry, &icon, size, media);
+                show_scattered(&view, &cell, &entry, &icon, size, &view.visible_media(media.clone()));
             }
         }),
     };
@@ -1596,8 +1596,15 @@ mod imp {
                 view.relist_if_tree();
             });
             obj.connect_media_only_notify(|view| view.refresh_filter());
-            obj.connect_show_images_notify(|view| view.refresh_filter());
-            obj.connect_show_videos_notify(|view| view.refresh_filter());
+            // The previews of folders only show the kinds of file that are shown, so they are laid out again.
+            obj.connect_show_images_notify(|view| {
+                view.refresh_filter();
+                view.refresh_folder_previews();
+            });
+            obj.connect_show_videos_notify(|view| {
+                view.refresh_filter();
+                view.refresh_folder_previews();
+            });
             obj.connect_thumbnail_crop_notify(|view| view.refresh_items());
             obj.connect_rating_badges_notify(|view| view.refresh_favourites());
             obj.connect_directory_previews_notify(|view| view.refresh_items());
@@ -2960,7 +2967,22 @@ impl BrowseView {
     /// The pictures and videos scanned for `folder`'s previews, if the scan is kept and the folder has not changed since
     /// it was made, which its modification time `modified` tells.
     fn cached_scan(&self, folder: &Location, modified: i64) -> Option<Rc<Vec<Picture>>> {
-        self.imp().folder_scans.borrow_mut().get(folder, modified)
+        let media = self.imp().folder_scans.borrow_mut().get(folder, modified)?;
+        Some(self.visible_media(media))
+    }
+
+    /// `media` without the pictures or the videos that the settings hide, so a folder's previews only show what the
+    /// browser lists. The scan keeps both, so showing them again needs no new scan.
+    fn visible_media(&self, media: Rc<Vec<Picture>>) -> Rc<Vec<Picture>> {
+        let visibility = self.imp().visibility.get();
+        let shown = |kind: &ThumbnailMedia| match kind {
+            ThumbnailMedia::Picture => visibility.show_images,
+            ThumbnailMedia::Video => visibility.show_videos,
+        };
+        if media.iter().all(|(_, _, _, kind)| shown(kind)) {
+            return media;
+        }
+        Rc::new(media.iter().filter(|(_, _, _, kind)| shown(kind)).cloned().collect())
     }
 
     /// Starts cycling the previews of the folder in `cell`, if they are up and there is more than one picture to cycle.
@@ -3375,6 +3397,14 @@ impl BrowseView {
         let waiting = self.imp().pending_embedded.borrow().as_ref().and_then(|(waiting_cell, _)| waiting_cell.upgrade());
         if ours.as_ref() == Some(cell) || waiting.as_ref() == Some(cell) {
             self.stop_embedded();
+        }
+    }
+
+    /// Rebinds the items when the previews of folders change, which they do when the kinds of file shown do.
+    fn refresh_folder_previews(&self) {
+        if self.directory_previews() {
+            self.stop_cycle();
+            self.refresh_items();
         }
     }
 
