@@ -2860,9 +2860,21 @@ impl MediaViewer {
     }
 
     /// Sets what is counted in the viewing history, and whether its totals are shown.
+    /// The item shown starts or stops being tracked at once if the change turns that on or off for it: time already
+    /// watched is saved when tracking stops, and counting starts from now when it starts.
     pub fn set_history(&self, history: HistorySettings) {
-        self.imp().history.set(history);
+        let imp = self.imp();
+        let before = imp.history.replace(history);
+        let video = imp.media.borrow().is_some();
+        let tracked = |settings: HistorySettings| settings.enabled && if video { settings.videos } else { settings.images };
+        match (tracked(before), tracked(history)) {
+            (true, false) => self.finish_watch_session(),
+            (false, true) => self.begin_watch_session(),
+            _ => {}
+        }
         self.refresh_watch_stats();
+        // The heatmap on the position slider and the overlay's history follow what is tracked.
+        self.refresh_overlay();
     }
 
     /// Reads what the history already holds for the item that is about to be shown, whose settings are `settings`. The
