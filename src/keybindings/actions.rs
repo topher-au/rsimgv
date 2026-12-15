@@ -613,6 +613,8 @@ pub const ACTIONS: &[ActionInfo] = &[
     action("browse.toggle-media-only", "Toggle Media Only", "video-x-generic-symbolic", "Show only pictures and videos, or every file.")
         .within(ANYWHERE, Scope::Browse)
         .keys(keys!["ctrl+m"]),
+    action("browse.toggle-favourites-only", "Toggle Favourites Only", "emblem-favorite-symbolic", "Show only favourited items in the browse view, or every item.")
+        .within(ANYWHERE, Scope::Browse),
     action("browse.toggle-filename", "Toggle Filename", "insert-text-symbolic", "Show or hide each item's filename.").within(BROWSING, Scope::Browse),
     action("browse.toggle-item-info", "Toggle Item Info", "dialog-information-symbolic", "Show or hide each item's information under its name.")
         .within(BROWSING, Scope::Browse),

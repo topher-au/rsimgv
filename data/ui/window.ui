@@ -265,6 +265,13 @@
                     </object>
                   </child>
                   <child>
+                    <object class="GtkToggleButton" id="favourites_button">
+                      <property name="icon-name">emblem-favorite-symbolic</property>
+                      <property name="tooltip-text">Only show favourites</property>
+                      <style><class name="flat"/><class name="favourite-button"/></style>
+                    </object>
+                  </child>
+                  <child>
                     <object class="GtkMenuButton" id="sort_button">
                       <property name="icon-name">view-sort-symbolic</property>
                       <property name="tooltip-text">Sort and view options</property>

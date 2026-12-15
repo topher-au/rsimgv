@@ -37,6 +37,10 @@
       <default>true</default>
       <summary>Show videos in the browse view</summary>
     </key>
+    <key name="favourites-only" type="b">
+      <default>false</default>
+      <summary>Only show favourited items in the browse view</summary>
+    </key>
     <key name="show-directories" type="s">
       <choices>
         <choice value="none"/>

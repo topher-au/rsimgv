@@ -573,6 +573,12 @@
                                     <property name="subtitle">Hides files that are neither pictures nor videos</property>
                                   </object>
                                 </child>
+                                <child>
+                                  <object class="AdwSwitchRow" id="favourites_only_row">
+                                    <property name="title">Only show favourites</property>
+                                    <property name="subtitle">Hides every item that is not a favourite</property>
+                                  </object>
+                                </child>
                               </object>
                             </child>
                             <child>

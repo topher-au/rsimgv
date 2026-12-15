@@ -126,6 +126,8 @@ mod imp {
         #[template_child]
         pub videos_button: TemplateChild<gtk::ToggleButton>,
         #[template_child]
+        pub favourites_button: TemplateChild<gtk::ToggleButton>,
+        #[template_child]
         pub title_stack: TemplateChild<gtk::Stack>,
         #[template_child]
         pub path_bar: TemplateChild<PathBar>,
@@ -351,6 +353,7 @@ impl Window {
         add_show_directories_action(&window, settings);
         settings.bind("browse.show-images", &*window.imp().images_button, "active").build();
         settings.bind("browse.show-videos", &*window.imp().videos_button, "active").build();
+        settings.bind("browse.favourites-only", &*window.imp().favourites_button, "active").build();
         // The search bar filters the browse view of the tab shown, and its header button shows and hides it.
         let search_weak = window.downgrade();
         let browse_search = BrowseSearch::new(&window.imp().browse_search_bar, move |search| {
@@ -1453,6 +1456,7 @@ impl Window {
             "browse.show-tooltip" => self.with_browse(BrowseView::show_tooltip_now),
             "browse.toggle-hidden" => self.toggle_setting("browse.show-hidden"),
             "browse.toggle-media-only" => self.toggle_setting("browse.media-only"),
+            "browse.toggle-favourites-only" => self.toggle_setting("browse.favourites-only"),
             "browse.toggle-filename" => self.toggle_filename(),
             "browse.toggle-remote-titles" => self.toggle_remote_titles(),
             "browse.toggle-item-info" => self.toggle_item_info(),
@@ -4844,6 +4848,7 @@ impl Window {
             settings.bind("browse.media-only", browse, "media-only").build();
             settings.bind("browse.show-images", browse, "show-images").build();
             settings.bind("browse.show-videos", browse, "show-videos").build();
+            settings.bind("browse.favourites-only", browse, "favourites-only").build();
             settings.bind("thumbnails.crop", browse, "thumbnail-crop").build();
             settings.bind("browse.rating-badges", browse, "rating-badges").build();
             settings.bind("browse.remote-titles", browse, "remote-titles").build();

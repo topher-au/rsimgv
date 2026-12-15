@@ -449,12 +449,16 @@ fn rating_badge_text(rating: u8) -> String {
     format!("★{}", ((u32::from(rating) + 10) / 20).clamp(1, 5))
 }
 
+/// Whether `entry` is a favourite. Everything in the favourites folder is one, so it need not be looked up.
+fn is_favourite_entry(entry: &FileEntry) -> bool {
+    entry.location().scheme() == crate::vfs::FAVOURITES_SCHEME || is_favourite(entry.location())
+}
+
 /// Shows the heart on `cell` if `entry` is a favourite, and the rating badge if ratings are shown and it has one. A
 /// folder has neither.
 fn update_favourite(view: &BrowseView, cell: &gtk::Box, entry: &FileEntry) {
     let (Some(heart), Some(badge)) = (heart_of(cell), rating_of(cell)) else { return };
-    // Everything in the favourites folder is one, so it need not be looked up.
-    let favourite = entry.location().scheme() == crate::vfs::FAVOURITES_SCHEME || is_favourite(entry.location());
+    let favourite = is_favourite_entry(entry);
     heart.set_visible(!entry.is_dir() && favourite);
     // The item's own rating first, then one looked up elsewhere for it.
     let rating = (view.rating_badges() && !entry.is_dir()).then(|| rating_at(entry.location()).or_else(|| entry.rating())).flatten();
@@ -1033,6 +1037,7 @@ struct Visibility {
     media_only: bool,
     show_images: bool,
     show_videos: bool,
+    favourites_only: bool,
     /// Whether folders are listed at all.
     folders_listed: bool,
 }
@@ -1167,6 +1172,9 @@ mod imp {
         /// Show videos.
         #[property(get, set)]
         show_videos: Cell<bool>,
+        /// Show only favourited items.
+        #[property(get, set)]
+        favourites_only: Cell<bool>,
         /// Crop each picture and video thumbnail to a square that fills the item's visual part.
         #[property(get, set)]
         thumbnail_crop: Cell<bool>,
@@ -1337,7 +1345,7 @@ mod imp {
 
             // The sorter and filter read their settings as plain values, kept up to date as the properties change.
             obj.cache_settings();
-            for name in ["show-hidden", "media-only", "show-images", "show-videos", "show-directories", "sort-by", "sort-order"] {
+            for name in ["show-hidden", "media-only", "show-images", "show-videos", "favourites-only", "show-directories", "sort-by", "sort-order"] {
                 obj.connect_notify_local(Some(name), |view, _| view.cache_settings());
             }
 
@@ -1359,8 +1367,15 @@ mod imp {
                 let visible_when_kind = entry.is_dir()
                     || !((!visibility.show_images && has_content_type(entry, "image/"))
                         || (!visibility.show_videos && has_content_type(entry, "video/")));
+                let visible_when_favourite =
+                    !visibility.favourites_only || (!entry.is_dir() && is_favourite_entry(entry));
                 let matched = view.imp().search.borrow().matches(entry);
-                visible_when_hidden && visible_when_media && visible_when_kind && visible_when_listed && matched
+                visible_when_hidden
+                    && visible_when_media
+                    && visible_when_kind
+                    && visible_when_listed
+                    && visible_when_favourite
+                    && matched
             });
 
             // Folders go before the files, or among them when show-directories is inline.
@@ -1635,6 +1650,7 @@ mod imp {
                 view.refresh_filter();
                 view.refresh_folder_previews();
             });
+            obj.connect_favourites_only_notify(|view| view.refresh_filter());
             obj.connect_thumbnail_crop_notify(|view| view.refresh_items());
             obj.connect_rating_badges_notify(|view| view.refresh_favourites());
             obj.connect_remote_titles_notify(|view| view.refresh_items());
@@ -2600,6 +2616,10 @@ impl BrowseView {
                 update_favourite(self, cell, &entry);
             }
         }
+        // With only favourites shown, one made or taken back joins or leaves the items shown.
+        if self.imp().visibility.get().favourites_only {
+            self.refresh_filter();
+        }
     }
 
     /// Whether the item under the cursor is a folder.
@@ -3131,6 +3151,7 @@ impl BrowseView {
             media_only: self.media_only(),
             show_images: self.show_images(),
             show_videos: self.show_videos(),
+            favourites_only: self.favourites_only(),
             folders_listed: folders != "none",
         });
     }

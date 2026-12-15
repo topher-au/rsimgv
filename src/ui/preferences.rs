@@ -98,6 +98,8 @@ mod imp {
         #[template_child]
         pub media_only_row: TemplateChild<adw::SwitchRow>,
         #[template_child]
+        pub favourites_only_row: TemplateChild<adw::SwitchRow>,
+        #[template_child]
         pub image_preloading_row: TemplateChild<adw::SwitchRow>,
         #[template_child]
         pub thumbnail_threads_row: TemplateChild<adw::SpinRow>,
@@ -1221,6 +1223,7 @@ fn bind_switches(settings: &Settings, imp: &imp::PreferencesDialog) {
         ("browse.sort.remember-per-folder", &imp.remember_folder_sort_row),
         ("browse.show-images", &imp.show_images_row),
         ("browse.show-videos", &imp.show_videos_row),
+        ("browse.favourites-only", &imp.favourites_only_row),
         ("playlist.fetch-in-background", &imp.playlist_fetch_row),
         ("playlist.repeat", &imp.playlist_repeat_row),
         ("playlist.columns.position", &imp.playlist_column_position_row),
