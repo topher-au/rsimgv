@@ -144,6 +144,9 @@ mod imp {
         pub(super) next_tab: Cell<u64>,
         /// The folder the window shows. Every navigation goes through `Window::navigate`.
         pub(super) current_path: RefCell<Option<Location>>,
+        /// Bumped by every navigation that actually changes folder, so an async folder walk started
+        /// before the latest navigation knows its answer is stale.
+        pub(super) navigation_generation: Cell<u64>,
         /// Set while the window pushes a path into its widgets, so the signals that come back are ignored.
         pub(super) updating: Cell<bool>,
         /// Whether the viewer is showing, in place of the browse view.
@@ -780,6 +783,7 @@ impl Window {
             eprintln!("rsimgv: {} is not a folder", path.display());
             return false;
         }
+        imp.navigation_generation.set(imp.navigation_generation.get().wrapping_add(1));
         self.remember_directory(path);
 
         // With no tab open, navigating opens one at the folder and activates it.
@@ -4239,12 +4243,17 @@ impl Window {
     /// Finds the next or previous folder with media on a worker thread and shows it, as `show_media_folder` does.
     fn walk_media_folder_later(&self, forward: bool, viewer_last: bool) {
         let Some(current) = self.current_path() else { return };
+        let generation = self.imp().navigation_generation.get();
         let filter = self.media_filter();
         let weak = self.downgrade();
         glib::spawn_future_local(async move {
-            let walked = gio::spawn_blocking(move || walk_folder(&current, filter, forward, true)).await;
+            let walked_from = current.clone();
+            let walked = gio::spawn_blocking(move || walk_folder(&walked_from, filter, forward, true)).await;
             if let (Some(window), Some(target)) = (weak.upgrade(), walked.ok().flatten()) {
-                window.show_media_folder(target, forward, viewer_last);
+                // A navigation since the walk started wins: its folder is no longer the walk's start.
+                if window.imp().navigation_generation.get() == generation && window.current_path().as_ref() == Some(&current) {
+                    window.show_media_folder(target, forward, viewer_last);
+                }
             }
         });
     }
@@ -4252,12 +4261,16 @@ impl Window {
     /// Shows the next or previous folder, as `step_folder` does, for the keys. The tree is walked on a worker thread.
     pub fn step_folder_later(&self, forward: bool) {
         let Some(current) = self.current_path() else { return };
+        let generation = self.imp().navigation_generation.get();
         let filter = self.media_filter();
         let weak = self.downgrade();
         glib::spawn_future_local(async move {
-            let walked = gio::spawn_blocking(move || walk_folder(&current, filter, forward, false)).await;
+            let walked_from = current.clone();
+            let walked = gio::spawn_blocking(move || walk_folder(&walked_from, filter, forward, false)).await;
             if let (Some(window), Some(target)) = (weak.upgrade(), walked.ok().flatten()) {
-                window.navigate(&target);
+                if window.imp().navigation_generation.get() == generation && window.current_path().as_ref() == Some(&current) {
+                    window.navigate(&target);
+                }
             }
         });
     }

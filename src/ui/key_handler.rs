@@ -98,13 +98,15 @@ fn handle(window: &Window, key: gdk::Key, state: gdk::ModifierType, lane: Focus)
     if GTK_INSPECTOR_CHORDS.contains(&chord.format().as_str()) {
         return glib::Propagation::Proceed;
     }
-    // The crop editor takes these itself: Escape cancels it rather than closing the viewer, Enter applies it, and Tab
-    // moves between its edge boxes.
-    if lane == Focus::Window
-        && window.viewer_is_crop_editing()
-        && matches!(key, gdk::Key::Escape | gdk::Key::Return | gdk::Key::KP_Enter | gdk::Key::Tab | gdk::Key::ISO_Left_Tab)
-    {
-        return glib::Propagation::Proceed;
+    // While a crop is being edited the editor takes Escape (cancel), Enter (apply) and Tab (between
+    // its edge boxes) itself. Everything else is swallowed on the window lane: a step or seek key
+    // must not change the item under the editor, or its Apply would write another file's crop lock.
+    if lane == Focus::Window && window.viewer_is_crop_editing() {
+        return if matches!(key, gdk::Key::Escape | gdk::Key::Return | gdk::Key::KP_Enter | gdk::Key::Tab | gdk::Key::ISO_Left_Tab) {
+            glib::Propagation::Proceed
+        } else {
+            glib::Propagation::Stop
+        };
     }
     let scopes = window.active_scopes();
     let Some((action, binding)) = keybindings::with_table(|table| {
