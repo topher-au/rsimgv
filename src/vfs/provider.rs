@@ -112,6 +112,9 @@ pub struct Metadata {
     pub symlink_target: Option<String>,
     /// Where the file really is, for a listing that shows files from elsewhere. `None` for a file in the folder itself.
     pub location: Option<Location>,
+    /// Tags another system knows the file by, such as a Stash scene's, in the order it gives them. Empty where
+    /// none are known: an ordinary file has none.
+    pub tags: Vec<String>,
 }
 
 impl Metadata {
@@ -155,6 +158,8 @@ pub struct Capabilities {
     pub watch: bool,
     pub delete: bool,
     pub set_mode: bool,
+    /// Whether a file's tags can be changed through `set_tags`.
+    pub edit_tags: bool,
 }
 
 /// What happened to a file.
@@ -225,6 +230,23 @@ pub trait Provider: Send + Sync {
     /// What else the filesystem knows of the file at `location`, beyond its metadata.
     fn properties(&self, _location: &Location) -> Result<Vec<PropertyGroup>, VfsError> {
         Ok(Vec::new())
+    }
+
+    /// The tags the file at `location` has, in the order the filesystem gives them. By default, what its
+    /// metadata says.
+    fn tags(&self, location: &Location) -> Result<Vec<String>, VfsError> {
+        Ok(self.stat(location)?.tags)
+    }
+
+    /// Every tag `location` could be given, in the order to offer them. By default, only its own tags: a
+    /// filesystem that knows tags another system holds says more.
+    fn available_tags(&self, location: &Location) -> Result<Vec<String>, VfsError> {
+        self.tags(location)
+    }
+
+    /// Gives the file at `location` exactly `tags`, taking away the ones it had that are not among them.
+    fn set_tags(&self, _location: &Location, _tags: &[String]) -> Result<(), VfsError> {
+        Err(VfsError::Unsupported)
     }
 
     /// A path at which other programs can read the file, if it has one.

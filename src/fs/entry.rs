@@ -16,6 +16,8 @@ mod imp {
         pub(super) info: OnceCell<gio::FileInfo>,
         /// The display name, kept so that sorting compares names without making a copy of each one.
         pub(super) name: OnceCell<String>,
+        /// The tags another system knows the file by, as its metadata gave them.
+        pub(super) tags: OnceCell<Vec<String>>,
     }
 
     #[glib::object_subclass]
@@ -37,6 +39,7 @@ impl FileEntry {
         let entry: Self = glib::Object::new();
         let info = file_info(metadata);
         let _ = entry.imp().name.set(info.display_name().to_string());
+        let _ = entry.imp().tags.set(metadata.tags.clone());
         let _ = entry.imp().location.set(location);
         let _ = entry.imp().info.set(info);
         entry
@@ -57,6 +60,11 @@ impl FileEntry {
     /// The display name, borrowed.
     pub fn sort_name(&self) -> &str {
         self.imp().name.get().expect("name is set in new")
+    }
+
+    /// The tags another system knows the file by, such as a Stash scene's. Empty where none are known.
+    pub fn tags(&self) -> &[String] {
+        self.imp().tags.get().map_or(&[], Vec::as_slice)
     }
 
     pub fn is_dir(&self) -> bool {

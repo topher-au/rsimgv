@@ -128,6 +128,7 @@ impl PythonProvider {
             watch: bound.hasattr("watch")?,
             delete: bound.hasattr("delete")?,
             set_mode: bound.hasattr("set_mode")?,
+            edit_tags: bound.hasattr("set_tags")?,
         };
         let shared = Arc::new(Shared {
             plugin: plugin.to_owned(),
@@ -208,6 +209,7 @@ fn metadata(file: &Bound<'_, PyAny>, name: Option<std::ffi::OsString>) -> PyResu
         group_id: None,
         symlink_target: field(file, "symlink_target")?,
         location: None,
+        tags: field(file, "tags")?.unwrap_or_default(),
     })
 }
 
@@ -261,6 +263,27 @@ impl Provider for PythonProvider {
             Ok(groups)
         })?;
         Ok(groups.unwrap_or_default())
+    }
+
+    fn tags(&self, location: &Location) -> Result<Vec<String>, VfsError> {
+        match self.optional("tags", |object| object.call_method1("tags", (location.uri(),))?.extract::<Vec<String>>())? {
+            Some(tags) => Ok(tags),
+            None => Ok(self.stat(location)?.tags),
+        }
+    }
+
+    fn available_tags(&self, location: &Location) -> Result<Vec<String>, VfsError> {
+        match self.optional("available_tags", |object| {
+            object.call_method1("available_tags", (location.uri(),))?.extract::<Vec<String>>()
+        })? {
+            Some(tags) => Ok(tags),
+            None => self.tags(location),
+        }
+    }
+
+    fn set_tags(&self, location: &Location, tags: &[String]) -> Result<(), VfsError> {
+        self.optional("set_tags", |object| object.call_method1("set_tags", (location.uri(), tags.to_vec())).map(|_| ()))?
+            .ok_or(VfsError::Unsupported)
     }
 
     fn local_path(&self, location: &Location) -> Option<PathBuf> {
@@ -520,6 +543,7 @@ fn stat<'py>(py: Python<'py>, uri: &str) -> PyResult<Bound<'py, PyDict>> {
     result.set_item("is_dir", file.is_dir())?;
     result.set_item("size", file.size)?;
     result.set_item("modified", file.modified)?;
+    result.set_item("tags", file.tags)?;
     Ok(result)
 }
 

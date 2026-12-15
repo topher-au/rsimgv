@@ -213,6 +213,17 @@ pub async fn delete(location: &Location) -> Result<(), VfsError> {
     run(location, |provider, location| provider.delete(location)).await
 }
 
+/// Every tag the file at `location` could be given, as its filesystem offers them.
+pub async fn available_tags(location: &Location) -> Result<Vec<String>, VfsError> {
+    run(location, |provider, location| provider.available_tags(location)).await
+}
+
+/// Gives the file at `location` exactly `tags`.
+pub async fn set_tags(location: &Location, tags: &[String]) -> Result<(), VfsError> {
+    let tags = tags.to_vec();
+    run(location, move |provider, location| provider.set_tags(location, &tags)).await
+}
+
 /// A path at which other programs can read the file at `location`: its own, or a copy's.
 pub async fn local_copy(location: &Location, cancel: &Cancel) -> Result<PathBuf, VfsError> {
     // A file that has a path needs no worker thread to say so.

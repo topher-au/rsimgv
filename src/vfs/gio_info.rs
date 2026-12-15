@@ -60,6 +60,7 @@ pub fn metadata_from_info(info: &gio::FileInfo) -> Metadata {
             .flatten()
             .map(|target| target.to_string_lossy().into_owned()),
         location: None,
+        tags: Vec::new(),
     }
 }
 
