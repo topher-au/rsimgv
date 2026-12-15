@@ -1249,21 +1249,21 @@ fn make(root: Option<&Path>, key: &Key) -> Option<Vec<Pixels>> {
             let file = root.map(|root| filed(&root.join(key.size.dir_name()), &format!("{digest}.jpg")));
             let auto_tag = source_tag(frame, false);
             let cover_tag = source_tag(frame, true);
-            if let Some(file) = file.as_deref() {
-                if key.remote_cover {
-                    // A cover already fetched is used as it is. Otherwise the picture another system
-                    // holds for the file is fetched now, ahead of one made from the video itself.
-                    if let Some(pixels) = cached_pixels(file, key.mtime, &cover_tag, crop) {
-                        return Some(vec![pixels]);
-                    }
-                    if let Some(cover) = remote_cover_pixels(&key.location, key.size) {
-                        if let Some(data) = cover.jpeg_tagged(&uri, key.mtime, &cover_tag, crop) {
-                            let _ = write_atomically(file, &data);
-                            remove_png_sibling(file);
-                        }
-                        return Some(vec![cover]);
-                    }
+            if key.remote_cover {
+                // A cover already fetched is used as it is. Otherwise the picture another system holds
+                // for the file is fetched now, ahead of one made from the video itself.
+                if let Some(pixels) = file.as_deref().and_then(|file| cached_pixels(file, key.mtime, &cover_tag, crop)) {
+                    return Some(vec![pixels]);
                 }
+                if let Some(cover) = remote_cover_pixels(&key.location, key.size) {
+                    if let (Some(file), Some(data)) = (file.as_deref(), cover.jpeg_tagged(&uri, key.mtime, &cover_tag, crop)) {
+                        let _ = write_atomically(file, &data);
+                        remove_png_sibling(file);
+                    }
+                    return Some(vec![cover]);
+                }
+            }
+            if let Some(file) = file.as_deref() {
                 // A thumbnail already made is used as it is.
                 if let Some(pixels) = cached_pixels(file, key.mtime, &auto_tag, crop) {
                     return Some(vec![pixels]);

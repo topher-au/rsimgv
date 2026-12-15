@@ -250,8 +250,10 @@ pub fn cover_editable(location: &Location) -> bool {
 
 /// How long what another system was fetched as saying of a file is kept and shown without asking again:
 /// a week. What is changed through rsimgv itself, such as a title edited here, updates what is kept at
-/// once, and asking for one file on its own, as `enrich` does, always asks afresh.
+/// once, and asking for one file on its own, as `enrich` does, always asks afresh. That a file was not
+/// found there is kept for a day only, since the server may merely have been unreachable when asked.
 const REMOTE_INFO_TTL_SECONDS: i64 = 7 * 24 * 3600;
+const REMOTE_MISS_TTL_SECONDS: i64 = 24 * 3600;
 
 /// Keeps what another system now says of the file at `location`, for showing in later runs without asking
 /// again. Where it has none that is this file, that is kept instead, until it goes stale.
@@ -315,7 +317,10 @@ pub async fn enrich_many(locations: &[Location]) -> Vec<Option<Enrichment>> {
         let mut missing: Vec<usize> = Vec::new();
         let kept = crate::storage::remote_info::RemoteInfo::shared().map(|store| store.get_many(&locations));
         for (index, location) in locations.iter().enumerate() {
-            match kept.as_ref().and_then(|kept| kept.get(location)).filter(|remote| now - remote.fetched_at < REMOTE_INFO_TTL_SECONDS) {
+            match kept.as_ref().and_then(|kept| kept.get(location)).filter(|remote| {
+                let ttl = if remote.found { REMOTE_INFO_TTL_SECONDS } else { REMOTE_MISS_TTL_SECONDS };
+                now - remote.fetched_at < ttl
+            }) {
                 Some(remote) if remote.found => {
                     results[index] = Some(Enrichment {
                         tags: remote.tags.clone(),
