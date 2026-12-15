@@ -222,8 +222,12 @@ struct Inner {
     /// Whether the timer that stops jobs nothing wants is running, and the timers themselves.
     watching: Cell<bool>,
     timers: Timers,
-    /// What to call when the level is set.
-    aggression_watchers: RefCell<Vec<Rc<dyn Fn()>>>,
+    /// What to call when the level is set: a subscription id, whether the watched-for object is still alive,
+    /// and the callback. No strong reference to the watched-for object is kept, so a watcher whose object is
+    /// gone is pruned at the next change of level (and on the next registration).
+    aggression_watchers: RefCell<Vec<(u64, Rc<dyn Fn() -> bool>, Rc<dyn Fn()>)>>,
+    /// The next aggression watcher subscription id to hand out.
+    aggression_watch_next: Cell<u64>,
     /// How many jobs may run at the same time.
     max_jobs: Cell<usize>,
     /// The threads that make the jobs.
@@ -364,16 +368,34 @@ impl Thumbnails {
         self.stop_unwanted();
         self.start_jobs();
         if changed {
-            let watchers = self.inner.aggression_watchers.borrow().clone();
+            let watchers: Vec<Rc<dyn Fn()>> = {
+                let mut watchers = self.inner.aggression_watchers.borrow_mut();
+                watchers.retain(|(_, alive, _)| alive());
+                watchers.iter().map(|(_, _, callback)| callback.clone()).collect()
+            };
             for watcher in watchers {
                 watcher();
             }
         }
     }
 
-    /// Calls `callback` whenever the level is set, so what asks for thumbnails ahead of time can ask again.
-    pub fn watch_aggression(&self, callback: impl Fn() + 'static) {
-        self.inner.aggression_watchers.borrow_mut().push(Rc::new(callback));
+    /// Calls `callback` whenever the level is set, for as long as `guard`'s object is alive, so what asks for
+    /// thumbnails ahead of time can ask again. Dead watchers are pruned at the next change of level; the
+    /// returned id also ends the watch at once with `unwatch_aggression`, for whoever owns the registration
+    /// and has a teardown hook.
+    pub fn watch_aggression<T: glib::object::ObjectType>(&self, guard: glib::WeakRef<T>, callback: impl Fn() + 'static) -> u64 {
+        let alive: Rc<dyn Fn() -> bool> = Rc::new(move || guard.upgrade().is_some());
+        let id = self.inner.aggression_watch_next.get();
+        self.inner.aggression_watch_next.set(id + 1);
+        let mut watchers = self.inner.aggression_watchers.borrow_mut();
+        watchers.retain(|(_, alive, _)| alive());
+        watchers.push((id, alive, Rc::new(callback)));
+        id
+    }
+
+    /// Ends the aggression watch `id`: it is not called again, and its entry leaves the list at once.
+    pub fn unwatch_aggression(&self, id: u64) {
+        self.inner.aggression_watchers.borrow_mut().retain(|(watcher, _, _)| *watcher != id);
     }
 
     pub fn aggression(&self) -> Aggression {

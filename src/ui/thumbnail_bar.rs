@@ -106,6 +106,8 @@ mod imp {
         pub(super) stamps: Rc<RefCell<HashMap<Location, i64>>>,
         /// The positions of the videos whose thumbnails are asked for ahead of the ones in view.
         pub(super) prefetched: RefCell<HashSet<usize>>,
+        /// The thumbnails' aggression watch this bar registered, ended in `dispose`.
+        pub(super) aggression_watch: Cell<Option<u64>>,
     }
 
     impl Default for ThumbnailBar {
@@ -134,9 +136,12 @@ mod imp {
             // wheel alone when it only scrolls sideways, so it would reach the viewer, which would zoom or seek with it.
             let wheel = gtk::EventControllerScroll::new(gtk::EventControllerScrollFlags::VERTICAL);
             wheel.connect_scroll({
-                let scroller = scroller.clone();
-                let list = list.clone();
+                let scroller = scroller.downgrade();
+                let list = list.downgrade();
                 move |_, _, dy| {
+                    let (Some(scroller), Some(list)) = (scroller.upgrade(), list.upgrade()) else {
+                        return glib::Propagation::Proceed;
+                    };
                     if list.orientation() != gtk::Orientation::Horizontal {
                         return glib::Propagation::Proceed;
                     }
@@ -204,6 +209,7 @@ mod imp {
                 shown,
                 stamps,
                 prefetched: RefCell::new(HashSet::new()),
+                aggression_watch: Cell::new(None),
             }
         }
     }
@@ -276,14 +282,13 @@ mod imp {
                     }
                 });
             }
-            Thumbnails::shared().watch_aggression({
-                let weak = obj.downgrade();
-                move || {
-                    if let Some(bar) = weak.upgrade() {
-                        bar.prefetch_videos();
-                    }
+            let weak = obj.downgrade();
+            let watch = Thumbnails::shared().watch_aggression(weak.clone(), move || {
+                if let Some(bar) = weak.upgrade() {
+                    bar.prefetch_videos();
                 }
             });
+            self.aggression_watch.set(Some(watch));
 
             // A press that moves far enough becomes a drag of the whole bar; dropping it asks for the
             // side nearest the pointer. Claiming the drag cancels the list's click, so no item opens.
@@ -365,6 +370,9 @@ mod imp {
         }
 
         fn dispose(&self) {
+            if let Some(watch) = self.aggression_watch.take() {
+                Thumbnails::shared().unwatch_aggression(watch);
+            }
             self.content.unparent();
         }
 

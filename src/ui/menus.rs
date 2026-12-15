@@ -51,7 +51,13 @@ pub fn targeted(label: &str, action: &str, target: &glib::Variant) -> gio::MenuI
 /// Makes `menu`, which is built once and kept, show the shortcuts bound now, and keeps it up to date with them: see
 /// `refresh_tracked`.
 pub fn track(menu: &gio::Menu) {
-    TRACKED.with(|tracked| tracked.borrow_mut().push(menu.downgrade()));
+    TRACKED.with(|tracked| {
+        let mut tracked = tracked.borrow_mut();
+        // Menus whose window is gone leave dead weak refs behind; prune them here as `refresh_tracked`
+        // does, so the list stays bounded even if the bindings never change again.
+        tracked.retain(|menu| menu.upgrade().is_some());
+        tracked.push(menu.downgrade());
+    });
     refresh(menu);
 }
 

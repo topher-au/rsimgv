@@ -319,15 +319,24 @@ impl Window {
         // header, which is hidden while the sidebar is open. Both follow the split view's state.
         let toggles = [(*imp.sidebar_header_toggle).clone(), (*imp.content_sidebar_toggle).clone()];
         for toggle in &toggles {
-            let split = split.clone();
-            toggle.connect_toggled(move |button| split.set_show_sidebar(button.is_active()));
+            let split = split.downgrade();
+            toggle.connect_toggled(move |button| {
+                if let Some(split) = split.upgrade() {
+                    split.set_show_sidebar(button.is_active());
+                }
+            });
         }
-        let content_revealer = (*imp.content_revealer).clone();
+        let weak_toggles = [toggles[0].downgrade(), toggles[1].downgrade()];
+        let content_revealer = (*imp.content_revealer).downgrade();
         let show_state = move |shown: bool| {
-            for toggle in &toggles {
-                toggle.set_active(shown);
+            for toggle in &weak_toggles {
+                if let Some(toggle) = toggle.upgrade() {
+                    toggle.set_active(shown);
+                }
             }
-            content_revealer.set_reveal_child(!shown);
+            if let Some(content_revealer) = content_revealer.upgrade() {
+                content_revealer.set_reveal_child(!shown);
+            }
         };
         show_state(split.show_sidebar());
         split.connect_show_sidebar_changed(move |_, shown| show_state(shown));
@@ -562,14 +571,14 @@ impl Window {
                 let _ = settings.set_boolean("viewer.thumbnail-bar.overlay", on);
             }
         });
-        super::media_overlay::watch_preview({
-            let weak = window.downgrade();
-            move || {
-                if let Some(window) = weak.upgrade() {
-                    window.preview_messages();
-                }
+        let weak = window.downgrade();
+        let preview_watch = super::media_overlay::watch_preview(weak.clone(), move || {
+            if let Some(window) = weak.upgrade() {
+                window.preview_messages();
             }
         });
+        // The watch ends with the window, so the overlay's list holds no dead entry for it.
+        window.connect_destroy(move |_| super::media_overlay::unwatch_preview(preview_watch));
         imp.viewer.connect_favourite_changed({
             let weak = window.downgrade();
             move |_| {

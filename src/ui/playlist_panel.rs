@@ -197,10 +197,14 @@ impl PlaylistPanel {
         }
         if let Some(sorter) = view.sorter() {
             let view_weak = view.downgrade();
+            let sortable: Vec<(SortColumn, glib::WeakRef<gtk::ColumnViewColumn>)> =
+                sortable.iter().map(|(sort, column)| (*sort, column.downgrade())).collect();
             sorter.connect_changed(move |sorter, _| {
                 let Some(sorter) = sorter.downcast_ref::<gtk::ColumnViewSorter>() else { return };
                 let Some(column) = sorter.primary_sort_column() else { return };
-                let Some((sort, _)) = sortable.iter().find(|(_, candidate)| *candidate == column) else { return };
+                let Some((sort, _)) =
+                    sortable.iter().find(|(_, candidate)| candidate.upgrade().is_some_and(|candidate| candidate == column))
+                else { return };
                 let descending = sorter.primary_sort_order() == gtk::SortType::Descending;
                 if let Some(view) = view_weak.upgrade() {
                     let _ = view.activate_action("win.playlist-sort", Some(&(sort.name(), descending).to_variant()));
@@ -1284,8 +1288,9 @@ fn selection_actions(selection: &gtk::MultiSelection, view: &gtk::ColumnView) ->
     for (name, needs, runs) in specs {
         let action = gio::SimpleAction::new(name, None);
         action.connect_activate({
-            let (selection, view) = (selection.clone(), view.clone());
+            let (selection, view) = (selection.downgrade(), view.downgrade());
             move |_, _| {
+                let (Some(selection), Some(view)) = (selection.upgrade(), view.upgrade()) else { return };
                 let positions = selected_positions(&selection);
                 crate::debug_log!("playlist-debug: action {name} selected={positions:?} len={}", playlist_len());
                 runs(&view, &positions, playlist_len());
@@ -1300,8 +1305,9 @@ fn selection_actions(selection: &gtk::MultiSelection, view: &gtk::ColumnView) ->
         actions.push((action, needs));
     }
     let refresh: Rc<dyn Fn()> = Rc::new({
-        let selection = selection.clone();
+        let selection = selection.downgrade();
         move || {
+            let Some(selection) = selection.upgrade() else { return };
             let positions = selected_positions(&selection);
             let len = playlist_len();
             for (action, needs) in &actions {

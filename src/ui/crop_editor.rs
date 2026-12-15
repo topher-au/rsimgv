@@ -114,6 +114,40 @@ impl Entries {
     }
 }
 
+/// Weak references to an `Entries`' boxes, for handlers on one of the boxes or on a sibling widget: holding
+/// the `Entries` strongly there would keep every box alive through any one of them. `upgrade` rebuilds the
+/// `Entries` while all four boxes are alive, as they are while the editor is shown.
+#[derive(Clone)]
+struct WeakEntries {
+    left: glib::WeakRef<gtk::SpinButton>,
+    top: glib::WeakRef<gtk::SpinButton>,
+    right: glib::WeakRef<gtk::SpinButton>,
+    bottom: glib::WeakRef<gtk::SpinButton>,
+    syncing: Rc<Cell<bool>>,
+}
+
+impl WeakEntries {
+    fn new(entries: &Entries) -> Self {
+        Self {
+            left: entries.left.downgrade(),
+            top: entries.top.downgrade(),
+            right: entries.right.downgrade(),
+            bottom: entries.bottom.downgrade(),
+            syncing: entries.syncing.clone(),
+        }
+    }
+
+    fn upgrade(&self) -> Option<Entries> {
+        Some(Entries {
+            left: self.left.upgrade()?,
+            top: self.top.upgrade()?,
+            right: self.right.upgrade()?,
+            bottom: self.bottom.upgrade()?,
+            syncing: self.syncing.clone(),
+        })
+    }
+}
+
 fn edge_value(tooltip: &str, lower: i32, upper: i32) -> gtk::SpinButton {
     let spin = gtk::SpinButton::with_range(f64::from(lower), f64::from(upper), 2.0);
     spin.set_numeric(true);
@@ -224,10 +258,11 @@ fn connect_edge(
     entry.add_controller(press);
     entry.connect_value_changed({
         let state = state.clone();
-        let entries = entries.clone();
-        let area = area.clone();
+        let entries = WeakEntries::new(entries);
+        let area = area.downgrade();
         let shift = shift.clone();
         move |spin| {
+            let (Some(entries), Some(area)) = (entries.upgrade(), area.upgrade()) else { return };
             if entries.syncing.get() {
                 return;
             }
@@ -281,10 +316,11 @@ impl CropEditor {
 
         area.set_draw_func({
             let state = state.clone();
-            let entries = entries.clone();
-            let fixed = fixed.clone();
-            let bar = bar.clone();
+            let entries = WeakEntries::new(&entries);
+            let fixed = fixed.downgrade();
+            let bar = bar.downgrade();
             move |area, cr, width, height| {
+                let (Some(entries), Some(fixed), Some(bar)) = (entries.upgrade(), fixed.upgrade(), bar.upgrade()) else { return };
                 let state = state.borrow();
                 // The boxes stay above the action bar, which would hide any under it.
                 let clear = bar.height() + bar.margin_bottom() + 4;
@@ -296,10 +332,11 @@ impl CropEditor {
         let drag = gtk::GestureDrag::new();
         drag.connect_drag_begin({
             let state = state.clone();
-            let entries = entries.clone();
-            let area = area.clone();
-            let fixed = fixed.clone();
+            let entries = WeakEntries::new(&entries);
+            let area = area.downgrade();
+            let fixed = fixed.downgrade();
             move |gesture, x, y| {
+                let (Some(entries), Some(area), Some(fixed)) = (entries.upgrade(), area.upgrade(), fixed.upgrade()) else { return };
                 // Presses on an edge box belong to it, so typing and stepping do not also drag the crop.
                 if over_entry(&entries, &fixed, x, y) {
                     state.borrow_mut().grab = None;
@@ -315,10 +352,11 @@ impl CropEditor {
         });
         drag.connect_drag_update({
             let state = state.clone();
-            let entries = entries.clone();
-            let area = area.clone();
+            let entries = WeakEntries::new(&entries);
+            let area = area.downgrade();
             let shift = shift.clone();
             move |gesture, dx, dy| {
+                let (Some(entries), Some(area)) = (entries.upgrade(), area.upgrade()) else { return };
                 let mirror = gesture.current_event_state().contains(gdk::ModifierType::SHIFT_MASK);
                 shift.set(mirror);
                 let mut state = state.borrow_mut();
@@ -343,10 +381,11 @@ impl CropEditor {
         let motion = gtk::EventControllerMotion::new();
         motion.connect_motion({
             let state = state.clone();
-            let entries = entries.clone();
-            let area = area.clone();
-            let fixed = fixed.clone();
+            let entries = WeakEntries::new(&entries);
+            let area = area.downgrade();
+            let fixed = fixed.downgrade();
             move |_, x, y| {
+                let (Some(entries), Some(area), Some(fixed)) = (entries.upgrade(), area.upgrade(), fixed.upgrade()) else { return };
                 if over_entry(&entries, &fixed, x, y) {
                     fixed.set_cursor_from_name(None);
                     return;

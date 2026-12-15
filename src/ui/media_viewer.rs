@@ -760,12 +760,14 @@ mod imp {
             });
             obj.connect_unmap(|viewer| viewer.sync_overlay_tick());
             let weak_viewer = obj.downgrade();
-            crate::ui::media_overlay::watch_preview(move || {
+            let preview_watch = crate::ui::media_overlay::watch_preview(weak_viewer.clone(), move || {
                 if let Some(viewer) = weak_viewer.upgrade() {
                     viewer.sync_overlay_tick();
                     viewer.refresh_overlay();
                 }
             });
+            // The watch ends with the viewer, so the overlay's list holds no dead entry for it.
+            obj.connect_destroy(move |_| crate::ui::media_overlay::unwatch_preview(preview_watch));
 
             // The picture sits in a column of its own, so a thumbnail bar beside it can run the full height with the
             // status bar under the picture alone.

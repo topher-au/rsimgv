@@ -302,8 +302,8 @@ mod imp {
         pub(super) measured_columns: Cell<i32>,
         /// The row layout, kept until the columns, the items or a measured height change.
         pub(super) table: RefCell<Option<Rc<RowTable>>>,
-        /// The scroller's adjustment this grid listens to, and the handler on it.
-        pub(super) adjustment: RefCell<Option<(glib::WeakRef<gtk::Adjustment>, glib::SignalHandlerId)>>,
+        /// The scroller's adjustment this grid listens to, and the handlers on it (value changed and page size).
+        pub(super) adjustment: RefCell<Option<(glib::WeakRef<gtk::Adjustment>, glib::SignalHandlerId, glib::SignalHandlerId)>>,
         /// The selection whose changes are followed, so they are connected once.
         pub(super) connected: RefCell<Option<glib::WeakRef<gtk::SingleSelection>>>,
         /// The items marked for acting on together, by path, so a mark follows its item through a relayout.
@@ -386,6 +386,17 @@ mod imp {
                 }
             });
             obj.add_controller(click);
+        }
+
+        fn dispose(&self) {
+            // Both handlers on the scroller's adjustment end with the grid, so a scroller that outlives it
+            // (it is the grid's parent) does not call into a gone grid.
+            if let Some((weak, handler, page_handler)) = self.adjustment.take() {
+                if let Some(adjustment) = weak.upgrade() {
+                    adjustment.disconnect(handler);
+                    adjustment.disconnect(page_handler);
+                }
+            }
         }
 
         fn signals() -> &'static [glib::subclass::Signal] {
@@ -1098,7 +1109,7 @@ impl ItemGrid {
     fn follow_scroller(&self) {
         let Some(scroller) = self.scroller() else { return };
         let adjustment = scroller.vadjustment();
-        let current = self.imp().adjustment.borrow().as_ref().and_then(|(weak, _)| weak.upgrade());
+        let current = self.imp().adjustment.borrow().as_ref().and_then(|(weak, _, _)| weak.upgrade());
         if current.as_ref() == Some(&adjustment) {
             return;
         }
@@ -1109,14 +1120,15 @@ impl ItemGrid {
                 grid.emit_by_name::<()>("view-moved", &[]);
             }
         };
-        if let Some((weak, handler)) = self.imp().adjustment.take() {
+        if let Some((weak, handler, page_handler)) = self.imp().adjustment.take() {
             if let Some(old) = weak.upgrade() {
                 old.disconnect(handler);
+                old.disconnect(page_handler);
             }
         }
         let handler = adjustment.connect_value_changed(relayout.clone());
-        adjustment.connect_page_size_notify(move |adjustment| relayout(adjustment));
-        self.imp().adjustment.replace(Some((adjustment.downgrade(), handler)));
+        let page_handler = adjustment.connect_page_size_notify(move |adjustment| relayout(adjustment));
+        self.imp().adjustment.replace(Some((adjustment.downgrade(), handler, page_handler)));
     }
 }
 

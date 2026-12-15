@@ -251,7 +251,11 @@ pub struct Preview {
 
 thread_local! {
     static PREVIEW: RefCell<Option<Preview>> = const { RefCell::new(None) };
-    static WATCHERS: RefCell<Vec<Rc<dyn Fn()>>> = const { RefCell::new(Vec::new()) };
+    /// The preview watchers: a subscription id, whether the watched-for object is still alive, and what to call.
+    /// The list holds no strong reference to the watched-for object, so a watcher whose object is gone is pruned
+    /// at the next change (and on the next registration) rather than being called for ever.
+    static WATCHERS: RefCell<Vec<(u64, Rc<dyn Fn() -> bool>, Rc<dyn Fn()>)>> = const { RefCell::new(Vec::new()) };
+    static NEXT_WATCHER: Cell<u64> = const { Cell::new(0) };
 }
 
 /// Shows `preview` over the item, or ends the preview. Whoever watches for it is told.
@@ -262,7 +266,11 @@ pub fn set_preview(preview: Option<Preview>) {
         changed
     });
     if changed {
-        let watchers: Vec<Rc<dyn Fn()>> = WATCHERS.with(|watchers| watchers.borrow().clone());
+        let watchers: Vec<Rc<dyn Fn()>> = WATCHERS.with(|watchers| {
+            let mut watchers = watchers.borrow_mut();
+            watchers.retain(|(_, alive, _)| alive());
+            watchers.iter().map(|(_, _, callback)| callback.clone()).collect()
+        });
         for watcher in watchers {
             watcher();
         }
@@ -273,9 +281,27 @@ pub fn preview() -> Option<Preview> {
     PREVIEW.with(|current| current.borrow().clone())
 }
 
-/// Calls `callback` whenever the preview starts, changes or ends.
-pub fn watch_preview(callback: impl Fn() + 'static) {
-    WATCHERS.with(|watchers| watchers.borrow_mut().push(Rc::new(callback)));
+/// Calls `callback` whenever the preview starts, changes or ends, for as long as `guard`'s object is alive.
+/// Dead watchers are pruned at the next change; the returned id also ends the watch at once with
+/// `unwatch_preview`, for whoever owns the registration and has a teardown hook.
+pub fn watch_preview<T: glib::object::ObjectType>(guard: glib::WeakRef<T>, callback: impl Fn() + 'static) -> u64 {
+    let alive: Rc<dyn Fn() -> bool> = Rc::new(move || guard.upgrade().is_some());
+    let id = NEXT_WATCHER.with(|next| {
+        let id = next.get();
+        next.set(id + 1);
+        id
+    });
+    WATCHERS.with(|watchers| {
+        let mut watchers = watchers.borrow_mut();
+        watchers.retain(|(_, alive, _)| alive());
+        watchers.push((id, alive, Rc::new(callback)));
+    });
+    id
+}
+
+/// Ends the preview watch `id`: it is not called again, and its entry leaves the list at once.
+pub fn unwatch_preview(id: u64) {
+    WATCHERS.with(|watchers| watchers.borrow_mut().retain(|(watcher, _, _)| *watcher != id));
 }
 
 /// How much of its own opacity an element keeps while another is being edited.
