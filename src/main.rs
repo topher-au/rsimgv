@@ -81,14 +81,8 @@ extern "C" fn on_interrupt(_: i32) {
     INTERRUPTED.store(true, Ordering::SeqCst);
 }
 
-/// Temporary debugging aid: prints where a segmentation fault or abort happened, then aborts.
-const SIGSEGV: i32 = 11;
-const SIGABRT: i32 = 6;
-
-extern "C" fn on_crash(signum: i32) {
-    eprintln!("rsimgv: signal {signum}, backtrace:\n{}", std::backtrace::Backtrace::force_capture());
-    std::process::abort();
-}
+// No SIGSEGV/SIGABRT handlers: a custom one would run Rust code (allocation, unwinding) in a crashed
+// process and re-abort recursively, hiding the fault. The default disposition gives core dumps.
 
 /// The location a command line argument names: a URI the app can open, or else a path, relative to the folder the
 /// command was run in.
@@ -104,10 +98,6 @@ fn location_for_arg(command_line: &gio::ApplicationCommandLine, arg: &std::ffi::
 static RESOURCES: &[u8] = include_bytes!(env!("RSIMGV_GRESOURCE"));
 
 fn main() -> glib::ExitCode {
-    unsafe {
-        signal(SIGSEGV, on_crash);
-        signal(SIGABRT, on_crash);
-    }
     let resource = gio::Resource::from_data(&glib::Bytes::from_static(RESOURCES))
         .expect("failed to load embedded resources");
     gio::resources_register(&resource);
