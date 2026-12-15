@@ -206,6 +206,19 @@ pub fn ipc_socket_path() -> std::path::PathBuf {
     std::path::PathBuf::from(format!("/tmp/{SOCKET_PREFIX}{:x}", std::process::id()))
 }
 
+/// Sets the C locale's number format process-wide, once, before any worker thread spawns.
+///
+/// libmpv refuses to start unless numbers are formatted the C way, and GTK sets the locale from the
+/// environment at startup. Only the number format changes; text and dates stay localised. This is
+/// process-global state, so it must not be done per-player (concurrently with parse/format work on
+/// other threads): `main` calls it before the application runs.
+pub fn use_c_numeric_locale() {
+    // SAFETY: a plain libc call with static strings; called once at startup on the main thread.
+    unsafe {
+        sys::setlocale(sys::LC_NUMERIC, c"C".as_ptr());
+    }
+}
+
 /// Removes the IPC sockets left by players that are no longer running, such as after a crash. Sockets of running
 /// processes, including other rsimgv windows, are kept.
 pub fn remove_stale_sockets() {
@@ -426,9 +439,7 @@ impl Player {
     fn with_ipc(extra: &str, gl: Option<gtk::gdk::GLContext>, ipc: bool) -> Result<Self, String> {
         // SAFETY: plain libmpv calls on a handle this function owns until it is returned.
         unsafe {
-            // libmpv refuses to start unless numbers are formatted the C way, and GTK sets the locale from the
-            // environment at startup. Only the number format changes; text and dates stay localised.
-            sys::setlocale(sys::LC_NUMERIC, c"C".as_ptr());
+            // The C numeric locale libmpv needs is set once in `main` (see `use_c_numeric_locale`).
             let handle = sys::mpv_create();
             if handle.is_null() {
                 return Err("could not create the mpv player".to_owned());

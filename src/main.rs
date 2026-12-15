@@ -98,6 +98,8 @@ fn location_for_arg(command_line: &gio::ApplicationCommandLine, arg: &std::ffi::
 static RESOURCES: &[u8] = include_bytes!(env!("RSIMGV_GRESOURCE"));
 
 fn main() -> glib::ExitCode {
+    // Before the application (and its worker threads) start: libmpv needs C number formatting.
+    mpv::use_c_numeric_locale();
     let resource = gio::Resource::from_data(&glib::Bytes::from_static(RESOURCES))
         .expect("failed to load embedded resources");
     gio::resources_register(&resource);
@@ -239,12 +241,10 @@ fn main() -> glib::ExitCode {
         let new_window = options.contains("new-window");
         let new_tab = options.contains("new-tab");
         let select_item = options.contains("select-item");
-        let args: Vec<_> = command_line
-            .arguments()
-            .into_iter()
-            .skip(1)
-            .filter(|arg| !arg.to_string_lossy().starts_with('-'))
-            .collect();
+        // `arguments()` holds what the option parser left: recognised options are consumed, and paths
+        // after `--` arrive verbatim, leading dash and all. Filtering here would silently drop a file
+        // literally named like `-photo.png`.
+        let args: Vec<_> = command_line.arguments().into_iter().skip(1).collect();
         if args.is_empty() && !new_window && !new_tab {
             app.activate();
             return glib::ExitCode::SUCCESS;
