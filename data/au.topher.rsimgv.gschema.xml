@@ -50,6 +50,10 @@
       <default>false</default>
       <summary>Show each rated picture and video's rating as a badge on its item</summary>
     </key>
+    <key name="remote-titles" type="b">
+      <default>true</default>
+      <summary>Show the title another system, such as Stash, knows a file by in place of its file name, in the browse view, the playlist and the viewer's thumbnail bar</summary>
+    </key>
     <key name="collapse-on-navigate" type="b">
       <default>false</default>
       <summary>Collapse folders outside the current path when navigating</summary>

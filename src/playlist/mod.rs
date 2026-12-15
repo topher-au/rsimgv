@@ -90,6 +90,12 @@ impl Playlist {
         self.titles.get(path).cloned().unwrap_or_else(|| format::default_title(path))
     }
 
+    /// The title given to the item at `path` in the playlist, where it was given one: where none was, the item
+    /// is shown by its file name, or by a title another system knows it by.
+    pub fn custom_title(&self, path: &Location) -> Option<String> {
+        self.titles.get(path).cloned()
+    }
+
     /// Gives the item at `path` the title `title`, or, if `title` is empty or is its file name, takes the title back.
     pub fn set_title(&mut self, path: &Location, title: &str) {
         let title = title.trim();

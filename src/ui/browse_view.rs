@@ -218,11 +218,11 @@ fn info_text(entry: &FileEntry, fields: &[InfoField], separator: &str, break_bef
 
 /// The tooltip for an item: its name, kind and path, then each of its details in a grid. The metadata details need
 /// `metadata`, once it is read.
-fn tooltip_content(entry: &FileEntry, metadata: Option<&MediaMetadata>) -> gtk::Box {
+fn tooltip_content(entry: &FileEntry, metadata: Option<&MediaMetadata>, remote_titles: bool) -> gtk::Box {
     let body = gtk::Box::new(gtk::Orientation::Vertical, 2);
     body.add_css_class("item-tooltip");
 
-    let title = gtk::Label::new(Some(&entry.name()));
+    let title = gtk::Label::new(Some(&entry.shown_name(remote_titles)));
     title.add_css_class("tooltip-title");
     title.set_xalign(0.0);
     title.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
@@ -247,6 +247,11 @@ fn tooltip_content(entry: &FileEntry, metadata: Option<&MediaMetadata>) -> gtk::
         .filter(|field| *field != InfoField::ContentType)
         .filter_map(|field| field.text(entry, metadata).map(|text| (field.title(), text)))
         .collect();
+    if !remote_titles {
+        if let Some(title) = entry.title() {
+            details.push(("Title", title));
+        }
+    }
     if !entry.tags().is_empty() {
         details.push(("Tags", entry.tags().join(", ")));
     }
@@ -1097,10 +1102,12 @@ impl Search {
             return true;
         }
         let contains = |text: &str| text.to_lowercase().contains(&self.needle);
+        let by_title = entry.title().is_some_and(|title| contains(&title));
         match self.field {
-            SearchField::Name => contains(entry.sort_name()),
+            SearchField::Name => contains(entry.sort_name()) || by_title,
             SearchField::AnyAttribute => {
                 contains(entry.sort_name())
+                    || by_title
                     || InfoField::ALL
                         .into_iter()
                         .filter(|field| !field.needs_metadata())
@@ -1166,6 +1173,9 @@ mod imp {
         /// Show each rated item's rating as a badge on it.
         #[property(get, set)]
         rating_badges: Cell<bool>,
+        /// Show the title another system knows a file by in place of its file name.
+        #[property(get, set)]
+        remote_titles: Cell<bool>,
         /// How a video previews while it is the active item: `none`, `frames` or `embedded`.
         #[property(get, set)]
         video_frame_previews: RefCell<String>,
@@ -1312,6 +1322,7 @@ mod imp {
             let obj = self.obj();
 
             self.item_size.set(DEFAULT_ITEM_SIZE);
+            self.remote_titles.set(true);
             self.media_only.set(true);
             self.show_images.set(true);
             self.show_videos.set(true);
@@ -1626,6 +1637,7 @@ mod imp {
             });
             obj.connect_thumbnail_crop_notify(|view| view.refresh_items());
             obj.connect_rating_badges_notify(|view| view.refresh_favourites());
+            obj.connect_remote_titles_notify(|view| view.refresh_items());
             obj.connect_directory_previews_notify(|view| view.refresh_items());
             obj.connect_folder_preview_cycle_notify(|view| view.update_cycle());
             obj.connect_video_frame_previews_notify(|view| {
@@ -1785,9 +1797,27 @@ fn style_item(view: &BrowseView, cell: &gtk::Box, entry: &FileEntry) {
         request_scattered(view, cell, entry, &icon, size);
     }
 
+    show_item_name(view, &name, entry);
+    if view.remote_titles() {
+        fetch_entry_title(view, entry);
+    }
+    // Names and info are capped to about the item's width, so long text does not widen the item.
+    let chars = (size / 8).max(4);
+    info.set_max_width_chars(chars);
+    // Information too long for the item's width wraps onto more lines rather than being cut off.
+    info.set_wrap(true);
+    info.set_wrap_mode(gtk::pango::WrapMode::WordChar);
+
+    update_info(view, cell, entry, &info);
+    update_favourite(view, cell, entry);
+}
+
+/// Shows `entry`'s name in `name`: its remote title where remote titles are shown and it has one, and
+/// otherwise its file name, wrapped or ellipsized as the settings say.
+fn show_item_name(view: &BrowseView, name: &gtk::Label, entry: &FileEntry) {
     let display = view.filename_display();
     let wrap = display == "wrapped";
-    name.set_label(&entry.name());
+    name.set_label(&entry.shown_name(view.remote_titles()));
     name.set_visible(display != "off");
     name.set_wrap(wrap);
     name.set_lines(if wrap { 2 } else { 1 });
@@ -1796,16 +1826,31 @@ fn style_item(view: &BrowseView, cell: &gtk::Box, entry: &FileEntry) {
     } else {
         gtk::pango::EllipsizeMode::Middle
     });
-    // Names and info are capped to about the item's width, so long text does not widen the item.
-    let chars = (size / 8).max(4);
-    name.set_max_width_chars(chars);
-    info.set_max_width_chars(chars);
-    // Information too long for the item's width wraps onto more lines rather than being cut off.
-    info.set_wrap(true);
-    info.set_wrap_mode(gtk::pango::WrapMode::WordChar);
+    // Names are capped to about the item's width, so long text does not widen the item.
+    name.set_max_width_chars((view.item_size() / 8).max(4));
+}
 
-    update_info(view, cell, entry, &info);
-    update_favourite(view, cell, entry);
+/// Looks up the title another system gives `entry`'s file, once, and shows it in the cell showing the entry
+/// when it arrives. Nothing is asked where the entry already has one, or was already looked up and had none.
+fn fetch_entry_title(view: &BrowseView, entry: &FileEntry) {
+    if entry.is_dir() || entry.title_checked() {
+        return;
+    }
+    entry.set_title_checked();
+    // A title the listing gave is already the entry's, and one another view looked up is in the shared cache:
+    // `fetch_entry_title` is only reached for an entry with neither, since `title_checked` covers the first.
+    if let Some(Some(title)) = vfs::cached_remote_title(entry.location()) {
+        entry.set_title(Some(title));
+        return;
+    }
+    let location = entry.location().clone();
+    let (weak, entry, wanted) = (view.downgrade(), entry.clone(), location.clone());
+    vfs::request_remote_title(&location, move |title| {
+        entry.set_title(title);
+        if let Some(view) = weak.upgrade() {
+            view.refresh_entry_name(&wanted);
+        }
+    });
 }
 
 /// The label under `cell`'s name, which shows the info fields.
@@ -2516,6 +2561,37 @@ impl BrowseView {
         }
     }
 
+    /// Shows the name of the item at `location` again in any cell showing it, as its remote title was
+    /// looked up or changed.
+    pub fn refresh_entry_name(&self, location: &Location) {
+        for cell in self.imp().grid.shown_cells() {
+            let Some(cell) = cell.downcast_ref::<gtk::Box>() else { continue };
+            let Some(entry) = entry_in(self, cell) else { continue };
+            if entry.location() == location {
+                if let Some(name) = cell.first_child().and_then(|visual| visual.next_sibling()).and_downcast::<gtk::Label>() {
+                    show_item_name(self, &name, &entry);
+                }
+            }
+        }
+        // The search matches by title too, where titles are looked up after the filter last ran.
+        if self.imp().search.borrow().is_active() {
+            self.refresh_filter();
+        }
+    }
+
+    /// Gives the item at `location`, if shown, this remote title, as it was changed elsewhere.
+    pub fn set_entry_title(&self, location: &Location, title: Option<String>) {
+        let Some(model) = self.imp().grid.model() else { return };
+        for position in 0..model.n_items() {
+            if let Some(entry) = model.item(position).and_downcast::<FileEntry>() {
+                if entry.location() == location {
+                    entry.set_title(title.clone());
+                }
+            }
+        }
+        self.refresh_entry_name(location);
+    }
+
     /// Shows again which of the items are favourites, as one has changed.
     pub fn refresh_favourites(&self) {
         for cell in self.imp().grid.shown_cells() {
@@ -2643,18 +2719,22 @@ impl BrowseView {
         model.item(model.selected()).and_downcast::<FileEntry>()
     }
 
-    /// Looks up what another system knows of the selected item — its tags and rating, found by what the file
+    /// Looks up what another system knows of the selected item — its title, tags and rating, found by what the file
     /// is, such as a local file Stash also has matched by its hash — and gives them to its entry, where its
     /// listing knew none. Off the main thread, and only once per entry until it has some.
     fn enrich_selected(&self) {
         let Some(entry) = self.selected_entry() else { return };
-        if entry.is_dir() || (!entry.tags().is_empty() && !entry.performers().is_empty() && entry.rating().is_some()) {
+        let title_wanted = self.remote_titles() && entry.title().is_none() && !entry.title_checked();
+        if entry.is_dir() || (!title_wanted && !entry.tags().is_empty() && !entry.performers().is_empty() && entry.rating().is_some()) {
             return;
         }
         let location = entry.location().clone();
         let weak = self.downgrade();
         glib::spawn_future_local(async move {
-            let Some(enriched) = vfs::enrich(&location).await else { return };
+            let Some(enriched) = vfs::enrich(&location).await else {
+                entry.set_title_checked();
+                return;
+            };
             if entry.tags().is_empty() {
                 entry.set_tags(enriched.tags.clone());
             }
@@ -2664,7 +2744,14 @@ impl BrowseView {
             if entry.rating().is_none() {
                 entry.set_rating(enriched.rating);
             }
+            if entry.title().is_none() {
+                entry.set_title(enriched.title.clone());
+                vfs::set_cached_remote_title(&location, enriched.title.clone());
+            }
             if let Some(view) = weak.upgrade() {
+                if enriched.title.is_some() {
+                    view.refresh_entry_name(&location);
+                }
                 view.refresh_favourites();
             }
         });
@@ -2955,7 +3042,10 @@ impl BrowseView {
         self.imp().tooltip_timer.take();
         let (Some(popover), Some(entry)) = (self.imp().tooltip.get(), entry_in(self, cell)) else { return };
         let metadata = if thumbnail_media(&entry).is_some() { request_metadata(self, cell, &entry) } else { None };
-        popover.set_child(Some(&tooltip_content(&entry, metadata.as_ref())));
+        if self.remote_titles() {
+            fetch_entry_title(self, &entry);
+        }
+        popover.set_child(Some(&tooltip_content(&entry, metadata.as_ref(), self.remote_titles())));
         if popover.parent().is_some() {
             popover.unparent();
         }

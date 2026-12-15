@@ -1114,6 +1114,11 @@ impl MediaViewer {
         self.imp().thumbnail_bar.set_names(shown);
     }
 
+    /// Names each thumbnail by the title another system knows its file by where it has one, or by its file name.
+    pub fn set_remote_titles(&self, shown: bool) {
+        self.imp().thumbnail_bar.set_remote_titles(shown);
+    }
+
     /// Shows the thumbnail bar for a moment, then leaves it to the pointer.
     fn peek_thumbnail_bar(&self) {
         let imp = self.imp();

@@ -23,6 +23,12 @@ mod imp {
         pub(super) rating: Cell<Option<u8>>,
         /// Performers another system knows the file by, as its metadata gave them.
         pub(super) performers: RefCell<Vec<String>>,
+        /// The title another system knows the file by, such as a Stash scene's, where it has one: from its
+        /// metadata, or looked up later for a file the listing knew nothing of.
+        pub(super) title: RefCell<Option<String>>,
+        /// Whether a remote title has been looked up for this entry, so it is not looked up again each time
+        /// the entry is shown.
+        pub(super) title_checked: Cell<bool>,
     }
 
     #[glib::object_subclass]
@@ -47,6 +53,9 @@ impl FileEntry {
         *entry.imp().tags.borrow_mut() = metadata.tags.clone();
         entry.imp().rating.set(metadata.rating);
         *entry.imp().performers.borrow_mut() = metadata.performers.clone();
+        let title = metadata.title.clone().map(|title| title.trim().to_owned()).filter(|title| !title.is_empty());
+        entry.imp().title_checked.set(title.is_some());
+        *entry.imp().title.borrow_mut() = title;
         let _ = entry.imp().location.set(location);
         let _ = entry.imp().info.set(info);
         entry
@@ -97,6 +106,38 @@ impl FileEntry {
     /// Gives the entry these performers, as they were changed or looked up elsewhere.
     pub fn set_performers(&self, performers: Vec<String>) {
         *self.imp().performers.borrow_mut() = performers;
+    }
+
+    /// The title another system knows the file by, such as a Stash scene's, where one was given or looked up.
+    pub fn title(&self) -> Option<String> {
+        self.imp().title.borrow().clone()
+    }
+
+    /// Whether a remote title has been looked up for this entry.
+    pub fn title_checked(&self) -> bool {
+        self.imp().title_checked.get()
+    }
+
+    /// Notes that a remote title has been looked up for this entry, so it is not looked up again.
+    pub fn set_title_checked(&self) {
+        self.imp().title_checked.set(true);
+    }
+
+    /// Gives the entry this title, as it was looked up or changed elsewhere.
+    pub fn set_title(&self, title: Option<String>) {
+        *self.imp().title.borrow_mut() = title.map(|title| title.trim().to_owned()).filter(|title| !title.is_empty());
+        self.imp().title_checked.set(true);
+    }
+
+    /// The name to show for the entry: its remote title where remote titles are shown and it has one, and
+    /// otherwise its name in its folder. Sorting and selecting still go by that name.
+    pub fn shown_name(&self, remote_titles: bool) -> String {
+        if remote_titles {
+            if let Some(title) = self.title() {
+                return title;
+            }
+        }
+        self.name()
     }
 
     pub fn is_dir(&self) -> bool {

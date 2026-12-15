@@ -616,6 +616,13 @@ pub const ACTIONS: &[ActionInfo] = &[
     action("browse.toggle-filename", "Toggle Filename", "insert-text-symbolic", "Show or hide each item's filename.").within(BROWSING, Scope::Browse),
     action("browse.toggle-item-info", "Toggle Item Info", "dialog-information-symbolic", "Show or hide each item's information under its name.")
         .within(BROWSING, Scope::Browse),
+    action(
+        "browse.toggle-remote-titles",
+        "Toggle Remote Titles",
+        "text-x-generic-symbolic",
+        "Show the title another system, such as Stash, knows a file by in place of its file name in the browse view, the playlist and the thumbnail bar, or show file names instead.",
+    )
+    .within(ANYWHERE, Scope::Browse),
     // Searching the browse view or the playlist.
     action(
         "search.toggle",

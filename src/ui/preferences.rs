@@ -126,6 +126,8 @@ mod imp {
         #[template_child]
         pub rating_badges_row: TemplateChild<adw::SwitchRow>,
         #[template_child]
+        pub remote_titles_row: TemplateChild<adw::SwitchRow>,
+        #[template_child]
         pub thumbnail_crop_video_row: TemplateChild<adw::SwitchRow>,
         #[template_child]
         pub video_frame_previews_row: TemplateChild<adw::ComboRow>,
@@ -1251,6 +1253,7 @@ fn bind_switches(settings: &Settings, imp: &imp::PreferencesDialog) {
         ("viewer.thumbnail-bar.pinned", &imp.thumbnail_bar_pinned_row),
         ("viewer.thumbnail-bar.names", &imp.thumbnail_bar_names_row),
         ("browse.rating-badges", &imp.rating_badges_row),
+        ("browse.remote-titles", &imp.remote_titles_row),
         ("thumbnails.crop-video", &imp.thumbnail_crop_video_row),
         ("video.scaled-times", &imp.video_scaled_times_row),
         ("history.enabled", &imp.history_enabled_row),

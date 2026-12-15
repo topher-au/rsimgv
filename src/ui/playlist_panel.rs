@@ -140,7 +140,7 @@ impl PlaylistPanel {
         let mut sortable = Vec::new();
         let saved_widths: Vec<i32> = settings.value("playlist.columns.widths").get().unwrap_or_default();
         for (index, (key, _, _, title, width)) in COLUMNS.into_iter().enumerate() {
-            let factory = cell_factory(index, settings, &current, &rows, &lengths);
+            let factory = cell_factory(index, settings, &current, &rows, &lengths, &searchable, &filter);
             let column = gtk::ColumnViewColumn::new(Some(title), Some(factory));
             column.set_resizable(width >= 0);
             // The name fills the room between the position and the length, which are sized to their contents.
@@ -285,7 +285,8 @@ impl PlaylistPanel {
                 .iter()
                 .map(|path| {
                     let name = path.file_name().map_or_else(String::new, |name| name.to_string_lossy().into_owned());
-                    (path.to_stored(), format!("{} {name}", list.title(path)).to_lowercase())
+                    let remote = crate::fs::remote_title(path).flatten().unwrap_or_default();
+                    (path.to_stored(), format!("{} {remote} {name}", list.title(path)).to_lowercase())
                 })
                 .collect();
             (items, searchable)
@@ -672,6 +673,8 @@ fn cell_factory(
     current: &Rc<Cell<Option<u32>>>,
     rows: &Rc<RefCell<Vec<glib::WeakRef<gtk::ListItem>>>>,
     lengths: &Rc<RefCell<Vec<glib::WeakRef<gtk::Label>>>>,
+    searchable: &Rc<RefCell<HashMap<String, String>>>,
+    filter: &gtk::CustomFilter,
 ) -> gtk::SignalListItemFactory {
     let factory = gtk::SignalListItemFactory::new();
     let setup_settings = settings.clone();
@@ -724,6 +727,8 @@ fn cell_factory(
     let bound_lengths = lengths.clone();
     let unbound_lengths = lengths.clone();
     let bind_settings = settings.clone();
+    let bind_searchable = searchable.clone();
+    let bind_filter = filter.clone();
     factory.connect_bind(move |_, item| {
         let Some(item) = item.downcast_ref::<gtk::ListItem>() else { return };
         let (Some(label), Some(string)) = (item.child().and_downcast::<gtk::Label>(), item.item().and_downcast::<gtk::StringObject>()) else {
@@ -747,7 +752,43 @@ fn cell_factory(
                 }
             }
             1 => {
-                set_label_if_changed(&label, &playlist::with(|list| list.title(path)));
+                label.set_widget_name(&path.to_stored());
+                // The title given in the playlist itself stands where there is one; otherwise a remote title
+                // where remote titles are shown, looked up for this row where it is not known yet.
+                let custom = playlist::with(|list| list.custom_title(path));
+                let known = crate::fs::remote_title(path);
+                let shown = custom.clone().or_else(|| {
+                    bind_settings
+                        .boolean("browse.remote-titles")
+                        .then(|| known.clone().flatten())
+                        .flatten()
+                });
+                set_label_if_changed(
+                    &label,
+                    &shown.clone().unwrap_or_else(|| playlist::with(|list| list.title(path))),
+                );
+                if bind_settings.boolean("browse.remote-titles") && custom.is_none() && known.is_none() {
+                    let (weak, stored) = (label.downgrade(), path.to_stored());
+                    let (searchable, filter) = (bind_searchable.clone(), bind_filter.clone());
+                    crate::vfs::request_remote_title(path, move |title| {
+                        let Some(title) = title else { return };
+                        {
+                            let mut searchable = searchable.borrow_mut();
+                            if let Some(text) = searchable.get_mut(&stored) {
+                                if !text.contains(&title.to_lowercase()) {
+                                    text.push(' ');
+                                    text.push_str(&title.to_lowercase());
+                                }
+                            }
+                        }
+                        filter.changed(gtk::FilterChange::Different);
+                        if let Some(label) = weak.upgrade() {
+                            if label.widget_name().as_str() == stored {
+                                set_label_if_changed(&label, &title);
+                            }
+                        }
+                    });
+                }
                 label.set_tooltip_text(Some(&path.to_stored()));
                 // An item played from the playlist is marked as such, so the list shows where it has been.
                 if playlist::with(|list| list.is_played(path)) {

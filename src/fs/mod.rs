@@ -31,6 +31,18 @@ pub fn known_dir(location: &Location) -> Option<bool> {
     FileStore::shared().peek(location).map(|entry| entry.is_dir())
 }
 
+/// The title another system is known to give the file at `location`, where one was looked up or the file's
+/// folder has been listed and its entry carries one: `Some(None)` where it was asked and there is none, and
+/// `None` where it has not been asked yet.
+pub fn remote_title(location: &Location) -> Option<Option<String>> {
+    if let Some(title) = vfs::cached_remote_title(location) {
+        return Some(title);
+    }
+    let title = FileStore::shared().peek(location).and_then(|entry| entry.title())?;
+    vfs::set_cached_remote_title(location, Some(title.clone()));
+    Some(Some(title))
+}
+
 /// The inside of the file at `location`, if it is a file that opens as a folder.
 pub fn container_of(location: &Location) -> Option<Location> {
     if known_dir(location) == Some(true) {

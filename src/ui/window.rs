@@ -489,6 +489,22 @@ impl Window {
         ] {
             settings.connect_changed(key, apply_thumbnail_bar.clone());
         }
+        // Remote titles are shown in the browse view through its bound property, and here in the playlist
+        // and the viewer's thumbnail bar, which have no such property.
+        imp.viewer.set_remote_titles(settings.boolean("browse.remote-titles"));
+        settings.connect_changed("browse.remote-titles", {
+            let weak = window.downgrade();
+            move |settings, _| {
+                let Some(window) = weak.upgrade() else { return };
+                let on = settings.boolean("browse.remote-titles");
+                for other in window.app_windows() {
+                    other.imp().viewer.set_remote_titles(on);
+                    if let Some(panel) = other.imp().playlist_panel.get() {
+                        panel.refresh();
+                    }
+                }
+            }
+        });
         imp.viewer.set_preloading(settings.boolean("image.preloading"));
         settings.connect_changed("image.preloading", {
             let weak = window.downgrade();
@@ -1438,6 +1454,7 @@ impl Window {
             "browse.toggle-hidden" => self.toggle_setting("browse.show-hidden"),
             "browse.toggle-media-only" => self.toggle_setting("browse.media-only"),
             "browse.toggle-filename" => self.toggle_filename(),
+            "browse.toggle-remote-titles" => self.toggle_remote_titles(),
             "browse.toggle-item-info" => self.toggle_item_info(),
             "search.toggle" => match context {
                 Scope::Playlist => self.with_playlist(PlaylistPanel::toggle_search),
@@ -3735,6 +3752,15 @@ impl Window {
         self.notify(&format!("Aspect: {aspect}"));
     }
 
+    /// Shows remote titles in place of file names, or file names again.
+    fn toggle_remote_titles(&self) {
+        if let Some(settings) = self.imp().settings.get() {
+            let on = !settings.boolean("browse.remote-titles");
+            let _ = settings.set_boolean("browse.remote-titles", on);
+            self.notify(if on { "Remote titles on" } else { "Remote titles off" });
+        }
+    }
+
     /// Shows the browse items' filenames, or hides them.
     fn toggle_filename(&self) {
         if let Some(settings) = self.imp().settings.get() {
@@ -4766,6 +4792,7 @@ impl Window {
             settings.bind("browse.show-videos", browse, "show-videos").build();
             settings.bind("thumbnails.crop", browse, "thumbnail-crop").build();
             settings.bind("browse.rating-badges", browse, "rating-badges").build();
+            settings.bind("browse.remote-titles", browse, "remote-titles").build();
             settings.bind("browse.video-frame-previews", browse, "video-frame-previews").build();
             settings.bind("video.mpv.args", browse, "mpv-options").build();
             settings.bind("browse.folder-previews.enabled", browse, "directory-previews").build();

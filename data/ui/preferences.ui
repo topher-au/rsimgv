@@ -500,6 +500,12 @@
                                   </object>
                                 </child>
                                 <child>
+                                  <object class="AdwSwitchRow" id="remote_titles_row">
+                                    <property name="title">Show remote titles</property>
+                                    <property name="subtitle">The title another system, such as Stash, knows a file by, in place of its file name, in the browse view, the playlist and the thumbnail bar</property>
+                                  </object>
+                                </child>
+                                <child>
                                   <object class="AdwSwitchRow" id="thumbnail_crop_video_row">
                                     <property name="title">Crop video thumbnails to the locked crop</property>
                                     <property name="subtitle">When a video's crop is locked, make its thumbnails from the cropped picture</property>

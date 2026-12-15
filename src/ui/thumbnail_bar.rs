@@ -86,6 +86,9 @@ mod imp {
         pub(super) close_wanted: Cell<bool>,
         /// Whether each thumbnail has its file name under it, shared with the factory.
         pub(super) names: Rc<Cell<bool>>,
+        /// Whether each thumbnail is named by the title another system knows its file by, where it has
+        /// one, shared with the factory.
+        pub(super) remote_titles: Rc<Cell<bool>>,
         /// Which item is shown out of how many, as `3 / 120`.
         pub(super) counter: RotatedLabel,
         /// Whether the bar is being dragged to another side.
@@ -116,7 +119,11 @@ mod imp {
             let shown = Rc::new(Cell::new(None));
             let stamps = Rc::new(RefCell::new(HashMap::new()));
             let names = Rc::new(Cell::new(false));
-            let list = gtk::ListView::new(Some(selection.clone()), Some(factory(size.clone(), rows.clone(), shown.clone(), stamps.clone(), names.clone())));
+            let remote_titles = Rc::new(Cell::new(true));
+            let list = gtk::ListView::new(
+                Some(selection.clone()),
+                Some(factory(size.clone(), rows.clone(), shown.clone(), stamps.clone(), names.clone(), remote_titles.clone())),
+            );
             list.set_single_click_activate(true);
             list.add_css_class("thumbnail-bar-list");
             let scroller = gtk::ScrolledWindow::builder().child(&list).hexpand(true).vexpand(true).build();
@@ -187,6 +194,7 @@ mod imp {
                 overlay_button,
                 close_wanted: Cell::new(true),
                 names,
+                remote_titles,
                 counter,
                 dragging: Cell::new(false),
                 resizing: Cell::new(None),
@@ -468,6 +476,16 @@ impl ThumbnailBar {
         self.update_header();
     }
 
+    /// Names each thumbnail by the title another system knows its file by where it has one, looked up where
+    /// it is not known yet, or by its file name.
+    pub fn set_remote_titles(&self, shown: bool) {
+        let imp = self.imp();
+        if imp.remote_titles.replace(shown) == shown {
+            return;
+        }
+        self.refresh_thumbnails();
+    }
+
     /// Shows the file name under each thumbnail, ellipsized to the thumbnail's width, or leaves it out.
     pub fn set_names(&self, shown: bool) {
         let imp = self.imp();
@@ -605,7 +623,14 @@ impl ThumbnailBar {
     fn refresh_thumbnails(&self) {
         let imp = self.imp();
         imp.rows.borrow_mut().clear();
-        imp.list.set_factory(Some(&factory(imp.size.clone(), imp.rows.clone(), imp.shown.clone(), imp.stamps.clone(), imp.names.clone())));
+        imp.list.set_factory(Some(&factory(
+            imp.size.clone(),
+            imp.rows.clone(),
+            imp.shown.clone(),
+            imp.stamps.clone(),
+            imp.names.clone(),
+            imp.remote_titles.clone(),
+        )));
         if let Some(position) = (imp.selection.selected() != gtk::INVALID_LIST_POSITION).then(|| imp.selection.selected()) {
             imp.list.scroll_to(position, gtk::ListScrollFlags::NONE, None);
         }
@@ -905,6 +930,7 @@ fn factory(
     shown: Rc<Cell<Option<u32>>>,
     stamps: Rc<RefCell<HashMap<Location, i64>>>,
     names: Rc<Cell<bool>>,
+    remote_titles: Rc<Cell<bool>>,
 ) -> gtk::SignalListItemFactory {
     let factory = gtk::SignalListItemFactory::new();
     let setup_size = size.clone();
@@ -963,9 +989,40 @@ fn factory(
         let video = is_video(&path);
         image.set_icon_name(Some(if video { "video-x-generic-symbolic" } else { "image-x-generic-symbolic" }));
         let file_name = path.file_name().map(|name| name.to_string_lossy().into_owned());
-        image.set_tooltip_text(file_name.as_deref());
+        // Named by its remote title where remote titles are shown and one is known, looked up where it is not.
+        let known = crate::fs::remote_title(&path);
+        let shown_name = (remote_titles.get() && known.is_some())
+            .then(|| known.clone().flatten())
+            .flatten()
+            .or_else(|| file_name.clone());
+        image.set_tooltip_text(shown_name.as_deref());
         if let Some(label) = label_of(item) {
-            label.set_label(file_name.as_deref().unwrap_or_default());
+            label.set_label(shown_name.as_deref().unwrap_or_default());
+        }
+        if remote_titles.get() && known.is_none() {
+            let (weak_item, wanted_path) = (item.downgrade(), path.clone());
+            let titles = remote_titles.clone();
+            crate::vfs::request_remote_title(&path, move |title| {
+                let Some(title) = title else { return };
+                if !titles.get() {
+                    return;
+                }
+                let Some(item) = weak_item.upgrade() else { return };
+                let same = item
+                    .item()
+                    .and_downcast::<gtk::StringObject>()
+                    .and_then(|object| path_of(&object))
+                    .is_some_and(|shown| shown == wanted_path);
+                if !same {
+                    return;
+                }
+                if let Some(label) = label_of(&item) {
+                    label.set_label(&title);
+                }
+                if let Some(image) = image_of(&item) {
+                    image.set_tooltip_text(Some(&title));
+                }
+            });
         }
         let media = if video { ThumbnailMedia::Video } else { ThumbnailMedia::Picture };
 
