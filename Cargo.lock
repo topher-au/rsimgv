@@ -801,6 +801,7 @@ dependencies = [
  "glib",
  "gtk4",
  "libadwaita",
+ "libc",
  "opencv",
  "pyo3",
  "rusqlite",

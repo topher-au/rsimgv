@@ -320,11 +320,15 @@ fn ipc_config(settings: &Settings) -> ipc::Config {
     let port = |enabled: &str, key: &str| {
         if settings.boolean(enabled) { settings.int(key) as u16 } else { 0 }
     };
+    let tcp_port = port("remote.tcp.enabled", "remote.tcp.port");
+    let http_port = port("remote.http.enabled", "remote.http.port");
     ipc::Config {
         socket,
-        tcp_port: port("remote.tcp.enabled", "remote.tcp.port"),
-        http_port: port("remote.http.enabled", "remote.http.port"),
+        tcp_port,
+        http_port,
         external: settings.boolean("remote.external-access"),
+        // The token file is generated the first time a token transport is enabled, not before.
+        token: (tcp_port != 0 || http_port != 0).then(ipc::ipc_token).flatten(),
     }
 }
 
