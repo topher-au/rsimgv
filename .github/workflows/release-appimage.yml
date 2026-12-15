@@ -86,7 +86,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: build-appimage/python
-          key: appimage-python-${{ hashFiles('packaging/appimage/PYTHON_VERSION', 'packaging/appimage/build-python.sh', 'packaging/appimage/install-deps.sh') }}
+          key: appimage-python-${{ hashFiles('packaging/appimage/PYTHON_VERSION', 'packaging/appimage/build-python.sh', 'packaging/appimage/build-vapoursynth.sh', 'packaging/appimage/install-deps.sh') }}
           restore-keys: appimage-python-
       - run: packaging/appimage/build.sh dist
       - uses: actions/upload-artifact@v4

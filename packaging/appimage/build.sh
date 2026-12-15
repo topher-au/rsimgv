@@ -1,9 +1,11 @@
 #!/bin/bash
 # Builds rsimgv-VERSION-x86_64.AppImage. Run it on Debian 13, as build-in-container.sh and the release workflow do;
 # install-deps.sh lists what it needs. rsimgv needs GTK 4.14 and libadwaita 1.6, which Debian 13 exceeds.
-# The AppImage bundles GTK, libadwaita, mpv and OpenCV, but not glibc, so it runs only on systems whose glibc is at
-# least as new as the build environment's: 2.41 on Debian 13. Python plugins run on a CPython that is built here (see
-# build-python.sh) and bundled with PyGObject and the GObject typelibs, so the AppImage needs no Python on the host.
+# The AppImage bundles GTK, libadwaita, mpv, OpenCV and VapourSynth, but not glibc, so it runs only on systems whose
+# glibc is at least as new as the build environment's: 2.41 on Debian 13. Python plugins run on a CPython that is
+# built here (see build-python.sh) and bundled with PyGObject and the GObject typelibs, so the AppImage needs no
+# Python on the host. VapourSynth is built against that interpreter (see build-vapoursynth.sh), because mpv
+# dlopens the host's libvsscript otherwise, and the host's libpython may be a different minor version.
 #
 #   packaging/appimage/build.sh [OUTPUT_DIR]     default: dist
 #
@@ -33,6 +35,11 @@ tools_pid=$!
 "$root/packaging/appimage/build-python.sh" "$work"
 python=$work/python
 
+# Build the bundled VapourSynth in the background while rsimgv compiles below; it installs into the bundled
+# interpreter and is copied into the bundle with it further down. The wait there fails the build if it did not.
+"$root/packaging/appimage/build-vapoursynth.sh" "$work" &
+vapoursynth_pid=$!
+
 # The build finds the bundled interpreter first, so that PyO3 links its libpython and the PyGObject bridge is built
 # against its headers, and not against the build machine's own Python.
 export PATH="$python/bin:$PATH"
@@ -52,7 +59,9 @@ find "$work/AppDir/usr/share/rsimgv/plugins" -name __pycache__ -prune -exec rm -
 # The interpreter goes into the bundle before linuxdeploy runs, so that it finds the libraries the extension modules
 # need. CPython finds its standard library from the executable, in lib/python3.X beside the bin directory. The test
 # suite, IDLE, Tk and pip are left out. Bytecode is compiled now, as the bundle is read-only at run time, and
-# marked as not to be checked against the sources' modification times.
+# marked as not to be checked against the sources' modification times. VapourSynth is waited for first, as it
+# installs into this interpreter.
+wait "$vapoursynth_pid"
 py_minor=$("$python/bin/python3" -c 'import sys; print("%d.%d" % sys.version_info[:2])')
 lib=$work/AppDir/usr/lib
 mkdir -p "$lib"
@@ -81,6 +90,13 @@ for name in Adw-1 cairo-1.0 freetype2-2.0 Gdk-4.0 GdkPixbuf-2.0 GdkX11-4.0 Gio-2
   GModule-2.0 GObject-2.0 Graphene-1.0 Gsk-4.0 Gtk-4.0 HarfBuzz-0.0 Pango-1.0 PangoCairo-1.0 xlib-2.0; do
   install -m644 "$girepository/$name.typelib" "$typelibs/"
 done
+
+# mpv dlopens libvsscript by name when its vapoursynth filter is used, trying libvapoursynth-script.so first.
+# Link both names to the bundled copy in the interpreter's site-packages, so it comes from the bundle and not
+# from the host, whose libpython may be another minor than the bundled interpreter's. With two libpythons in
+# one process, VSScript's initialisation segfaults.
+ln -sf "python$py_minor/site-packages/vapoursynth/libvsscript.so" "$lib/libvsscript.so"
+ln -sf "python$py_minor/site-packages/vapoursynth/libvsscript.so" "$lib/libvapoursynth-script.so"
 
 cd "$work/tools"
 wait "$tools_pid"
@@ -112,6 +128,7 @@ deploy_args=(
   --deploy-deps-only "$lib/python$py_minor/lib-dynload"
   --deploy-deps-only "$lib/python$py_minor/site-packages/gi"
   --deploy-deps-only "$lib/python$py_minor/site-packages/cairo"
+  --deploy-deps-only "$lib/python$py_minor/site-packages/vapoursynth"
 )
 # The GTK plugin copies these module directories unconditionally, but on Arch
 # they only exist when other packages (ibus, webp-pixbuf-loader, ...) install
@@ -125,9 +142,11 @@ squashfs-root/AppRun "${deploy_args[@]}" --plugin gtk
 sed -i '/^export GTK_THEME=/d; /^export GDK_BACKEND=/d' "$work/AppDir/apprun-hooks/linuxdeploy-plugin-gtk.sh"
 
 # The bundled interpreter finds everything it needs beside the executable. Variables from the host, which may name
-# another Python, would only mislead it, and the programs a plugin starts would inherit them too.
+# another Python, would only mislead it, and the programs a plugin starts would inherit them too. VSSCRIPT_PATH
+# names the host's VapourSynth script library outright; mpv loads it in preference to the bundled copy, and its
+# libpython may not be the bundled interpreter's.
 cat > "$work/AppDir/apprun-hooks/rsimgv-python.sh" <<'HOOK'
-unset PYTHONHOME PYTHONPATH PYTHONSTARTUP PYTHONUSERBASE PYTHONSAFEPATH PYTHONUSERSITE
+unset PYTHONHOME PYTHONPATH PYTHONSTARTUP PYTHONUSERBASE PYTHONSAFEPATH PYTHONUSERSITE VSSCRIPT_PATH
 HOOK
 
 # The GTK plugin copies the build machine's schemas into the bundle, replacing ours with any older copy installed
