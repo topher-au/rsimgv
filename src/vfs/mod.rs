@@ -12,7 +12,7 @@ mod local;
 mod location;
 mod provider;
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -242,24 +242,120 @@ pub fn properties_editable(location: &Location) -> bool {
     capabilities(location).edit_properties || !editors(Editable::Properties).is_empty()
 }
 
+/// Whether any provider holds a still picture for the file at `location` that can be replaced, as
+/// `tags_editable` is for tags. For the main thread.
+pub fn cover_editable(location: &Location) -> bool {
+    capabilities(location).remote_cover || !editors(Editable::Cover).is_empty()
+}
+
+/// How long what another system was fetched as saying of a file is kept and shown without asking again:
+/// a week. What is changed through rsimgv itself, such as a title edited here, updates what is kept at
+/// once, and asking for one file on its own, as `enrich` does, always asks afresh.
+const REMOTE_INFO_TTL_SECONDS: i64 = 7 * 24 * 3600;
+
+/// Keeps what another system now says of the file at `location`, for showing in later runs without asking
+/// again. Where it has none that is this file, that is kept instead, until it goes stale.
+fn store_remote(location: &Location, enriched: Option<&Enrichment>) {
+    if let Some(store) = crate::storage::remote_info::RemoteInfo::shared() {
+        match enriched {
+            Some(enriched) => store.put(
+                location,
+                true,
+                enriched.title.as_deref(),
+                &enriched.tags,
+                &enriched.performers,
+                enriched.rating,
+            ),
+            None => store.put(location, false, None, &[], &[], None),
+        }
+    }
+}
+
 /// What another system knows of the file at `location`, looked up through every provider: the file's own
-/// first, then any that look files up wherever they are. `None` if none knows it.
+/// first, then any that look files up wherever they are. `None` if none knows it. What was found is kept
+/// locally, as `enrich_many` keeps it.
 pub async fn enrich(location: &Location) -> Option<Enrichment> {
     let mut providers = all_providers();
     providers.sort_by_key(|(scheme, _)| scheme != location.scheme());
     let providers: Vec<Arc<dyn Provider>> = providers.into_iter().map(|(_, provider)| provider).collect();
     let location = location.clone();
-    gio::spawn_blocking(move || {
+    let found = gio::spawn_blocking(move || {
         for provider in &providers {
             if let Ok(Some(enriched)) = provider.enrich(&location) {
+                store_remote(&location, Some(&enriched));
                 return Some(enriched);
             }
         }
+        store_remote(&location, None);
         None
     })
     .await
     .ok()
-    .flatten()
+    .flatten();
+    found
+}
+
+/// What another system knows of each of `locations`, one entry per location in the same order: what is
+/// already kept locally and not yet stale is taken from there, and the rest are asked for together,
+/// through every provider that can say, so a folder of files another system has is one round of requests
+/// rather than one per file. What is found, and what is not, is kept locally either way.
+pub async fn enrich_many(locations: &[Location]) -> Vec<Option<Enrichment>> {
+    if locations.is_empty() {
+        return Vec::new();
+    }
+    let providers: Vec<Arc<dyn Provider>> =
+        all_providers().into_iter().map(|(_, provider)| provider).filter(|provider| provider.has_enrich()).collect();
+    let locations = locations.to_vec();
+    let count = locations.len();
+    gio::spawn_blocking(move || {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |when| when.as_secs() as i64);
+        let mut results: Vec<Option<Enrichment>> = vec![None; count];
+        let mut missing: Vec<usize> = Vec::new();
+        let kept = crate::storage::remote_info::RemoteInfo::shared().map(|store| store.get_many(&locations));
+        for (index, location) in locations.iter().enumerate() {
+            match kept.as_ref().and_then(|kept| kept.get(location)).filter(|remote| now - remote.fetched_at < REMOTE_INFO_TTL_SECONDS) {
+                Some(remote) if remote.found => {
+                    results[index] = Some(Enrichment {
+                        tags: remote.tags.clone(),
+                        performers: remote.performers.clone(),
+                        rating: remote.rating,
+                        views: 0,
+                        watched_seconds: 0.0,
+                        title: remote.title.clone(),
+                    });
+                }
+                Some(_) => {}
+                None => missing.push(index),
+            }
+        }
+        for provider in &providers {
+            if missing.is_empty() {
+                break;
+            }
+            let wanted: Vec<Location> = missing.iter().map(|&index| locations[index].clone()).collect();
+            if let Ok(batch) = provider.enrich_many(&wanted) {
+                let mut still_missing = Vec::new();
+                for (slot, enriched) in missing.iter().zip(batch) {
+                    match enriched {
+                        Some(enriched) => {
+                            store_remote(&locations[*slot], Some(&enriched));
+                            results[*slot] = Some(enriched);
+                        }
+                        None => still_missing.push(*slot),
+                    }
+                }
+                missing = still_missing;
+            }
+        }
+        for index in missing {
+            store_remote(&locations[index], None);
+        }
+        results
+    })
+    .await
+    .unwrap_or_else(|_| vec![None; count])
 }
 
 /// What a file can be given through a provider that looks it up wherever it is, as `enrich` does.
@@ -268,6 +364,7 @@ enum Editable {
     Tags,
     Performers,
     Properties,
+    Cover,
 }
 
 /// The providers that can change the `kind` of a file at any location, by looking it up as `enrich` does.
@@ -281,6 +378,7 @@ fn editors(kind: Editable) -> Vec<Arc<dyn Provider>> {
                 Editable::Tags => capabilities.edit_tags,
                 Editable::Performers => capabilities.edit_performers,
                 Editable::Properties => capabilities.edit_properties,
+                Editable::Cover => capabilities.remote_cover,
             };
             capable && provider.has_enrich()
         })
@@ -413,7 +511,15 @@ thread_local! {
     static REMOTE_TITLES: RefCell<HashMap<Location, Option<String>>> = RefCell::new(HashMap::new());
     /// What is still waiting to be told of a file's remote title, while it is being looked up.
     static REMOTE_TITLE_WAITING: RefCell<HashMap<Location, Vec<Rc<dyn Fn(Option<String>)>>>> = RefCell::new(HashMap::new());
+    /// The files whose remote titles are being gathered to ask for together, and whether a gathering is
+    /// already waiting to be asked for.
+    static REMOTE_TITLE_PENDING: RefCell<Vec<Location>> = RefCell::new(Vec::new());
+    static TITLE_FLUSH_SCHEDULED: Cell<bool> = const { Cell::new(false) };
 }
+
+/// How long title lookups are gathered for before they are asked for together: long enough for the items
+/// of a folder being laid out to gather, short enough that none waits noticeably on the others.
+const TITLE_GATHER: std::time::Duration = std::time::Duration::from_millis(75);
 
 /// The title another system is known to give the file at `location`, where one was looked up: `Some(None)`
 /// where it was asked and there is none, and `None` where it has not been asked yet. For the main thread.
@@ -437,8 +543,9 @@ pub fn set_cached_remote_title(location: &Location, title: Option<String>) {
 }
 
 /// Looks up the title another system gives the file at `location`, calling `ready` with it on the main loop:
-/// at once where it is already known, and otherwise once it has been looked up through `enrich` — which is
-/// asked for only once per file, however many ask. For the main thread.
+/// at once where it is already known, and otherwise once it has been looked up through `enrich_many` —
+/// gathered with the lookups asked for shortly before and after it, so a folder of files is asked for
+/// together rather than one by one, and asked for only once per file however many ask. For the main thread.
 pub fn request_remote_title(location: &Location, ready: impl Fn(Option<String>) + 'static) {
     if let Some(title) = cached_remote_title(location) {
         ready(title);
@@ -458,14 +565,29 @@ pub fn request_remote_title(location: &Location, ready: impl Fn(Option<String>) 
     if !looking {
         return;
     }
-    let location = location.clone();
+    REMOTE_TITLE_PENDING.with(|pending| pending.borrow_mut().push(location.clone()));
+    if !TITLE_FLUSH_SCHEDULED.with(|scheduled| scheduled.replace(true)) {
+        glib::timeout_add_local_once(TITLE_GATHER, flush_pending_remote_titles);
+    }
+}
+
+/// Asks for the gathered remote titles together, through `enrich_many`, and tells whatever was waiting
+/// for each of them. For the main thread.
+fn flush_pending_remote_titles() {
+    TITLE_FLUSH_SCHEDULED.with(|scheduled| scheduled.set(false));
+    let pending = REMOTE_TITLE_PENDING.with(|pending| std::mem::take(&mut *pending.borrow_mut()));
+    if pending.is_empty() {
+        return;
+    }
     glib::spawn_future_local(async move {
-        let title = enrich(&location)
-            .await
-            .and_then(|enriched| enriched.title)
-            .map(|title| title.trim().to_owned())
-            .filter(|title| !title.is_empty());
-        set_cached_remote_title(&location, title);
+        let results = enrich_many(&pending).await;
+        for (location, enriched) in pending.into_iter().zip(results) {
+            let title = enriched
+                .and_then(|enriched| enriched.title)
+                .map(|title| title.trim().to_owned())
+                .filter(|title| !title.is_empty());
+            set_cached_remote_title(&location, title);
+        }
     });
 }
 

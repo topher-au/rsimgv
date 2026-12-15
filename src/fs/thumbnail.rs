@@ -163,6 +163,10 @@ struct Key {
     frame: Option<i64>,
     /// The crop a video's still is made from, when one is locked and thumbnails follow it.
     crop: Option<CropRect>,
+    /// Whether the still is wanted from a picture another system holds for the file, such as a Stash
+    /// scene's cover image: set for a video with no frame chosen for it, whose still is made from that
+    /// picture where there is one, and from the video itself where there is none.
+    remote_cover: bool,
 }
 
 /// Receives the textures of a finished job.
@@ -613,7 +617,10 @@ impl Thumbnails {
     ) {
         let frame = (media == Media::Video).then(|| chosen_frame(location)).flatten();
         let crop = (media == Media::Video).then(|| chosen_crop(location, self.inner.crop_video.get())).flatten();
-        let key = key_with(location, mtime, self.capped(size, media), Job::Still(media), frame, crop);
+        // With no frame chosen locally, a picture another system holds for the file is wanted instead of
+        // one made from the video itself, where it has one.
+        let remote_cover = media == Media::Video && frame.is_none();
+        let key = key_cover(location, mtime, self.capped(size, media), Job::Still(media), frame, crop, remote_cover);
         self.request(key, None, wanted, move |textures| on_done(textures.first()));
     }
 
@@ -632,7 +639,8 @@ impl Thumbnails {
     ) {
         let frame = (media == Media::Video).then(|| chosen_frame(location)).flatten();
         let crop = (media == Media::Video).then(|| chosen_crop(location, self.inner.crop_video.get())).flatten();
-        let key = key_with(location, mtime, self.capped(size, media), Job::Still(media), frame, crop);
+        let remote_cover = media == Media::Video && frame.is_none();
+        let key = key_cover(location, mtime, self.capped(size, media), Job::Still(media), frame, crop, remote_cover);
         self.request(key, Some(Rc::new(rank)), wanted, move |textures| {
             if let Some(texture) = textures.first() {
                 on_ready(texture);
@@ -653,7 +661,9 @@ impl Thumbnails {
     }
 
     /// Sets the frame `frame` as the video's thumbnail, removes the thumbnails already made for it, and makes one at
-    /// `pixels` across. `on_ready` is called on the main loop once it is made.
+    /// `pixels` across. `on_ready` is called on the main loop once it is made. The frame is also sent, at a
+    /// larger size, as the picture another system holds for the file where it has one to replace: a Stash
+    /// scene's cover image.
     pub fn set_frame(&self, location: &Location, mtime: i64, frame: i64, pixels: i32, on_ready: impl FnOnce() + 'static) {
         match ThumbnailFrames::shared() {
             Some(frames) => {
@@ -670,6 +680,12 @@ impl Thumbnails {
         self.remove_stills(location);
         let size = Size::for_pixels(pixels);
         self.request_still(location, mtime, Media::Video, size, || true, move |_| on_ready());
+        let cover_location = location.clone();
+        self.request_still_or_failed(location, mtime, Media::Video, Size::for_pixels(1024), || true, move |texture| {
+            if let Some(texture) = texture {
+                push_remote_cover(&cover_location, texture);
+            }
+        });
     }
 
     /// Removes the still thumbnails of `path` from memory and the cache, in every size, so the next one is made again.
@@ -977,6 +993,18 @@ fn key(location: &Location, mtime: i64, size: Size, job: Job) -> Key {
 
 /// The key of a job, with the frame and crop a video's still is to be made from.
 fn key_with(location: &Location, mtime: i64, size: Size, job: Job, frame: Option<i64>, crop: Option<CropRect>) -> Key {
+    key_cover(location, mtime, size, job, frame, crop, false)
+}
+
+fn key_cover(
+    location: &Location,
+    mtime: i64,
+    size: Size,
+    job: Job,
+    frame: Option<i64>,
+    crop: Option<CropRect>,
+    remote_cover: bool,
+) -> Key {
     Key {
         location: location.clone(),
         mtime,
@@ -984,6 +1012,7 @@ fn key_with(location: &Location, mtime: i64, size: Size, job: Job, frame: Option
         job,
         frame,
         crop,
+        remote_cover,
     }
 }
 
@@ -1065,15 +1094,23 @@ impl Pixels {
     fn jpeg(&self, uri: &str, mtime: i64, frame: Option<i64>, crop: Option<CropRect>) -> Option<Vec<u8>> {
         jpeg_bytes(&self.pixbuf()?, uri, mtime, frame, crop)
     }
+
+    /// The pixels as a stored JPEG thumbnail tagged `tag` for what they were made from.
+    fn jpeg_tagged(&self, uri: &str, mtime: i64, tag: &str, crop: Option<CropRect>) -> Option<Vec<u8>> {
+        jpeg_bytes_tagged(&self.pixbuf()?, uri, mtime, tag, crop)
+    }
 }
 
 /// `pixbuf` as JPEG bytes at `JPEG_QUALITY`, flattened onto white, with the metadata a cached thumbnail
 /// carries in a comment segment just after the header.
 fn jpeg_bytes(pixbuf: &gdk_pixbuf::Pixbuf, uri: &str, mtime: i64, frame: Option<i64>, crop: Option<CropRect>) -> Option<Vec<u8>> {
+    jpeg_bytes_tagged(pixbuf, uri, mtime, &frame_tag(frame), crop)
+}
+
+fn jpeg_bytes_tagged(pixbuf: &gdk_pixbuf::Pixbuf, uri: &str, mtime: i64, tag: &str, crop: Option<CropRect>) -> Option<Vec<u8>> {
     let encoded = flattened(pixbuf).save_to_bufferv("jpeg", &[("quality", JPEG_QUALITY)]).ok()?;
     let payload = format!(
-        "rsimgv\nURI={uri}\nrsimgv::MTime={mtime}\nrsimgv::Frame={}\nrsimgv::Crop={}\nSoftware=rsimgv",
-        frame_tag(frame),
+        "rsimgv\nURI={uri}\nrsimgv::MTime={mtime}\nrsimgv::Frame={tag}\nrsimgv::Crop={}\nSoftware=rsimgv",
         crop_tag(crop)
     );
     Some(comment_jpeg(encoded, payload.as_bytes()))
@@ -1162,8 +1199,10 @@ fn largest_on_disk(root: &Path, location: &Location, mtime: i64, above: i32, fra
     let crop = crop_tag(crop);
     SIZES.iter().rev().filter(|size| **size > above).find_map(|size| {
         let data = std::fs::read(filed(&root.join(size.to_string()), &format!("{digest}.jpg"))).ok()?;
+        let stored = thumb_text(&data, "rsimgv::Frame").unwrap_or("auto");
+        // With no frame chosen, a still made from another system's cover is the thumbnail wanted.
         (thumb_text(&data, "rsimgv::MTime")?.parse::<i64>().ok()? == mtime
-            && thumb_text(&data, "rsimgv::Frame").unwrap_or("auto") == frame.as_str()
+            && (stored == frame.as_str() || (frame == "auto" && stored == "cover"))
             && thumb_text(&data, "rsimgv::Crop").unwrap_or("auto") == crop.as_str())
         .then(|| Pixels::decode(&data))
         .flatten()
@@ -1185,8 +1224,9 @@ pub fn cached_still_png(location: &Location, max_size: i32) -> Option<(i32, Vec<
         .iter()
         .filter_map(|&pixels| {
             let data = std::fs::read(filed(&root.join(pixels.to_string()), &format!("{digest}.jpg"))).ok()?;
+            let stored = thumb_text(&data, "rsimgv::Frame").unwrap_or("auto");
             (thumb_text(&data, "rsimgv::MTime") == Some(stamp.as_str())
-                && thumb_text(&data, "rsimgv::Frame").unwrap_or("auto") == frame.as_str()
+                && (stored == frame.as_str() || (frame == "auto" && stored == "cover"))
                 && thumb_text(&data, "rsimgv::Crop").unwrap_or("auto") == crop.as_str())
             .then(|| Pixels::decode(&data))
             .flatten()
@@ -1207,13 +1247,29 @@ fn make(root: Option<&Path>, key: &Key) -> Option<Vec<Pixels>> {
             let frame = (media == Media::Video).then_some(key.frame).flatten();
             let crop = (media == Media::Video).then_some(key.crop).flatten();
             let file = root.map(|root| filed(&root.join(key.size.dir_name()), &format!("{digest}.jpg")));
+            let auto_tag = source_tag(frame, false);
+            let cover_tag = source_tag(frame, true);
             if let Some(file) = file.as_deref() {
+                if key.remote_cover {
+                    // A cover already fetched is used as it is. Otherwise the picture another system
+                    // holds for the file is fetched now, ahead of one made from the video itself.
+                    if let Some(pixels) = cached_pixels(file, key.mtime, &cover_tag, crop) {
+                        return Some(vec![pixels]);
+                    }
+                    if let Some(cover) = remote_cover_pixels(&key.location, key.size) {
+                        if let Some(data) = cover.jpeg_tagged(&uri, key.mtime, &cover_tag, crop) {
+                            let _ = write_atomically(file, &data);
+                            remove_png_sibling(file);
+                        }
+                        return Some(vec![cover]);
+                    }
+                }
                 // A thumbnail already made is used as it is.
-                if let Some(pixels) = cached_pixels(file, key.mtime, frame, crop) {
+                if let Some(pixels) = cached_pixels(file, key.mtime, &auto_tag, crop) {
                     return Some(vec![pixels]);
                 }
                 // Otherwise the next size up is scaled down, so the source is not read again.
-                if let Some(bigger) = next_cached_still(root?, &digest, key.mtime, frame, crop, key.size) {
+                if let Some(bigger) = next_cached_still(root?, &digest, key.mtime, &auto_tag, crop, key.size) {
                     let scaled = bigger.scaled(key.size.pixels())?;
                     if let Some(data) = scaled.jpeg(&uri, key.mtime, frame, crop) {
                         let _ = write_atomically(file, &data);
@@ -1222,7 +1278,7 @@ fn make(root: Option<&Path>, key: &Key) -> Option<Vec<Pixels>> {
                     return Some(vec![scaled]);
                 }
             }
-            let still = cached_or_made(file.as_deref(), &uri, key.mtime, frame, crop, || still_pixbuf(&key.location, key.size, media, frame, crop))?;
+            let still = cached_or_made(file.as_deref(), &uri, key.mtime, &auto_tag, crop, || still_pixbuf(&key.location, key.size, media, frame, crop))?;
             Some(vec![still])
         }
         Job::Frames => {
@@ -1234,7 +1290,7 @@ fn make(root: Option<&Path>, key: &Key) -> Option<Vec<Pixels>> {
                 .filter_map(|index| {
                     let file = root.map(|root| filed(&root.join("frames").join(key.size.dir_name()), &format!("{digest}-{index}.jpg")));
                     let at = duration * (index as f64 + 0.5) / count as f64;
-                    cached_or_made(file.as_deref(), &uri, key.mtime, None, None, || {
+                    cached_or_made(file.as_deref(), &uri, key.mtime, "auto", None, || {
                         frame_pixbuf(&blocking::local_copy(&key.location).ok()?, at, key.size, None)
                     })
                 })
@@ -1244,23 +1300,69 @@ fn make(root: Option<&Path>, key: &Key) -> Option<Vec<Pixels>> {
     }
 }
 
-/// The next size up from `size` whose cached still is current for `mtime` and `frame`, if there is one.
-fn next_cached_still(root: &Path, digest: &str, mtime: i64, frame: Option<i64>, crop: Option<CropRect>, size: Size) -> Option<Pixels> {
+/// The tag a cached still carries for what it was made from: the frame number chosen for it, `auto` for
+/// the frame a tenth of the way in, and `cover` for a picture another system holds for the file.
+fn source_tag(frame: Option<i64>, remote_cover: bool) -> String {
+    if remote_cover {
+        "cover".to_owned()
+    } else {
+        frame_tag(frame)
+    }
+}
+
+/// The next size up from `size` whose cached still is tagged `tag`, if there is one.
+fn next_cached_still(root: &Path, digest: &str, mtime: i64, tag: &str, crop: Option<CropRect>, size: Size) -> Option<Pixels> {
     let position = SIZES.iter().position(|candidate| *candidate == size.pixels())?;
     SIZES.iter().skip(position + 1).find_map(|&pixels| {
-        cached_pixels(&filed(&root.join(pixels.to_string()), &format!("{digest}.jpg")), mtime, frame, crop)
+        cached_pixels(&filed(&root.join(pixels.to_string()), &format!("{digest}.jpg")), mtime, tag, crop)
     })
 }
 
-/// The pixels of the cached thumbnail at `file`, if it was made from the file at `mtime`, frame choice `frame` and
-/// crop `crop`.
-fn cached_pixels(file: &Path, mtime: i64, frame: Option<i64>, crop: Option<CropRect>) -> Option<Pixels> {
+/// The pixels of the cached thumbnail at `file`, if it was made from the file at `mtime`, tagged `tag` and
+/// cropped `crop`.
+fn cached_pixels(file: &Path, mtime: i64, tag: &str, crop: Option<CropRect>) -> Option<Pixels> {
     let data = std::fs::read(file).ok()?;
     (thumb_text(&data, "rsimgv::MTime")?.parse::<i64>().ok()? == mtime
-        && thumb_text(&data, "rsimgv::Frame").unwrap_or("auto") == frame_tag(frame)
+        && thumb_text(&data, "rsimgv::Frame").unwrap_or("auto") == tag
         && thumb_text(&data, "rsimgv::Crop").unwrap_or("auto") == crop_tag(crop))
     .then(|| Pixels::decode(&data))
     .flatten()
+}
+
+/// Sends `texture` as the picture another system holds for the file at `location`, where it has one to
+/// replace, in the background: the frame chosen for a video's thumbnail, as a Stash scene's cover image.
+fn push_remote_cover(location: &Location, texture: &gdk::Texture) {
+    let Some(bytes) = texture_jpeg(texture) else { return };
+    let location = location.clone();
+    glib::spawn_future_local(async move {
+        if crate::vfs::cover_editable(&location) {
+            if let Err(err) = crate::vfs::set_remote_cover(&location, &bytes).await {
+                eprintln!("rsimgv: could not send the thumbnail frame as the cover image: {err}");
+            }
+        }
+    });
+}
+
+/// `texture` as JPEG bytes, for sending away as another system's cover image.
+fn texture_jpeg(texture: &gdk::Texture) -> Option<Vec<u8>> {
+    let mut downloader = gdk::TextureDownloader::new(texture);
+    downloader.set_format(gdk::MemoryFormat::R8g8b8a8Premultiplied);
+    let (bytes, stride) = downloader.download_bytes();
+    let pixels = Pixels {
+        bytes,
+        width: texture.intrinsic_width(),
+        height: texture.intrinsic_height(),
+        stride,
+        alpha: true,
+    };
+    flattened(&pixels.pixbuf()?).save_to_bufferv("jpeg", &[("quality", JPEG_QUALITY)]).ok()
+}
+
+/// The pixels of the picture another system holds for the file at `location`, scaled to `size`, where it has
+/// one: such as a Stash scene's cover image, fetched as encoded image bytes.
+fn remote_cover_pixels(location: &Location, size: Size) -> Option<Pixels> {
+    let bytes = blocking::remote_cover(location)?;
+    Pixels::decode(&bytes)?.scaled(size.pixels())
 }
 
 /// The still thumbnail's picture: the picture scaled down, or a frame a tenth of the way into a video, or the frame
@@ -1451,23 +1553,23 @@ fn crop_tag(crop: Option<CropRect>) -> String {
     crop.map_or_else(|| "auto".to_owned(), |crop| format!("{}:{}:{}:{}", crop.width, crop.height, crop.left, crop.top))
 }
 
-/// The pixels at `file` if they were made from the file at `mtime` and frame choice `frame`. Otherwise the pixbuf from
+/// The pixels at `file` if they were made from the file at `mtime` and tagged `tag`. Otherwise the pixbuf from
 /// `produce`, saved as a thumbnail with its metadata, and cached at `file`. With no `file`, just the pixbuf from `produce`.
 fn cached_or_made(
     file: Option<&Path>,
     uri: &str,
     mtime: i64,
-    frame: Option<i64>,
+    tag: &str,
     crop: Option<CropRect>,
     produce: impl FnOnce() -> Option<gdk_pixbuf::Pixbuf>,
 ) -> Option<Pixels> {
     let Some(file) = file else { return produce().map(|picture| Pixels::from_pixbuf(&picture)) };
-    if let Some(pixels) = cached_pixels(file, mtime, frame, crop) {
+    if let Some(pixels) = cached_pixels(file, mtime, tag, crop) {
         return Some(pixels);
     }
 
     let picture = produce()?;
-    let data = jpeg_bytes(&picture, uri, mtime, frame, crop)?;
+    let data = jpeg_bytes_tagged(&picture, uri, mtime, tag, crop)?;
     // A cache that cannot be written only costs the next run its decode.
     let _ = write_atomically(file, &data);
     remove_png_sibling(file);
@@ -1899,10 +2001,10 @@ mod tests {
         let pixels = Pixels::from_pixbuf(&pixbuf);
         let data = pixels.jpeg("file:///clip.mp4", 100, Some(7), None).unwrap();
         write_atomically(&file, &data).unwrap();
-        assert!(next_cached_still(&root, "abc", 100, Some(7), None, Size::for_pixels(128)).is_some(), "the larger still is found");
-        assert!(next_cached_still(&root, "abc", 100, Some(7), None, Size::for_pixels(512)).is_none(), "nothing is larger");
-        assert!(next_cached_still(&root, "abc", 101, Some(7), None, Size::for_pixels(128)).is_none(), "another time is out of date");
-        assert!(next_cached_still(&root, "abc", 100, None, None, Size::for_pixels(128)).is_none(), "another frame is not used");
+        assert!(next_cached_still(&root, "abc", 100, "7", None, Size::for_pixels(128)).is_some(), "the larger still is found");
+        assert!(next_cached_still(&root, "abc", 100, "7", None, Size::for_pixels(512)).is_none(), "nothing is larger");
+        assert!(next_cached_still(&root, "abc", 101, "7", None, Size::for_pixels(128)).is_none(), "another time is out of date");
+        assert!(next_cached_still(&root, "abc", 100, "auto", None, Size::for_pixels(128)).is_none(), "another frame is not used");
         let _ = std::fs::remove_dir_all(&root);
     }
 

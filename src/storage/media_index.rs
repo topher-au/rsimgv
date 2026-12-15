@@ -151,6 +151,19 @@ const WATCH_SCHEMA: &str = "
     CREATE TABLE IF NOT EXISTS favourite (
         path BLOB PRIMARY KEY
     );
+    -- What another system, such as Stash, is known to say of a file, as it was last fetched: its title, tags,
+    -- performers and rating, as JSON for the lists. A row with found = 0 means the server was asked and has no
+    -- file that is this one, so it need not be asked again until the row goes stale. Kept between runs so files
+    -- already asked about show what the server said at once, without asking again.
+    CREATE TABLE IF NOT EXISTS remote_info (
+        path BLOB PRIMARY KEY,
+        found INTEGER NOT NULL,
+        title TEXT,
+        tags TEXT NOT NULL,
+        performers TEXT NOT NULL,
+        rating INTEGER,
+        fetched_at INTEGER NOT NULL
+    );
 ";
 
 /// How a file has been watched: its views, the time spent watching it, and when it was first and last viewed.
@@ -165,6 +178,37 @@ pub struct WatchEntry {
     pub first_viewed: i64,
     /// Unix seconds.
     pub last_viewed: i64,
+}
+
+/// What another system, such as Stash, was last fetched as saying of a file.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct StoredRemote {
+    /// Whether the server has a file that is this one at all.
+    pub found: bool,
+    pub title: Option<String>,
+    pub tags: Vec<String>,
+    pub performers: Vec<String>,
+    /// From 1 to 100.
+    pub rating: Option<u8>,
+    /// When it was fetched, in seconds since the epoch.
+    pub fetched_at: i64,
+}
+
+/// A `StoredRemote` from a `remote_info` row whose columns are found, title, tags, performers, rating and
+/// fetched_at, in that order, starting at column `at` (1 where the path comes first, as in `remote_infos`).
+fn stored_remote(row: &rusqlite::Row<'_>, at: usize) -> rusqlite::Result<StoredRemote> {
+    let names = |index: usize| -> rusqlite::Result<Vec<String>> {
+        let text: String = row.get(index)?;
+        Ok(serde_json::from_str(&text).unwrap_or_default())
+    };
+    Ok(StoredRemote {
+        found: row.get::<_, i64>(at)? != 0,
+        title: row.get(at + 1)?,
+        tags: names(at + 2)?,
+        performers: names(at + 3)?,
+        rating: row.get::<_, Option<i64>>(at + 4)?.map(|rating| rating.clamp(1, 100) as u8),
+        fetched_at: row.get(at + 5)?,
+    })
 }
 
 pub struct MediaIndex {
@@ -604,6 +648,77 @@ impl MediaIndex {
             }
         }
         transaction.commit()
+    }
+
+    /// What another system was last fetched as saying of the file at `path`, if it was fetched.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn remote_info(&self, path: &Location) -> rusqlite::Result<Option<StoredRemote>> {
+        self.connection
+            .query_row(
+                "SELECT found, title, tags, performers, rating, fetched_at FROM remote_info WHERE path = ?1",
+                params![path.key_bytes()],
+                |row| stored_remote(row, 0),
+            )
+            .optional()
+    }
+
+    /// What another system was last fetched as saying of each of `paths`, in one pass.
+    pub fn remote_infos(&self, paths: &[Location]) -> rusqlite::Result<Vec<(Location, StoredRemote)>> {
+        let mut statement = self
+            .connection
+            .prepare("SELECT path, found, title, tags, performers, rating, fetched_at FROM remote_info WHERE path = ?1")?;
+        let mut found = Vec::new();
+        for path in paths {
+            let known = statement.query_row(params![path.key_bytes()], |row| {
+                let location: Location = Location::from_key_bytes(&row.get::<_, Vec<u8>>(0)?);
+                Ok((location, stored_remote(row, 1)?))
+            });
+            match known {
+                Ok(stored) => found.push(stored),
+                Err(rusqlite::Error::QueryReturnedNoRows) => {}
+                Err(err) => return Err(err),
+            }
+        }
+        Ok(found)
+    }
+
+    /// Keeps what another system now says of the file at `path`, fetched now.
+    pub fn set_remote_info(
+        &self,
+        path: &Location,
+        found: bool,
+        title: Option<&str>,
+        tags: &[String],
+        performers: &[String],
+        rating: Option<u8>,
+    ) -> rusqlite::Result<()> {
+        let fetched_at = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |when| when.as_secs() as i64);
+        self.connection.execute(
+            "INSERT INTO remote_info (path, found, title, tags, performers, rating, fetched_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT (path) DO UPDATE SET found = excluded.found, title = excluded.title, tags = excluded.tags,
+                 performers = excluded.performers, rating = excluded.rating, fetched_at = excluded.fetched_at",
+            params![
+                path.key_bytes(),
+                found as i64,
+                title,
+                serde_json::to_string(tags).unwrap_or_else(|_| "[]".to_owned()),
+                serde_json::to_string(performers).unwrap_or_else(|_| "[]".to_owned()),
+                rating.map(i64::from),
+                fetched_at
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Gives the file at `path` this remote title where one was kept for it, fetched now, keeping the rest
+    /// as it was: a title changed through the editor, whose other facts are not known here.
+    pub fn set_remote_title(&self, path: &Location, title: Option<&str>) -> rusqlite::Result<()> {
+        let fetched_at = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |when| when.as_secs() as i64);
+        self.connection.execute(
+            "UPDATE remote_info SET title = ?2, fetched_at = ?3 WHERE path = ?1",
+            params![path.key_bytes(), title, fetched_at],
+        )?;
+        Ok(())
     }
 
     /// The frame set as the video's thumbnail, if one is set.

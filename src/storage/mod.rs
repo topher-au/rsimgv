@@ -4,6 +4,7 @@ pub mod favourites;
 pub mod file_settings;
 pub mod media_index;
 pub mod metadata_store;
+pub mod remote_info;
 pub mod thumbnail_frames;
 pub mod upscaled;
 pub mod video_crops;

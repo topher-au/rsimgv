@@ -648,6 +648,175 @@ class StashFilesystem:
             self.enriched[key] = (time.monotonic(), found)
         return dict(found)
 
+    @staticmethod
+    def enrich_found(kind, item):
+        """What the server says of a scene or image, as `enrich` gives it, from the fields its queries ask for."""
+        history = item.get("play_history") or []
+        files = item.get("files" if kind == "s" else "visual_files") or []
+        extension = os.path.splitext(basename(files[0].get("path")))[1] if files else ""
+        return {
+            "title": given_title(item, extension),
+            "tags": [tag["name"] for tag in item.get("tags") or [] if tag.get("name")],
+            "performers": [p["name"] for p in item.get("performers") or [] if p.get("name")],
+            "rating": item.get("rating100"),
+            "views": item.get("play_count") or len(history),
+            "watched_seconds": float(item.get("play_duration") or 0),
+        }
+
+    def remember_enriched(self, kind, number, found):
+        """Notes what the server says of a scene or image, by kind and id, as `enrich` remembers it."""
+        with self.lock:
+            if len(self.enriched) >= MAX_REMEMBERED:
+                self.enriched.clear()
+            self.enriched[(kind, str(number))] = (time.monotonic(), found)
+
+    def enrich_many(self, uris):
+        """What the server knows of each file at the given addresses, as a dictionary by address, asked for
+        together: one GraphQL request with a field aliased for each scene or image named its address gives,
+        and one aliased for each oshash of a file on this computer, so a folder of files is a round trip
+        rather than one per file. A file several scenes share a hash with, or none has the hash of, falls
+        back to the one-at-a-time matching syncing uses. Addresses the server was recently not found to
+        have are answered from that note without asking."""
+        results = {}
+        named, local = [], []
+        for uri in dict.fromkeys(uris):
+            if self.missed(uri):
+                results[uri] = None
+                continue
+            found = scene_of(uri)
+            if found is not None:
+                named.append((uri, found[0], found[1]))
+            elif self.sync is not None:
+                local.append(uri)
+            else:
+                results[uri] = None
+        # The oshash and size of each local file, and what syncing already matched it to, where it did.
+        hashed, settled = [], {}
+        for uri in local:
+            try:
+                if uri.startswith("/"):
+                    stat = os.stat(uri)
+                    size, stamp = stat.st_size, stat.st_mtime_ns
+                else:
+                    stat = rsimgv.vfs.stat(uri)
+                    size, stamp = stat.get("size") or 0, stat.get("modified")
+            except Exception:
+                self.miss(uri)
+                results[uri] = None
+                continue
+            with self.sync.lock:
+                known = (uri, size, stamp) in self.sync.known
+                scene_id = self.sync.known.get((uri, size, stamp))
+            if known:
+                settled[uri] = scene_id
+                continue
+            try:
+                with self.sync.open_file(uri) as file:
+                    found = stash_sync.oshash_of(file, size)
+            except Exception:
+                found = None
+            hashed.append((uri, size, stamp, found))
+        scene_fields = ("id title rating100 play_count play_duration play_history tags { id name } "
+                        "performers { id name } files { path size fingerprints { type value } }")
+        image_fields = ("id title rating100 tags { id name } performers { id name } "
+                        "visual_files { ... on ImageFile { path } ... on VideoFile { path } }")
+        parts = []
+        for index, (uri, kind, number) in enumerate(named):
+            operation = "findScene" if kind == "s" else "findImage"
+            fields = scene_fields if kind == "s" else image_fields
+            parts.append(f"n{index}: {operation}(id: {int(number)}) {{ {fields} }}")
+        for index, (uri, size, stamp, found) in enumerate(hashed):
+            if found is None:
+                continue
+            parts.append(
+                f'o{index}: findScenes(filter: {{per_page: 25}}, scene_filter: {{oshash: {{value: "{found:016x}", modifier: EQUALS}}}}) '
+                f"{{ scenes {{ {scene_fields} }} }}")
+        items = {}
+        if parts:
+            try:
+                data = self.server.query("query { " + " ".join(parts) + " }", {})
+            except Exception:
+                # The batched request as a whole failed: each file on its own, as `enrich` asks.
+                return {uri: self._enrich_one(uri) for uri in uris}
+            for index, (uri, kind, number) in enumerate(named):
+                item = data.get(f"n{index}")
+                if item is not None:
+                    items[uri] = (kind, item)
+            fallback = {}
+            for index, (uri, size, stamp, found) in enumerate(hashed):
+                candidates = ((data.get(f"o{index}") or {}).get("scenes") or []) if found is not None else []
+                scene_id = None
+                if len(candidates) == 1:
+                    items[uri] = ("s", candidates[0])
+                    scene_id = candidates[0]["id"]
+                elif len(candidates) > 1:
+                    try:
+                        with self.sync.open_file(uri) as file:
+                            narrowed = self.sync.narrow(uri, file, candidates)
+                    except Exception:
+                        narrowed = []
+                    if len(narrowed) == 1:
+                        items[uri] = ("s", narrowed[0])
+                        scene_id = narrowed[0]["id"]
+                if scene_id is None and not candidates and uri.startswith("/"):
+                    # No scene has the hash: the scene whose file is at this path and size, as syncing takes it.
+                    by_path = [scene for scene in self.sync.scenes({"path": {"value": uri, "modifier": "EQUALS"}})
+                               if any(held.get("size") == size for held in scene["files"])]
+                    if len(by_path) == 1:
+                        fallback[uri] = str(by_path[0]["id"])
+                        continue
+                if uri not in items and uri not in fallback:
+                    settled[uri] = None
+                elif scene_id is not None:
+                    settled[uri] = scene_id
+            for uri, scene_id in settled.items():
+                if scene_id is not None and uri not in items and uri not in fallback:
+                    fallback[uri] = str(scene_id)
+            if fallback:
+                query = "query { " + " ".join(
+                    f'f{index}: findScene(id: {int(number)}) {{ {scene_fields} }}'
+                    for index, number in enumerate(fallback.values())) + " }"
+                try:
+                    fetched = self.server.query(query, {})
+                    for index, uri in enumerate(fallback):
+                        item = fetched.get(f"f{index}")
+                        if item is not None:
+                            items[uri] = ("s", item)
+                            settled[uri] = fallback[uri]
+                except Exception:
+                    fallback = {}
+            for uri, size, stamp, found in hashed:
+                with self.sync.lock:
+                    if len(self.sync.known) >= stash_sync.MAX_KNOWN:
+                        self.sync.known.clear()
+                    self.sync.known[(uri, size, stamp)] = settled.get(uri)
+        for uri, scene_id in settled.items():
+            if scene_id is not None and uri not in items:
+                fallback_needed = scene_id
+                try:
+                    item = self.server.query(
+                        f"query($id: ID) {{ findScene(id: $id) {{ {scene_fields} }} }}", {"id": scene_id})["findScene"]
+                except Exception:
+                    item = None
+                if item is not None:
+                    items[uri] = ("s", item)
+        for uri, (kind, item) in items.items():
+            found = self.enrich_found(kind, item)
+            results[uri] = found
+            self.remember_enriched(kind, item["id"], found)
+        for uri in dict.fromkeys(uris):
+            if uri not in results:
+                self.miss(uri)
+                results[uri] = None
+        return results
+
+    def _enrich_one(self, uri):
+        """`enrich` for one address, where it fails giving nothing."""
+        try:
+            return self.enrich(uri)
+        except Exception:
+            return None
+
     def names_of(self, uri, field):
         """The names of the ``field`` (tags or performers) of the scene or image at ``uri``."""
         what, found = classify(uri)

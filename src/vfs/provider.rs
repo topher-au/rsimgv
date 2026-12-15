@@ -356,6 +356,13 @@ pub trait Provider: Send + Sync {
         Ok(None)
     }
 
+    /// What another system knows of each of `locations`, looked up through this provider in as few requests
+    /// as it can, one entry per location in the same order. By default each is asked for on its own, as
+    /// `enrich` asks.
+    fn enrich_many(&self, locations: &[Location]) -> Result<Vec<Option<Enrichment>>, VfsError> {
+        locations.iter().map(|location| self.enrich(location)).collect()
+    }
+
     /// A path at which other programs can read the file, if it has one.
     fn local_path(&self, _location: &Location) -> Option<PathBuf> {
         None

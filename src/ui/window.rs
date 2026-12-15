@@ -2042,6 +2042,15 @@ impl Window {
         if let Some((_, title)) = changed.iter().find(|(key, _)| key == "title") {
             let title = { let title = title.trim().to_owned(); (!title.is_empty()).then_some(title) };
             vfs::set_cached_remote_title(location, title.clone());
+            if let Some(store) = crate::storage::remote_info::RemoteInfo::shared() {
+                store.set_title(location, title.as_deref());
+            }
+            // What is kept of the file is brought up to date from the server in the background, so the
+            // title just changed and the rest of what it says agree there.
+            let path = location.clone();
+            glib::spawn_future_local(async move {
+                let _ = vfs::enrich(&path).await;
+            });
             if let Some(entry) = crate::fs::FileStore::shared().peek(location) {
                 entry.set_title(title.clone());
             }

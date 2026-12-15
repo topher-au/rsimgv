@@ -222,6 +222,18 @@ fn metadata(file: &Bound<'_, PyAny>, name: Option<std::ffi::OsString>) -> PyResu
     })
 }
 
+/// What a filesystem's `enrich` or `enrich_many` gave of a file, as an `Enrichment`.
+fn enrichment(enriched: &Bound<'_, PyDict>) -> PyResult<Enrichment> {
+    Ok(Enrichment {
+        tags: field(enriched, "tags")?.unwrap_or_default(),
+        performers: field(enriched, "performers")?.unwrap_or_default(),
+        rating: field::<i64>(enriched, "rating")?.map(|rating| rating.clamp(1, 100) as u8),
+        views: field::<u64>(enriched, "views")?.unwrap_or(0),
+        watched_seconds: field::<f64>(enriched, "watched_seconds")?.unwrap_or(0.0),
+        title: field(enriched, "title")?,
+    })
+}
+
 impl Provider for PythonProvider {
     fn capabilities(&self) -> Capabilities {
         self.capabilities
@@ -400,16 +412,36 @@ impl Provider for PythonProvider {
                 return Ok(None);
             }
             let enriched = enriched.cast::<PyDict>()?;
-            Ok(Some(Enrichment {
-                tags: field(enriched, "tags")?.unwrap_or_default(),
-                performers: field(enriched, "performers")?.unwrap_or_default(),
-                rating: field::<i64>(enriched, "rating")?.map(|rating| rating.clamp(1, 100) as u8),
-                views: field::<u64>(enriched, "views")?.unwrap_or(0),
-                watched_seconds: field::<f64>(enriched, "watched_seconds")?.unwrap_or(0.0),
-                title: field(enriched, "title")?,
-            }))
+            Ok(Some(enrichment(enriched)?))
         })?;
         Ok(found.flatten())
+    }
+
+    fn enrich_many(&self, locations: &[Location]) -> Result<Vec<Option<Enrichment>>, VfsError> {
+        if !self.has_enrichment {
+            return Ok(vec![None; locations.len()]);
+        }
+        let uris: Vec<String> = locations.iter().map(|location| location.uri().to_owned()).collect();
+        let batched = self.optional("enrich_many", |object| {
+            let found = object.call_method1("enrich_many", (uris.clone(),))?;
+            if found.is_none() {
+                return Ok(None);
+            }
+            let found = found.cast::<PyDict>()?;
+            let mut enrichments = Vec::with_capacity(uris.len());
+            for uri in &uris {
+                match found.get_item(uri)? {
+                    Some(enriched) if !enriched.is_none() => enrichments.push(Some(enrichment(enriched.cast::<PyDict>()?)?)),
+                    _ => enrichments.push(None),
+                }
+            }
+            Ok(Some(enrichments))
+        })?;
+        match batched {
+            Some(Some(enrichments)) => Ok(enrichments),
+            // No batched method, or it declined: each file on its own, as `enrich` asks.
+            _ => locations.iter().map(|location| self.enrich(location)).collect(),
+        }
     }
 
     fn local_path(&self, location: &Location) -> Option<PathBuf> {
