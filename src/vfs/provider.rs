@@ -117,6 +117,9 @@ pub struct Metadata {
     pub tags: Vec<String>,
     /// A rating from 1 to 100 another system knows the file by. `None` where it has none.
     pub rating: Option<u8>,
+    /// Performers another system knows the file by, in the order it gives them, such as a Stash scene's.
+    /// Empty where none are known.
+    pub performers: Vec<String>,
 }
 
 /// What another system knows of a file that the app does not hold itself, looked up on demand for the item in
@@ -125,6 +128,7 @@ pub struct Metadata {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Enrichment {
     pub tags: Vec<String>,
+    pub performers: Vec<String>,
     /// From 1 to 100.
     pub rating: Option<u8>,
     pub views: u64,
@@ -174,6 +178,8 @@ pub struct Capabilities {
     pub set_mode: bool,
     /// Whether a file's tags can be changed through `set_tags`.
     pub edit_tags: bool,
+    /// Whether a file's performers can be changed through `set_performers`.
+    pub edit_performers: bool,
 }
 
 /// What happened to a file.
@@ -260,6 +266,22 @@ pub trait Provider: Send + Sync {
 
     /// Gives the file at `location` exactly `tags`, taking away the ones it had that are not among them.
     fn set_tags(&self, _location: &Location, _tags: &[String]) -> Result<(), VfsError> {
+        Err(VfsError::Unsupported)
+    }
+
+    /// The performers the file at `location` has, in the order the filesystem gives them. By default, what
+    /// its metadata says.
+    fn performers(&self, location: &Location) -> Result<Vec<String>, VfsError> {
+        Ok(self.stat(location)?.performers)
+    }
+
+    /// Every performer `location` could be given, in the order to offer them. By default, only its own.
+    fn available_performers(&self, location: &Location) -> Result<Vec<String>, VfsError> {
+        self.performers(location)
+    }
+
+    /// Gives the file at `location` exactly `performers`, taking away the ones it had that are not among them.
+    fn set_performers(&self, _location: &Location, _performers: &[String]) -> Result<(), VfsError> {
         Err(VfsError::Unsupported)
     }
 

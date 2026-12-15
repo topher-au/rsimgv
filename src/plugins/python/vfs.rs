@@ -131,6 +131,7 @@ impl PythonProvider {
             delete: bound.hasattr("delete")?,
             set_mode: bound.hasattr("set_mode")?,
             edit_tags: bound.hasattr("set_tags")?,
+            edit_performers: bound.hasattr("set_performers")?,
         };
         let shared = Arc::new(Shared {
             plugin: plugin.to_owned(),
@@ -214,6 +215,7 @@ fn metadata(file: &Bound<'_, PyAny>, name: Option<std::ffi::OsString>) -> PyResu
         location: None,
         tags: field(file, "tags")?.unwrap_or_default(),
         rating: field::<i64>(file, "rating")?.map(|rating| rating.clamp(1, 100) as u8),
+        performers: field(file, "performers")?.unwrap_or_default(),
     })
 }
 
@@ -290,6 +292,31 @@ impl Provider for PythonProvider {
             .ok_or(VfsError::Unsupported)
     }
 
+    fn performers(&self, location: &Location) -> Result<Vec<String>, VfsError> {
+        match self.optional("performers", |object| {
+            object.call_method1("performers", (location.uri(),))?.extract::<Vec<String>>()
+        })? {
+            Some(performers) => Ok(performers),
+            None => Ok(self.stat(location)?.performers),
+        }
+    }
+
+    fn available_performers(&self, location: &Location) -> Result<Vec<String>, VfsError> {
+        match self.optional("available_performers", |object| {
+            object.call_method1("available_performers", (location.uri(),))?.extract::<Vec<String>>()
+        })? {
+            Some(performers) => Ok(performers),
+            None => self.performers(location),
+        }
+    }
+
+    fn set_performers(&self, location: &Location, performers: &[String]) -> Result<(), VfsError> {
+        self.optional("set_performers", |object| {
+            object.call_method1("set_performers", (location.uri(), performers.to_vec())).map(|_| ())
+        })?
+        .ok_or(VfsError::Unsupported)
+    }
+
     fn has_enrich(&self) -> bool {
         self.has_enrichment
     }
@@ -306,6 +333,7 @@ impl Provider for PythonProvider {
             let enriched = enriched.cast::<PyDict>()?;
             Ok(Some(Enrichment {
                 tags: field(enriched, "tags")?.unwrap_or_default(),
+                performers: field(enriched, "performers")?.unwrap_or_default(),
                 rating: field::<i64>(enriched, "rating")?.map(|rating| rating.clamp(1, 100) as u8),
                 views: field::<u64>(enriched, "views")?.unwrap_or(0),
                 watched_seconds: field::<f64>(enriched, "watched_seconds")?.unwrap_or(0.0),
@@ -572,6 +600,7 @@ fn stat<'py>(py: Python<'py>, uri: &str) -> PyResult<Bound<'py, PyDict>> {
     result.set_item("size", file.size)?;
     result.set_item("modified", file.modified)?;
     result.set_item("tags", file.tags)?;
+    result.set_item("performers", file.performers)?;
     result.set_item("rating", file.rating)?;
     Ok(result)
 }

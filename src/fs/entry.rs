@@ -21,6 +21,8 @@ mod imp {
         pub(super) tags: RefCell<Vec<String>>,
         /// A rating from 1 to 100 another system knows the file by, if it gave one.
         pub(super) rating: Cell<Option<u8>>,
+        /// Performers another system knows the file by, as its metadata gave them.
+        pub(super) performers: RefCell<Vec<String>>,
     }
 
     #[glib::object_subclass]
@@ -44,6 +46,7 @@ impl FileEntry {
         let _ = entry.imp().name.set(info.display_name().to_string());
         *entry.imp().tags.borrow_mut() = metadata.tags.clone();
         entry.imp().rating.set(metadata.rating);
+        *entry.imp().performers.borrow_mut() = metadata.performers.clone();
         let _ = entry.imp().location.set(location);
         let _ = entry.imp().info.set(info);
         entry
@@ -84,6 +87,16 @@ impl FileEntry {
     /// Gives the entry this rating, as it was looked up elsewhere.
     pub fn set_rating(&self, rating: Option<u8>) {
         self.imp().rating.set(rating);
+    }
+
+    /// Performers another system knows the file by, such as a Stash scene's. Empty where none are known.
+    pub fn performers(&self) -> Vec<String> {
+        self.imp().performers.borrow().clone()
+    }
+
+    /// Gives the entry these performers, as they were changed or looked up elsewhere.
+    pub fn set_performers(&self, performers: Vec<String>) {
+        *self.imp().performers.borrow_mut() = performers;
     }
 
     pub fn is_dir(&self) -> bool {

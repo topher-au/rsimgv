@@ -62,6 +62,7 @@ pub fn metadata_from_info(info: &gio::FileInfo) -> Metadata {
         location: None,
         tags: Vec::new(),
         rating: None,
+        performers: Vec::new(),
     }
 }
 

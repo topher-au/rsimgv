@@ -20,7 +20,7 @@ fn path_of(location: &Location) -> Result<&Path, VfsError> {
 
 impl Provider for LocalProvider {
     fn capabilities(&self) -> Capabilities {
-        Capabilities { watch: true, delete: true, set_mode: true, edit_tags: false }
+        Capabilities { watch: true, delete: true, set_mode: true, edit_tags: false, edit_performers: false }
     }
 
     fn list(&self, dir: &Location, cancel: &Cancel, batch: &mut dyn FnMut(Vec<Metadata>)) -> Result<(), VfsError> {

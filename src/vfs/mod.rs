@@ -229,8 +229,12 @@ fn all_providers() -> Vec<(String, Arc<dyn Provider>)> {
 /// Whether any provider can change the tags of the file at `location`: its own, or another that looks files
 /// up wherever they are, such as Stash matching a local file by its hash. For the main thread.
 pub fn tags_editable(location: &Location) -> bool {
-    capabilities(location).edit_tags
-        || all_providers().iter().any(|(_, provider)| provider.capabilities().edit_tags && provider.has_enrich())
+    capabilities(location).edit_tags || !editors(true).is_empty()
+}
+
+/// Whether any provider can change the performers of the file at `location`, as `tags_editable` is for tags.
+pub fn performers_editable(location: &Location) -> bool {
+    capabilities(location).edit_performers || !editors(false).is_empty()
 }
 
 /// What another system knows of the file at `location`, looked up through every provider: the file's own
@@ -253,12 +257,16 @@ pub async fn enrich(location: &Location) -> Option<Enrichment> {
     .flatten()
 }
 
-/// The providers that can change the tags of a file at any location, by looking it up as `enrich` does.
-fn tag_editors() -> Vec<Arc<dyn Provider>> {
+/// The providers that can change the tags (`tags`) or the performers of a file at any location, by looking
+/// it up as `enrich` does.
+fn editors(tags: bool) -> Vec<Arc<dyn Provider>> {
     all_providers()
         .into_iter()
         .map(|(_, provider)| provider)
-        .filter(|provider| provider.capabilities().edit_tags && provider.has_enrich())
+        .filter(|provider| {
+            let capabilities = provider.capabilities();
+            (if tags { capabilities.edit_tags } else { capabilities.edit_performers }) && provider.has_enrich()
+        })
         .collect()
 }
 
@@ -268,12 +276,31 @@ pub async fn available_tags(location: &Location) -> Result<Vec<String>, VfsError
     if capabilities(location).edit_tags {
         return run(location, |provider, location| provider.available_tags(location)).await;
     }
-    let editors = tag_editors();
+    let editors = editors(true);
     let location = location.clone();
     gio::spawn_blocking(move || {
         for provider in &editors {
             if let Ok(tags) = provider.available_tags(&location) {
                 return Ok(tags);
+            }
+        }
+        Err(VfsError::Unsupported)
+    })
+    .await
+    .unwrap_or_else(|_| Err(VfsError::Other("The filesystem provider failed".to_owned())))
+}
+
+/// Every performer the file at `location` could be given, as `available_tags` is for tags.
+pub async fn available_performers(location: &Location) -> Result<Vec<String>, VfsError> {
+    if capabilities(location).edit_performers {
+        return run(location, |provider, location| provider.available_performers(location)).await;
+    }
+    let editors = editors(false);
+    let location = location.clone();
+    gio::spawn_blocking(move || {
+        for provider in &editors {
+            if let Ok(performers) = provider.available_performers(&location) {
+                return Ok(performers);
             }
         }
         Err(VfsError::Unsupported)
@@ -289,11 +316,31 @@ pub async fn set_tags(location: &Location, tags: &[String]) -> Result<(), VfsErr
         let tags = tags.to_vec();
         return run(location, move |provider, location| provider.set_tags(location, &tags)).await;
     }
-    let editors = tag_editors();
+    let editors = editors(true);
     let (location, tags) = (location.clone(), tags.to_vec());
     gio::spawn_blocking(move || {
         for provider in &editors {
             if let Ok(()) = provider.set_tags(&location, &tags) {
+                return Ok(());
+            }
+        }
+        Err(VfsError::Unsupported)
+    })
+    .await
+    .unwrap_or_else(|_| Err(VfsError::Other("The filesystem provider failed".to_owned())))
+}
+
+/// Gives the file at `location` exactly `performers`, as `set_tags` is for tags.
+pub async fn set_performers(location: &Location, performers: &[String]) -> Result<(), VfsError> {
+    if capabilities(location).edit_performers {
+        let performers = performers.to_vec();
+        return run(location, move |provider, location| provider.set_performers(location, &performers)).await;
+    }
+    let editors = editors(false);
+    let (location, performers) = (location.clone(), performers.to_vec());
+    gio::spawn_blocking(move || {
+        for provider in &editors {
+            if let Ok(()) = provider.set_performers(&location, &performers) {
                 return Ok(());
             }
         }
