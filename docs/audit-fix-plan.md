@@ -33,6 +33,32 @@
 > possible. Standing instructions reaffirmed: never `cargo check` (use
 > `cargo build` via Meson/`dev.sh cargo`); do not run the unit-test suite
 > unless explicitly authorised.
+>
+> **Progress after the first implementation session (2026-12-16):** DONE —
+> Phase 0 (branch/plan/baseline), Phase 1 (IPC token, unix-socket safety,
+> `remote.*` exclusion, plugin-config containment, bounds, stop-cuts-calls,
+> timeout cancellation, clients/docs), Phase 2 (crash handlers, SVP clamp,
+> screenshot panic, CLI `-`, set-once locale), Phase 3 (window/preferences
+> handler lifetimes + singleton dialog, overlay-editor weak captures with
+> dialog-held ownership, watcher-list pruning, ItemGrid ids, sibling
+> downgrades), Phase 4 (FileStore Reading lifecycle), Phase 5 (viewer
+> release ordering, crop lifecycle + key block, prepared/decode guards,
+> delayed-load commit, folder-step generation), Phase 8 steps 8.1
+> (atomic writes + 0600 config callers), 8.5, 8.7, 8.9, 8.10, Phase 9 steps
+> 9.3, 9.5, 9.6 (failure-set bound; channel bound skipped with rationale in
+> the commit), 9.7, 9.8, 9.9, Phase 10 steps 10.1–10.9, Phase 11 (incl. 11.4
+> render-gate generation and the 6.5 stop-before-replace guard), Phase 12
+> (12.1 pkg-config checks, 12.2 plain-`cargo build` fallback verified).
+> NOT DONE (XL, need dedicated sessions + runtime verification): Phase 6
+> (6.1/6.2 multi-window mpv slots, 6.3 mpv.conf fan-out, 6.4 socket inode —
+> 6.5 done via 11.5), Phase 7 (plugin context/generations/reload/VFS),
+> Phase 8 steps 8.2 (flock), 8.3 (merge honesty, needs D5 confirmation),
+> 8.4 (parent-dir watcher), 8.6 (shared SQLite handle), 8.8 (IPC batch
+> atomicity), Phase 9 steps 9.1 (remote offload), 9.2 (upscaled hashing),
+> 9.4 (blocking-read cancellables). Phase 13 verdicts are recorded inline
+> in the step commits above; Phase 14 sweep remains. Verification so far:
+> Meson baseline build, repeated `./dev.sh cargo build`, one plain
+> `cargo build` (12.2); unit-test suite NOT run (standing instruction).
 
 ## How to use this plan
 
