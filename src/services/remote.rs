@@ -473,7 +473,8 @@ pub fn handle(window: &Window, method: &str, params: &Value) -> Result<Value, Er
         "settings.reset" => {
             let settings = app_settings();
             let keys: Vec<String> = match params.get("keys") {
-                None | Some(Value::Null) => settings.keys(),
+                // Resetting everything leaves the remote transport settings alone: IPC may not change them.
+                None | Some(Value::Null) => settings.keys().into_iter().filter(|key| !key.starts_with("remote.")).collect(),
                 Some(Value::String(key)) => vec![key.clone()],
                 Some(Value::Array(keys)) => keys
                     .iter()
@@ -485,6 +486,9 @@ pub fn handle(window: &Window, method: &str, params: &Value) -> Result<Value, Er
                     .collect::<Result<_, _>>()?,
                 Some(_) => return Err(Error::new("invalid_params", "the parameter keys must be a list of settings")),
             };
+            for key in &keys {
+                check_ipc_writable(key)?;
+            }
             for key in &keys {
                 if !settings.reset_key(key) {
                     return Err(no_setting(key));
@@ -1062,8 +1066,23 @@ fn members(ty: &glib::VariantTy) -> impl Iterator<Item = &glib::VariantTy> {
     std::iter::successors(ty.first(), |member| member.next())
 }
 
+/// Refuses an IPC write to a `remote.` setting. Those keys name the transports themselves (the socket
+/// path above all), so letting a request retarget them would aim the server at an arbitrary path; they
+/// stay changeable in Preferences only.
+fn check_ipc_writable(key: &str) -> Result<(), Error> {
+    if key.starts_with("remote.") {
+        Err(Error::new(
+            "forbidden_setting",
+            format!("the setting {key} cannot be changed over IPC; change it in Preferences"),
+        ))
+    } else {
+        Ok(())
+    }
+}
+
 /// The variant to set the setting `key` to, or None to reset it. A null value resets it.
 fn prepare_setting(settings: &Settings, key: &str, value: &Value) -> Result<Option<glib::Variant>, Error> {
+    check_ipc_writable(key)?;
     if !settings.has(key) {
         return Err(no_setting(key));
     }
@@ -1361,4 +1380,19 @@ fn search_files(window: &Window, params: &Value) -> Result<Value, Error> {
 
 fn no_tab(id: u64) -> Error {
     Error::new("no_such_tab", format!("no tab {id}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn remote_settings_cannot_be_written_over_ipc() {
+        for key in ["remote.socket.path", "remote.tcp.enabled", "remote.http.port", "remote.external-access"] {
+            let error = check_ipc_writable(key).unwrap_err();
+            assert_eq!(error.code, "forbidden_setting", "{key}");
+        }
+        assert!(check_ipc_writable("browse.item-size").is_ok());
+        assert!(check_ipc_writable("remote").is_ok());
+    }
 }
