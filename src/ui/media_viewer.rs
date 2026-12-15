@@ -610,6 +610,12 @@ mod imp {
         pub(super) suspended: Cell<bool>,
         /// Whether the video was playing when the viewer was suspended, so it plays again when it comes back.
         pub(super) resume_playing: Cell<bool>,
+        /// Whether the next load ignores the video's saved position and starts it from the beginning, as
+        /// `cursor.activate` with the From Beginning choice asks. Taken by `load`.
+        pub(super) ignore_saved_position: Cell<bool>,
+        /// Whether the load in flight is that from-the-beginning load, set by `load` and read where the
+        /// saved position would be applied.
+        pub(super) load_from_start: Cell<bool>,
         /// Whether a video starts again when it ends, and whether the next item plays when it ends instead.
         pub(super) repeat: Cell<bool>,
         pub(super) auto_advance: Cell<bool>,
@@ -3014,6 +3020,11 @@ impl MediaViewer {
         self.refresh_overlay();
     }
 
+    /// Asks that the next load start its video from the beginning, ignoring the position saved for it.
+    pub fn set_ignore_saved_position(&self, ignore: bool) {
+        self.imp().ignore_saved_position.set(ignore);
+    }
+
     /// Reads what the history already holds for the item that is about to be shown, whose settings are `settings`. The
     /// content hash in those settings is the file's key in the history.
     fn prepare_watch(&self, settings: Option<&FileSettings>) {
@@ -3481,6 +3492,7 @@ impl MediaViewer {
         let Some(path) = imp.paths.borrow().get(index).cloned() else { return };
         let len = imp.paths.borrow().len();
         self.release();
+        imp.load_from_start.set(imp.ignore_saved_position.take());
         imp.delay_video.set(imp.delay_next.take() && imp.shown_any.get() && imp.video_start_delay.get() > 0);
         imp.index.set(index);
         imp.thumbnail_bar.select(index);
@@ -3658,7 +3670,11 @@ impl MediaViewer {
             imp.controls.set_media(Some(&media));
             // Playing is requested once the stream is ready, since a request made before then is dropped. It starts
             // where it was left.
-            let position = settings.as_ref().filter(|_| imp.remember.get().position).and_then(|settings| settings.get_f64("position"));
+            let position = if imp.load_from_start.get() {
+                None
+            } else {
+                settings.as_ref().filter(|_| imp.remember.get().position).and_then(|settings| settings.get_f64("position"))
+            };
             let weak = self.downgrade();
             // A stream prepared late (after stepping on) must not seek or play: only the stream still
             // shown for this item, at this index, may act.

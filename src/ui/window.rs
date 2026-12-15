@@ -1493,9 +1493,19 @@ impl Window {
                 _ => self.with_browse(BrowseView::select_all),
             },
             "cursor.activate" => match context {
-                Scope::Playlist => self.with_playlist(|panel| panel.run_selection_action("play")),
+                Scope::Playlist => {
+                    if target == "from-start" {
+                        viewer.set_ignore_saved_position(true);
+                    }
+                    self.with_playlist(|panel| panel.run_selection_action("play"))
+                }
                 Scope::Tree => imp.tree.toggle_selected(),
-                _ => self.with_browse(BrowseView::activate_selected),
+                _ => {
+                    if target == "from-start" {
+                        viewer.set_ignore_saved_position(true);
+                    }
+                    self.with_browse(BrowseView::activate_selected)
+                }
             },
             "browse.properties" => self.show_properties(self.properties_targets()),
             "browse.show-tooltip" => self.with_browse(BrowseView::show_tooltip_now),

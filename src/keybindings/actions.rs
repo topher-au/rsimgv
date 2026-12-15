@@ -591,9 +591,10 @@ pub const ACTIONS: &[ActionInfo] = &[
         "cursor.activate",
         "Open",
         "document-open-symbolic",
-        "Open the item under the cursor: a folder is browsed, a picture or video is shown in the viewer. In the playlist, play the selected item; in the folder tree, expand the selected folder or collapse it.",
+        "Open the item under the cursor: a folder is browsed, a picture or video is shown in the viewer. In the playlist, play the selected item; in the folder tree, expand the selected folder or collapse it. A video otherwise starts where it was left; the From Beginning choice starts it from the beginning instead.",
     )
     .within(LISTS, Scope::Browse)
+    .choosing(targets("Start", "saved-position", &[("saved-position", "Saved position"), ("from-start", "From beginning")]))
     .keys(keys!["e", "return", "return" @ Playlist, "return" @ Tree]),
     // Browsing.
     action(
@@ -1198,6 +1199,16 @@ mod tests {
         assert_eq!(aspect.default, "auto");
         assert!(aspect.has("16:9") && aspect.has("21:9") && !aspect.has("elsewhere"));
         assert_eq!(aspect.title(Some("16:9")), "16:9");
+    }
+
+    #[test]
+    fn cursor_activate_chooses_saved_position_or_the_beginning() {
+        let info = target_info("cursor.activate").expect("opening takes a start choice");
+        assert_eq!(info.default, "saved-position");
+        assert!(info.has("saved-position") && info.has("from-start") && !info.has("elsewhere"));
+        assert_eq!(info.name(None), "saved-position");
+        assert_eq!(info.name(Some("bogus")), "saved-position");
+        assert_eq!(info.title(Some("from-start")), "From beginning");
     }
 
     #[test]
