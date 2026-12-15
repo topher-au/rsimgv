@@ -583,6 +583,9 @@ mod imp {
         pub(super) crop_editor: RefCell<Option<CropEditor>>,
         /// What the framing was before the crop editor changed it, to put it back.
         pub(super) crop_edit: Cell<Option<CropEdit>>,
+        /// The item a crop edit was started on. Applying its crop to any other item would lock the
+        /// wrong video's framing, so finishing against a different item just tears the edit down.
+        pub(super) crop_edit_path: RefCell<Option<Location>>,
         /// Which of a file's settings are kept, and the volume and mute state the video started with, so a change to them
         /// can be told from the level a video merely inherited.
         pub(super) remember: Cell<Remember>,
@@ -1186,8 +1189,15 @@ impl MediaViewer {
     pub fn update_paths(&self, paths: Vec<Location>) {
         let imp = self.imp();
         let len = paths.len();
-        let current = imp.paths.borrow().get(imp.index.get()).cloned();
+        let old_index = imp.index.get();
+        let current = imp.paths.borrow().get(old_index).cloned();
         let found = current.as_ref().and_then(|current| paths.iter().position(|path| path == current));
+        // The shown item is gone (or the list emptied): release it while `imp.paths` and the file
+        // settings still describe it, so its watch session finishes against the old item and its
+        // video stops, instead of the release inside the next load attributing them to a successor.
+        if found.is_none() && current.is_some() {
+            self.release();
+        }
         imp.thumbnail_bar.set_paths(&paths);
         imp.paths.replace(paths);
         // The places of the items have changed, so the pass through them starts over.
@@ -1200,8 +1210,15 @@ impl MediaViewer {
                 self.update_navigation(index, len);
                 self.refresh_status();
             }
-            None if len > 0 => self.load(imp.index.get().min(len - 1)),
-            None => {}
+            None if len > 0 => self.load(old_index.min(len - 1)),
+            None => {
+                // Nothing is shown any more: `release` already cleared the media, so clear the
+                // labels that named the removed item too.
+                imp.index.set(0);
+                imp.filename.set_label("");
+                imp.position.set_label("");
+                self.update_navigation(0, 0);
+            }
         }
     }
 
@@ -1285,6 +1302,7 @@ impl MediaViewer {
         };
         let initial = stream.crop().map(|rect| CropFraction::from_rect(rect, source)).unwrap_or_else(CropFraction::full);
         imp.crop_edit.set(Some(CropEdit { framing: imp.framing.get(), locked: stream.crop_locked(), crop: stream.crop(), zoom: stream.zoom() }));
+        imp.crop_edit_path.replace(self.shown_path());
         stream.set_zoom(Default::default());
         self.pause();
         stream.begin_uncrop_preview();
@@ -1344,8 +1362,15 @@ impl MediaViewer {
     fn finish_crop_edit(&self, crop: Option<CropFraction>) {
         let imp = self.imp();
         let Some(editor) = imp.crop_editor.take() else { return };
+        let edit_path = imp.crop_edit_path.take();
         imp.overlay.remove_overlay(&editor.root);
         let Some(state) = imp.crop_edit.take() else { return };
+        // The item changed under the edit (a load won the race to `release`, or navigation slipped
+        // past the key guard): the editor is already torn down above, and restoring framing or
+        // locking a crop now would land on the wrong video. Just stop here.
+        if edit_path.is_some() && self.shown_path() != edit_path {
+            return;
+        }
         let stream = imp.media.borrow().as_ref().and_then(|media| media.downcast_ref::<crate::mpv::MpvStream>()).cloned();
         let Some(stream) = stream else { return };
         stream.unlock_crop();
@@ -3430,9 +3455,9 @@ impl MediaViewer {
             return;
         }
         let video = is_video(&path);
-        self.prepare_watch(settings.as_ref());
-        self.refresh_favourite();
         // A video stepped to from another item starts after a short wait, which the next step cancels.
+        // The wait commits nothing yet: the watch session (and the favourite) belong to the item the
+        // timer actually shows, so they are prepared below the delay, not before it.
         if video && imp.delay_video.replace(false) {
             let weak = self.downgrade();
             let source = glib::timeout_add_local_once(std::time::Duration::from_millis(imp.video_start_delay.get()), move || {
@@ -3443,6 +3468,8 @@ impl MediaViewer {
             imp.video_start.replace(Some(source));
             return;
         }
+        self.prepare_watch(settings.as_ref());
+        self.refresh_favourite();
         imp.shown_any.set(true);
         if let Some(source) = source {
             // The output aspect ratio is kept for the video when the settings say to, and the video's own is used otherwise.
@@ -3553,8 +3580,20 @@ impl MediaViewer {
             // where it was left.
             let position = settings.as_ref().filter(|_| imp.remember.get().position).and_then(|settings| settings.get_f64("position"));
             let weak = self.downgrade();
+            // A stream prepared late (after stepping on) must not seek or play: only the stream still
+            // shown for this item, at this index, may act.
+            let expected_stream = media.clone();
+            let expected_path = path.clone();
             media.connect_prepared_notify(move |media| {
                 if !media.is_prepared() {
+                    return;
+                }
+                let Some(viewer) = weak.upgrade() else { return };
+                let imp = viewer.imp();
+                let still_shown = imp.media.borrow().as_ref().is_some_and(|shown| shown == &expected_stream)
+                    && imp.index.get() == index
+                    && imp.paths.borrow().get(index) == Some(&expected_path);
+                if !still_shown {
                     return;
                 }
                 if let Some(position) = position {
@@ -3564,9 +3603,8 @@ impl MediaViewer {
                     }
                 }
                 // A video prepared while the viewer is hidden waits for it to come back rather than playing unseen.
-                let Some(viewer) = weak.upgrade() else { return };
-                if viewer.imp().suspended.get() {
-                    viewer.imp().resume_playing.set(true);
+                if imp.suspended.get() {
+                    imp.resume_playing.set(true);
                 } else {
                     media.play();
                 }
@@ -3595,7 +3633,7 @@ impl MediaViewer {
 
     /// Shows the picture at `path`, the item at `index`, once it is decoded. A picture decoded ahead is shown at once. A
     /// decode that finishes after another item is shown is not shown.
-    fn show_picture(&self, index: usize, path: &Location, placement: Option<Placement>, orientation: Option<Orientation>) {
+    fn show_picture(&self, _index: usize, path: &Location, placement: Option<Placement>, orientation: Option<Orientation>) {
         let imp = self.imp();
         let ahead = {
             let mut prefetched = imp.prefetched.borrow_mut();
@@ -3609,9 +3647,9 @@ impl MediaViewer {
         let weak = self.downgrade();
         let path = path.clone();
         glib::spawn_future_local(async move {
-            let decoded = decode_picture(path, prefer_upscaled).await;
+            let decoded = decode_picture(path.clone(), prefer_upscaled).await;
             let Some(viewer) = weak.upgrade() else { return };
-            if viewer.imp().index.get() != index || viewer.imp().media.borrow().is_some() {
+            if viewer.shown_path().as_ref() != Some(&path) || viewer.imp().media.borrow().is_some() {
                 return;
             }
             match decoded {
@@ -3651,11 +3689,11 @@ impl MediaViewer {
         let Some(path) = imp.paths.borrow().get(index).cloned() else { return };
         let weak = self.downgrade();
         glib::spawn_future_local(async move {
-            let Some((pixels, _)) = decode_picture(path, false).await else { return };
+            let Some((pixels, _)) = decode_picture(path.clone(), false).await else { return };
             let Some(viewer) = weak.upgrade() else { return };
             let imp = viewer.imp();
             // Not shown if the picture has changed, or the comparison was turned off, while it was decoded.
-            if imp.index.get() == index && imp.comparing.get() && imp.upscaled_shown.get() && imp.media.borrow().is_none() {
+            if viewer.shown_path().as_ref() == Some(&path) && imp.comparing.get() && imp.upscaled_shown.get() && imp.media.borrow().is_none() {
                 imp.canvas.set_compare(Some(pixels.texture()));
             }
         });
@@ -3698,6 +3736,9 @@ impl MediaViewer {
 
     /// Clears the shown item: a video is paused and released, and the picture is emptied.
     fn release(&self) {
+        // Leaving the item ends any crop edit on it (cancelled, framing restored) before its stream
+        // is stopped below, so an edit can never outlive the video it was started on.
+        self.finish_crop_edit(None);
         let imp = self.imp();
         if let Some(source) = imp.video_start.take() {
             source.remove();
