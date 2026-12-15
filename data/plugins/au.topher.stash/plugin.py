@@ -305,6 +305,9 @@ def classify(uri):
     grouped = category in GROUPS or category == "Saved Filters"
     if len(parts) == 1 or (grouped and len(parts) == 2 and FOLDER_NAME.search(parts[1])):
         return "dir", parts
+    # A performer, studio, tag, gallery or group folder inside a saved filter of its kind.
+    if category == "Saved Filters" and len(parts) == 3 and FOLDER_NAME.search(parts[2]) and not FILE_NAME.search(parts[2]):
+        return "dir", parts
     found = FILE_NAME.search(parts[-1])
     if found and len(parts) == (3 if grouped else 2):
         return "file", (found[1], found[2])
@@ -389,7 +392,10 @@ class StashFilesystem:
             for saved in self.all_saved_filters():
                 yield {"name": f"{clean(saved.get('name')) or 'Saved filter'} [{saved['id']}]", "is_dir": True}
         elif parts[0] == "Saved Filters":
-            yield from self.filter_items(parts[1])
+            if len(parts) == 3:
+                yield from self.filter_entity_items(parts[1], parts[2])
+            else:
+                yield from self.filter_items(parts[1])
         elif len(parts) == 1:
             operation, field, fields, _ = GROUPS[parts[0]]
             for item in self.pages(operation, field, fields):
@@ -442,6 +448,26 @@ class StashFilesystem:
         elif mode == "GROUPS":
             for item in self.pages("findGroups", "groups", "id name", "group_filter", criteria, find_filter):
                 yield folder_entry("Groups", item)
+
+    def filter_entity_items(self, folder, entity_folder):
+        """The scenes and images of one performer, studio, tag, gallery or group a saved filter found, as
+        browsing into that folder of its kind lists them."""
+        number = FOLDER_NAME.search(folder)[1]
+        saved = {str(item["id"]): item for item in self.all_saved_filters()}.get(str(number))
+        if saved is None:
+            raise FileNotFoundError(folder)
+        mode = str(saved.get("mode") or "").upper()
+        filter_names = {"PERFORMERS": "performers", "STUDIOS": "studios", "TAGS": "tags",
+                        "GALLERIES": "galleries", "GROUPS": "groups"}
+        if mode not in filter_names:
+            return
+        criterion = {"value": [FOLDER_NAME.search(entity_folder)[1]], "modifier": "INCLUDES"}
+        if mode in ("STUDIOS", "TAGS"):
+            criterion["depth"] = 0
+        criteria = {filter_names[mode]: criterion}
+        if mode != "GALLERIES":
+            yield from self.media("s", criteria)
+        yield from self.media("i", criteria)
 
     def entry(self, kind, number, any_age=False):
         """What Stash says of a file. With ``any_age``, whatever it said before will do, however long ago."""
