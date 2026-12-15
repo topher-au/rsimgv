@@ -1478,6 +1478,11 @@ impl MediaViewer {
         self.emit_by_name::<()>("favourite-changed", &[]);
     }
 
+    /// Fills the status bar again for the item shown, as what it shows of it — its tags among them — changed.
+    pub fn refresh_item_status(&self) {
+        self.refresh_status();
+    }
+
     /// Shows on the favourite button whether the item shown is a favourite.
     pub fn refresh_favourite(&self) {
         let favourite = self.shown_path().is_some_and(|path| is_favourite(&path));

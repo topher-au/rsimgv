@@ -2476,6 +2476,18 @@ impl BrowseView {
         self.refresh_items();
     }
 
+    /// Gives the item at `location`, if shown, these tags, as they were changed elsewhere.
+    pub fn set_entry_tags(&self, location: &Location, tags: Vec<String>) {
+        let Some(model) = self.imp().grid.model() else { return };
+        for position in 0..model.n_items() {
+            if let Some(entry) = model.item(position).and_downcast::<FileEntry>() {
+                if entry.location() == location {
+                    entry.set_tags(tags.clone());
+                }
+            }
+        }
+    }
+
     /// Shows again which of the items are favourites, as one has changed.
     pub fn refresh_favourites(&self) {
         for cell in self.imp().grid.shown_cells() {

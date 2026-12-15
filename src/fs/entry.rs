@@ -1,6 +1,6 @@
 //! A file or folder shown in the browse view.
 
-use std::cell::OnceCell;
+use std::cell::{OnceCell, RefCell};
 
 use gtk::{gio, glib};
 use gtk::glib::subclass::prelude::*;
@@ -16,8 +16,9 @@ mod imp {
         pub(super) info: OnceCell<gio::FileInfo>,
         /// The display name, kept so that sorting compares names without making a copy of each one.
         pub(super) name: OnceCell<String>,
-        /// The tags another system knows the file by, as its metadata gave them.
-        pub(super) tags: OnceCell<Vec<String>>,
+        /// The tags another system knows the file by, as its metadata gave them. Kept mutable, as tags can be
+        /// changed while the entry is shown.
+        pub(super) tags: RefCell<Vec<String>>,
     }
 
     #[glib::object_subclass]
@@ -39,7 +40,7 @@ impl FileEntry {
         let entry: Self = glib::Object::new();
         let info = file_info(metadata);
         let _ = entry.imp().name.set(info.display_name().to_string());
-        let _ = entry.imp().tags.set(metadata.tags.clone());
+        *entry.imp().tags.borrow_mut() = metadata.tags.clone();
         let _ = entry.imp().location.set(location);
         let _ = entry.imp().info.set(info);
         entry
@@ -63,8 +64,13 @@ impl FileEntry {
     }
 
     /// The tags another system knows the file by, such as a Stash scene's. Empty where none are known.
-    pub fn tags(&self) -> &[String] {
-        self.imp().tags.get().map_or(&[], Vec::as_slice)
+    pub fn tags(&self) -> Vec<String> {
+        self.imp().tags.borrow().clone()
+    }
+
+    /// Gives the entry these tags, as they were changed elsewhere.
+    pub fn set_tags(&self, tags: Vec<String>) {
+        *self.imp().tags.borrow_mut() = tags;
     }
 
     pub fn is_dir(&self) -> bool {

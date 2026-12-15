@@ -33,6 +33,7 @@ mod navigation_bar;
 mod preferences;
 mod properties;
 mod rotated_label;
+mod tag_editor;
 mod tight_layout;
 mod window;
 
