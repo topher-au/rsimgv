@@ -30,6 +30,7 @@ use super::keybinds_overlay::KeybindsOverlay;
 use super::playlist_panel::{stamp, PlaylistPanel, SortColumn};
 use crate::media::zoom::ZOOM_STEP;
 use crate::media::orientation::Orientation;
+use crate::fs::caches::{self, Cache};
 use crate::fs::metadata::MediaInfo;
 use crate::vfs::{self, Location};
 
@@ -1537,6 +1538,11 @@ impl Window {
             "playlist.save" => self.choose_playlist_to_save(),
             "playlist.clear" => self.confirm_clear_playlist(),
             "playlist.shuffle" => self.toggle_playlist_shuffle(),
+            "cache.clear-thumbnails" => self.confirm_clear_cache(Cache::Thumbnails, None),
+            "cache.clear-frames" => self.confirm_clear_cache(Cache::Frames, None),
+            "cache.clear-durations" => self.confirm_clear_cache(Cache::Durations, None),
+            "cache.clear-copies" => self.confirm_clear_cache(Cache::Copies, None),
+            "cache.clear-all" => self.confirm_clear_cache(Cache::All, None),
             "playlist.move" => {
                 let moved = match target {
                     "down" => "move-down",
@@ -2818,6 +2824,106 @@ impl Window {
             }
         });
         adw::prelude::AdwDialogExt::present(&dialog, Some(self));
+    }
+
+    /// Asks whether to clear `cache`, once it is measured, and clears it: its files on disk and, for thumbnails
+    /// and frames, what is kept in memory. `done`, if given, is called on the main loop once the clear is over.
+    pub fn confirm_clear_cache(&self, cache: Cache, done: Option<Rc<dyn Fn()>>) {
+        let weak = self.downgrade();
+        caches::measure_async(cache, move |(files, bytes)| {
+                let Some(window) = weak.upgrade() else { return };
+                if files == 0 {
+                    window.notify(&format!("The {} cache is already empty", cache.label()));
+                    if let Some(done) = done {
+                        done();
+                    }
+                    return;
+                }
+                let (title, made_again) = match cache {
+                    Cache::Thumbnails => ("Clear the thumbnail cache?", "Thumbnails are made again when next shown."),
+                    Cache::Frames => ("Clear the video frame cache?", "Frames are made again when next wanted."),
+                    Cache::Durations => ("Clear the duration cache?", "How long a video is is worked out again when its frames are next wanted."),
+                    Cache::Copies => ("Clear the file copy cache?", "Copies are made again when next needed."),
+                    Cache::All => ("Clear all caches?", "Everything is made or copied again when next wanted."),
+                };
+                let dialog = adw::AlertDialog::new(
+                    Some(title),
+                    Some(&format!(
+                        "{} in {} will be deleted, on disk and in memory. Your pictures and videos are not touched. {}",
+                        glib::format_size(bytes),
+                        caches::files_text(files),
+                        made_again
+                    )),
+                );
+                adw::prelude::AlertDialogExt::add_response(&dialog, "cancel", "Cancel");
+                adw::prelude::AlertDialogExt::add_response(&dialog, "clear", "Clear");
+                adw::prelude::AlertDialogExt::set_response_appearance(&dialog, "clear", adw::ResponseAppearance::Destructive);
+                adw::prelude::AlertDialogExt::set_default_response(&dialog, Some("cancel"));
+                adw::prelude::AlertDialogExt::set_close_response(&dialog, "cancel");
+                let weak = window.downgrade();
+                adw::prelude::AlertDialogExt::connect_response(&dialog, None, move |_, response| {
+                    if response != "clear" {
+                        return;
+                    }
+                    if let Some(window) = weak.upgrade() {
+                        window.clear_cache(cache, done.clone());
+                    }
+                });
+                adw::prelude::AdwDialogExt::present(&dialog, Some(&window));
+        });
+    }
+
+    /// Clears `cache`: what is kept of it in memory is let go now, and its files on disk are deleted on a worker
+    /// thread, so a large cache does not hold up the window. Says what was cleared, and shows thumbnails again.
+    fn clear_cache(&self, cache: Cache, done: Option<Rc<dyn Fn()>>) {
+        let thumbnails = crate::fs::thumbnail::Thumbnails::shared();
+        match cache {
+            Cache::Thumbnails | Cache::All => thumbnails.clear_memory_stills(),
+            _ => {}
+        }
+        match cache {
+            Cache::Frames | Cache::All => thumbnails.clear_memory_frames(),
+            _ => {}
+        }
+        let weak = self.downgrade();
+        caches::clear_async(cache, move |cleared| {
+                if let Some(window) = weak.upgrade() {
+                    let mut text = format!(
+                        "Cleared {}: {} in {}",
+                        cache.label(),
+                        glib::format_size(cleared.bytes),
+                        caches::files_text(cleared.files)
+                    );
+                    if cleared.failed > 0 {
+                        text.push_str(&format!(", {} could not be deleted", cleared.failed));
+                        window.show_notification(&text, "error", 8.0);
+                    } else {
+                        window.notify(&text);
+                    }
+                    window.refresh_after_cache_clear(cache);
+                }
+                if let Some(done) = done {
+                    done();
+                }
+        });
+    }
+
+    /// Shows thumbnails again in every window, as a clear took the ones they showed from the caches.
+    fn refresh_after_cache_clear(&self, cache: Cache) {
+        if !matches!(cache, Cache::Thumbnails | Cache::Frames | Cache::All) {
+            return;
+        }
+        for window in self.app_windows() {
+            window.imp().viewer.thumbnail_bar().refresh();
+            if let Some(panel) = window.imp().playlist_panel.get() {
+                panel.refresh();
+            }
+            for page in window.imp().tab_view.pages().iter::<adw::TabPage>().flatten() {
+                if let Ok(browse) = page.child().downcast::<BrowseView>() {
+                    browse.refresh_thumbnails();
+                }
+            }
+        }
     }
 
     /// Says `text` over the window. Going through the playlist quickly stacks them, and the notification element's limit

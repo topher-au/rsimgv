@@ -275,7 +275,7 @@ impl ActionInfo {
             return "Thumbnail Bar";
         }
         match self.name.split_once('.').map_or(self.name, |(group, _)| group) {
-            "app" => "Application",
+            "app" | "cache" => "Application",
             "win" => "Window",
             "nav" => "Navigation",
             "cursor" => "Active Context",
@@ -844,6 +844,37 @@ pub const ACTIONS: &[ActionInfo] = &[
         "Shuffle Playlist",
         "media-playlist-shuffle-symbolic",
         "Shuffle the order the playlist plays in, or go back to the order its items were made in. The other order is kept either way.",
+    ),
+    // The caches, cleared after asking. Each makes the thing again when it is next wanted.
+    action(
+        "cache.clear-thumbnails",
+        "Clear Thumbnail Cache",
+        "edit-clear-all-symbolic",
+        "Delete the thumbnails kept on disk and let go of the ones in memory, after asking. They are made again when next shown. Pictures and videos are not touched.",
+    ),
+    action(
+        "cache.clear-frames",
+        "Clear Video Frame Cache",
+        "edit-clear-all-symbolic",
+        "Delete the video frames kept on disk and let go of the ones in memory, after asking. They are made again when next wanted. Pictures and videos are not touched.",
+    ),
+    action(
+        "cache.clear-durations",
+        "Clear Duration Cache",
+        "edit-clear-all-symbolic",
+        "Delete how long each video was found to be, after asking. It is worked out again when its frames are next wanted. Pictures and videos are not touched.",
+    ),
+    action(
+        "cache.clear-copies",
+        "Clear File Copy Cache",
+        "edit-clear-all-symbolic",
+        "Delete the local copies of files that have no path of their own, after asking. They are copied again when next needed. Pictures and videos are not touched.",
+    ),
+    action(
+        "cache.clear-all",
+        "Clear All Caches",
+        "edit-clear-all-symbolic",
+        "Delete every cache kept on disk and let go of the thumbnails and frames in memory, after asking. Everything is made or copied again when next wanted. Pictures and videos are not touched.",
     ),
     // The playlist, while it has the focus.
     action("playlist.move", "Move Playlist Items", "go-up-symbolic", "Move the selected playlist items up or down one place, or to the start or end of the playlist, together and keeping their order.")

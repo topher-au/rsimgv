@@ -487,6 +487,47 @@ impl Thumbnails {
         }
     }
 
+    /// Lets go of every still thumbnail kept in memory, and stops the making of the ones still under way, so
+    /// what is asked for next is made again. What is on screen keeps the texture it already shows.
+    pub fn clear_memory_stills(&self) {
+        self.clear_memory(false);
+    }
+
+    /// Lets go of every sequence of frames kept in memory, and stops the making of the ones still under way.
+    pub fn clear_memory_frames(&self) {
+        self.clear_memory(true);
+    }
+
+    /// Lets go of the in-memory thumbnails of one kind of job, `Job::Frames` when `frames`, and stills
+    /// otherwise: what is queued or being made for them is dropped, so a job finishing now finds nothing
+    /// waiting for it and is not queued again.
+    fn clear_memory(&self, frames: bool) {
+        let matching = |job: &Job| matches!(job, Job::Frames) == frames;
+        for (key, flag) in self.inner.cancels.borrow().iter() {
+            if matching(&key.job) {
+                flag.store(true, Ordering::Relaxed);
+            }
+        }
+        self.inner.waiters.borrow_mut().retain(|key, _| !matching(&key.job));
+        self.inner.queued.borrow_mut().retain(|key, _| !matching(&key.job));
+        self.inner.queue.borrow_mut().retain(|(key, _)| !matching(&key.job));
+        self.inner.queue_low.borrow_mut().retain(|(key, _)| !matching(&key.job));
+        self.inner.failed.borrow_mut().retain(|key| !matching(&key.job));
+        self.inner.holders.borrow_mut().retain(|key, _| !matching(&key.job));
+        self.inner.stamps.borrow_mut().retain(|key, _| !matching(&key.job));
+        self.inner.used.borrow_mut().retain(|(key, _)| !matching(&key.job));
+        let mut textures = self.inner.textures.borrow_mut();
+        let keys: Vec<Key> = textures.keys().filter(|key| matching(&key.job)).cloned().collect();
+        let mut bytes = self.inner.bytes.get();
+        for key in &keys {
+            if let Some(done) = textures.remove(key) {
+                bytes = bytes.saturating_sub(bytes_of(&done));
+            }
+        }
+        drop(textures);
+        self.inner.bytes.set(bytes);
+    }
+
     /// Lets go of the cached thing `key`.
     fn forget(&self, key: &Key) {
         self.inner.stamps.borrow_mut().remove(key);
@@ -1795,6 +1836,17 @@ mod tests {
         assert!(!thumbnails.has_loaded(&Location::local(&path)), "no longer on screen");
         assert_eq!(thumbnails.inner.bytes.get(), 0);
         assert!(thumbnails.inner.holders.borrow().is_empty());
+    }
+
+    #[test]
+    fn clearing_the_memory_lets_go_of_stills_only_when_asked() {
+        let (thumbnails, path, _) = loaded("clear-memory");
+        assert!(thumbnails.has_loaded(&Location::local(&path)));
+        thumbnails.clear_memory_frames();
+        assert!(thumbnails.has_loaded(&Location::local(&path)), "clearing frames leaves stills");
+        thumbnails.clear_memory_stills();
+        assert!(!thumbnails.has_loaded(&Location::local(&path)), "the still is let go");
+        assert_eq!(thumbnails.inner.bytes.get(), 0);
     }
 
     #[test]

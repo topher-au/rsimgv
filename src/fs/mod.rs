@@ -1,3 +1,4 @@
+pub mod caches;
 pub mod folder_sort;
 mod changes;
 mod entry;

@@ -2468,6 +2468,11 @@ impl BrowseView {
         self.imp().grid.update_selected_classes();
     }
 
+    /// Shows the items' thumbnails again, as the thumbnail cache was cleared and they are to be made again.
+    pub fn refresh_thumbnails(&self) {
+        self.refresh_items();
+    }
+
     /// Shows again which of the items are favourites, as one has changed.
     pub fn refresh_favourites(&self) {
         for cell in self.imp().grid.shown_cells() {

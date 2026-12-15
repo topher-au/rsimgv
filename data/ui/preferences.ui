@@ -2117,6 +2117,41 @@
                         </child>
                         <child>
                           <object class="AdwPreferencesGroup">
+                            <property name="title">Caches</property>
+                            <child>
+                              <object class="AdwActionRow" id="cache_thumbnails_row">
+                                <property name="title">Thumbnails</property>
+                                <property name="subtitle">On disk: …</property>
+                              </object>
+                            </child>
+                            <child>
+                              <object class="AdwActionRow" id="cache_frames_row">
+                                <property name="title">Video frames</property>
+                                <property name="subtitle">On disk: …</property>
+                              </object>
+                            </child>
+                            <child>
+                              <object class="AdwActionRow" id="cache_durations_row">
+                                <property name="title">Video durations</property>
+                                <property name="subtitle">On disk: …</property>
+                              </object>
+                            </child>
+                            <child>
+                              <object class="AdwActionRow" id="cache_copies_row">
+                                <property name="title">File copies</property>
+                                <property name="subtitle">On disk: …</property>
+                              </object>
+                            </child>
+                            <child>
+                              <object class="AdwActionRow" id="cache_all_row">
+                                <property name="title">All caches</property>
+                                <property name="subtitle">On disk: …</property>
+                              </object>
+                            </child>
+                          </object>
+                        </child>
+                        <child>
+                          <object class="AdwPreferencesGroup">
                             <property name="title">Images</property>
                             <child>
                               <object class="AdwSwitchRow" id="image_preloading_row">

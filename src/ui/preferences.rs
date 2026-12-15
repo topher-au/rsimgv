@@ -114,6 +114,16 @@ mod imp {
         #[template_child]
         pub thumbnail_crop_row: TemplateChild<adw::SwitchRow>,
         #[template_child]
+        pub cache_thumbnails_row: TemplateChild<adw::ActionRow>,
+        #[template_child]
+        pub cache_frames_row: TemplateChild<adw::ActionRow>,
+        #[template_child]
+        pub cache_durations_row: TemplateChild<adw::ActionRow>,
+        #[template_child]
+        pub cache_copies_row: TemplateChild<adw::ActionRow>,
+        #[template_child]
+        pub cache_all_row: TemplateChild<adw::ActionRow>,
+        #[template_child]
         pub rating_badges_row: TemplateChild<adw::SwitchRow>,
         #[template_child]
         pub thumbnail_crop_video_row: TemplateChild<adw::SwitchRow>,
@@ -468,6 +478,7 @@ impl PreferencesDialog {
         tighten(imp.section_stack.upcast_ref());
         dialog.bind_scripts(settings);
         dialog.bind_plugins(settings);
+        dialog.bind_caches();
         imp.about_version_row.set_subtitle(env!("CARGO_PKG_VERSION"));
         imp.app_version.set_label(env!("CARGO_PKG_VERSION"));
         let gtk_version = format!("{}.{}.{}", gtk::major_version(), gtk::minor_version(), gtk::micro_version());
@@ -724,6 +735,42 @@ impl PreferencesDialog {
             });
             alert.present(Some(&parent));
         });
+    }
+
+    /// Binds the cache rows on the Performance page: each shows what its cache holds on disk, and its button asks
+    /// the window to clear that cache, after asking. The sizes are worked out off the main thread, as a large
+    /// thumbnail cache takes a moment to count, and again once a clear is over.
+    fn bind_caches(&self) {
+        use crate::fs::caches::Cache;
+        let imp = self.imp();
+        let rows: Vec<(Cache, adw::ActionRow, gtk::Button)> = [
+            (Cache::Thumbnails, (*imp.cache_thumbnails_row).clone()),
+            (Cache::Frames, (*imp.cache_frames_row).clone()),
+            (Cache::Durations, (*imp.cache_durations_row).clone()),
+            (Cache::Copies, (*imp.cache_copies_row).clone()),
+            (Cache::All, (*imp.cache_all_row).clone()),
+        ]
+        .into_iter()
+        .map(|(cache, row)| {
+            let button = gtk::Button::builder().label("Clear").valign(gtk::Align::Center).sensitive(false).build();
+            button.add_css_class("flat");
+            row.add_suffix(&button);
+            (cache, row, button)
+        })
+        .collect();
+        for (cache, _, button) in &rows {
+            let (cache, button) = (*cache, button.clone());
+            let dialog = self.downgrade();
+            let done_rows = rows.clone();
+            button.connect_clicked(move |_| {
+                let Some(dialog) = dialog.upgrade() else { return };
+                let Some(window) = dialog.root().and_downcast::<super::Window>() else { return };
+                let done_rows = done_rows.clone();
+                let done: Rc<dyn Fn()> = Rc::new(move || refresh_cache_sizes(done_rows.clone()));
+                window.confirm_clear_cache(cache, Some(done));
+            });
+        }
+        refresh_cache_sizes(rows);
     }
 
     /// The row for one plugin: its name and status, a switch that enables it, a button that opens the settings it
@@ -1964,6 +2011,22 @@ fn bind_tabs(switcher: &adw::ViewSwitcher, stack: &adw::ViewStack) {
         let Ok(child) = page.child().downcast::<adw::PreferencesPage>() else { continue };
         page.set_title(Some(&child.title()));
         page.set_icon_name(child.icon_name().as_deref());
+    }
+}
+
+/// Shows what each of `rows`' caches holds on disk, worked out on worker threads: its subtitle is the space it
+/// takes in how many files, and its button is sensitive only while it holds anything.
+fn refresh_cache_sizes(rows: Vec<(crate::fs::caches::Cache, adw::ActionRow, gtk::Button)>) {
+    for (cache, row, button) in rows {
+        crate::fs::caches::measure_async(cache, move |(files, bytes)| {
+            let subtitle = if files == 0 {
+                "On disk: nothing".to_owned()
+            } else {
+                format!("On disk: {} in {}", glib::format_size(bytes), crate::fs::caches::files_text(files))
+            };
+            row.set_subtitle(&subtitle);
+            button.set_sensitive(files > 0);
+        });
     }
 }
 
