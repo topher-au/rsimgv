@@ -218,6 +218,7 @@ called on it. It returns an object with these methods. Every `uri` is a string.
 | `tags(uri)` | The file's tags, as a list of strings. Without it, a `tags` list in the file's dictionary is used. Shown in the status bar and the browse tooltip. |
 | `available_tags(uri)` | Every tag the file could be given, as a list of strings, for the tag editor. Without it, only the file's own tags are offered. |
 | `set_tags(uri, tags)` | Gives the file exactly `tags`. With it, the editor is offered, and the `edit_tags` capability is reported. |
+| `enrich(uri)` | What another system knows of a file at any location — a dictionary with `tags`, `rating` (1 to 100), `views` and `watched_seconds` — or `None`. Asked for the item in front of the user, wherever it is: a filesystem marks itself able to enrich by having this method, and is then also asked for available tags and tag changes of files it matched elsewhere. |
 | `local_path(uri)` | A path at which other programs can read the file, or `None`. |
 | `delete(uri)` | Deletes the file. Without it, the app does not offer to. |
 | `set_mode(uri, mode)` | Sets the permission bits. Without it, permissions cannot be changed. |

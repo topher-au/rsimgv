@@ -90,6 +90,12 @@ A scene's and an image's tags are shown in the viewer's status bar and in the br
 untick tags, or name a new one, and Save gives the item exactly those tags on the server, making any tag it does not
 have yet. Only the tags added and taken away are changed on the server.
 
+The same is looked up for a file on this computer that the server also has: when a file is selected or shown, it is
+matched to its scene by oshash, as syncing matches it, and its tags, rating, plays and time watched there fill in
+what rsimgv does not hold — in the tooltip, the status bar, the rating badge and the overlay. rsimgv's own records
+still win where it has any, and nothing is read back into them: the lookup only shows, and **Edit Tags** on such a
+file changes the tags of the scene it matched.
+
 ## Properties
 
 The properties window of a scene or an image shows everything the server knows of it: its details, ratings and play
