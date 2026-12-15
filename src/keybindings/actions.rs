@@ -1077,9 +1077,14 @@ pub fn find(name: &str) -> Option<&'static ActionInfo> {
     REGISTRY.with(|registry| registry.borrow().iter().copied().find(|action| action.name == name))
 }
 
-/// Adds an action contributed by a plugin. The strings are leaked for the process lifetime: actions are few,
-/// and every part of the keybinding and menu code treats catalogue entries as `'static`. A plugin action is bound in its
-/// own scope or globally, or anywhere if its scope is Global.
+/// A token identifying one plugin-contributed catalogue entry, returned when it is registered so a reload
+/// can unregister exactly that entry (the leaked strings stay leaked; names are static per entry).
+pub type PluginActionToken = u64;
+
+/// Adds an action contributed by a plugin and returns its entry token (see `PluginActionToken`). The strings
+/// are leaked for the process lifetime: actions are few, and every part of the keybinding and menu code treats
+/// catalogue entries as `'static`. A plugin action is bound in its own scope or globally, or anywhere if its
+/// scope is Global. Default keys are stored in canonical chord form.
 pub fn register_plugin_action(
     name: &str,
     label: &str,
@@ -1087,7 +1092,7 @@ pub fn register_plugin_action(
     scope: Scope,
     icon: &str,
     defaults: &[String],
-) -> &'static ActionInfo {
+) -> PluginActionToken {
     fn leak(text: &str) -> &'static str {
         Box::leak(text.to_owned().into_boxed_str())
     }
@@ -1095,7 +1100,10 @@ pub fn register_plugin_action(
     let default_keys: &'static [DefaultKey] = Box::leak(
         defaults
             .iter()
-            .map(|chord| DefaultKey { chord: leak(chord), context: None, target: None, value: None })
+            .map(|chord| {
+                let chord = super::chord::canonical(chord).unwrap_or_else(|| chord.to_owned());
+                DefaultKey { chord: leak(&chord), context: None, target: None, value: None }
+            })
             .collect::<Vec<_>>()
             .into_boxed_slice(),
     );
@@ -1120,7 +1128,15 @@ pub fn register_plugin_action(
         value: None,
     }));
     REGISTRY.with(|registry| registry.borrow_mut().push(action));
-    action
+    action as *const ActionInfo as PluginActionToken
+}
+
+/// Removes the plugin catalogue entry `token` names, if it is still registered. Built-in entries cannot be
+/// removed this way: their tokens are never handed out.
+pub fn unregister_plugin_action(token: PluginActionToken) {
+    REGISTRY.with(|registry| {
+        registry.borrow_mut().retain(|action| *action as *const ActionInfo as PluginActionToken != token);
+    });
 }
 
 thread_local! {

@@ -5,7 +5,6 @@
 //! with the interpreter released, which a thread that already holds it passes straight through, so a filesystem may
 //! open a file of its own scheme (an archive inside an archive) from within a call.
 
-use std::cell::RefCell;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -18,6 +17,7 @@ use pyo3::exceptions::{
 use pyo3::prelude::*;
 use pyo3::types::{PyAny, PyBytes, PyDict, PyModule};
 
+#[cfg(test)]
 use super::api;
 use crate::vfs::{
     self, Cancel, Capabilities, Change, ChangeSink, EditableProperty, Enrichment, FileKind, Location, Metadata, PropertyGroup,
@@ -38,21 +38,45 @@ struct Held<'a>(&'a Reentrant);
 
 impl Reentrant {
     fn lock(&self) -> Held<'_> {
+        // The abandon flag is never set, so the lock cannot be abandoned.
+        self.lock_while(&AtomicBool::new(false)).expect("an unconditional lock is never abandoned")
+    }
+
+    /// As `lock`, but a thread that is not the holder abandons (returns `None`) once `abandon` is set, so the
+    /// threads of a retired filesystem stop waiting behind a call that will never finish.
+    fn lock_while(&self, abandon: &AtomicBool) -> Option<Held<'_>> {
         let me = std::thread::current().id();
         let mut holder = self.holder.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         loop {
             match &mut *holder {
                 None => {
+                    if abandon.load(Ordering::SeqCst) {
+                        return None;
+                    }
                     *holder = Some((me, 1));
-                    return Held(self);
+                    return Some(Held(self));
                 }
                 Some((thread, depth)) if *thread == me => {
                     *depth += 1;
-                    return Held(self);
+                    return Some(Held(self));
                 }
-                Some(_) => holder = self.released.wait(holder).unwrap_or_else(|poisoned| poisoned.into_inner()),
+                Some(_) => {
+                    let (guard, timeout) = self
+                        .released
+                        .wait_timeout(holder, std::time::Duration::from_millis(10))
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    holder = guard;
+                    if timeout.timed_out() && abandon.load(Ordering::SeqCst) {
+                        return None;
+                    }
+                }
             }
         }
+    }
+
+    /// Wakes every thread waiting on this lock, so they can notice abandonment.
+    fn wake_all(&self) {
+        self.released.notify_all();
     }
 }
 
@@ -79,15 +103,53 @@ struct Shared {
 }
 
 impl Shared {
-    /// Runs `call` with the interpreter, the filesystem's lock, and the plugin as the one calls to `rsimgv` belong to.
-    fn call<T>(&self, call: impl FnOnce(Python<'_>) -> PyResult<T>) -> Result<T, VfsError> {
+    fn stopped<T>(&self) -> Result<T, VfsError> {
+        Err(VfsError::Unavailable(format!("The plugin {} has been stopped", self.plugin)))
+    }
+
+    /// Runs `call` on `object` as this filesystem's plugin. The filesystem lock is held only briefly — to
+    /// check retirement and clone the provider object — and dropped before the Python call, so a hung plugin
+    /// method holds no lock its other threads wait for (the GIL still serialises Python execution itself).
+    /// A retired filesystem abandons before the lock is even attempted, and while waiting for it.
+    fn call<T>(&self, object: &Py<PyAny>, call: impl FnOnce(&Bound<'_, PyAny>) -> PyResult<T>) -> Result<T, VfsError> {
+        self.call_inner(object, false, call)
+    }
+
+    /// As `call`, but attempts the Python call even when retired: cleanup (unwatch, file close) must be
+    /// issued for a stopped plugin, whose threads would otherwise abandon it unattempted.
+    fn call_forced<T>(&self, object: &Py<PyAny>, call: impl FnOnce(&Bound<'_, PyAny>) -> PyResult<T>) -> Result<T, VfsError> {
+        self.call_inner(object, true, call)
+    }
+
+    fn call_inner<T>(
+        &self,
+        object: &Py<PyAny>,
+        forced: bool,
+        call: impl FnOnce(&Bound<'_, PyAny>) -> PyResult<T>,
+    ) -> Result<T, VfsError> {
+        if !forced && self.retired.load(Ordering::SeqCst) {
+            return self.stopped();
+        }
         Python::attach(|py| {
-            // Waiting for the lock with the interpreter held would stop the thread that holds the lock.
-            let _held = py.detach(|| self.lock.lock());
-            if self.retired.load(Ordering::SeqCst) {
-                return Err(VfsError::Unavailable(format!("The plugin {} has been stopped", self.plugin)));
+            let object = {
+                // Waiting for the lock with the interpreter held would stop the thread that holds it.
+                let held = if forced {
+                    Some(py.detach(|| self.lock.lock()))
+                } else {
+                    py.detach(|| self.lock.lock_while(&self.retired))
+                };
+                let Some(_held) = held else { return self.stopped() };
+                if !forced && self.retired.load(Ordering::SeqCst) {
+                    return self.stopped();
+                }
+                object.clone_ref(py)
+                // `_held` drops here, before any Python code of the plugin runs.
+            };
+            if !forced && self.retired.load(Ordering::SeqCst) {
+                return self.stopped();
             }
-            api::with_context(&self.plugin, self.generation, || call(py)).map_err(|err| vfs_error(py, &err))
+            let ctx = crate::plugins::PluginCtx::new(&self.plugin, self.generation);
+            crate::plugins::run_with_ctx(&ctx, || call(object.bind(py))).map_err(|err| vfs_error(py, &err))
         })
     }
 }
@@ -146,9 +208,11 @@ impl PythonProvider {
         Ok(Self { shared, object, capabilities, has_local_paths, has_enrichment })
     }
 
-    /// Stops all further calls, for a plugin that is being unloaded.
+    /// Stops all further calls, for a plugin that is being unloaded. Returns at once; threads waiting on
+    /// this filesystem are woken so they abandon rather than pile up behind a hung call.
     pub fn retire(&self) {
         self.shared.retired.store(true, Ordering::SeqCst);
+        self.shared.lock.wake_all();
     }
 
     /// Calls a method the filesystem may leave out. `None` if it has none by that name.
@@ -157,13 +221,26 @@ impl PythonProvider {
         method: &str,
         call: impl FnOnce(&Bound<'_, PyAny>) -> PyResult<T>,
     ) -> Result<Option<T>, VfsError> {
-        self.shared.call(|py| {
-            let object = self.object.bind(py);
+        self.shared.call(&self.object, |object| {
             if !object.hasattr(method)? {
                 return Ok(None);
             }
             call(object).map(Some)
         })
+    }
+}
+
+/// The value of an optional provider method whose trait signature can only answer `Option` (`local_path`,
+/// `free_space`, `remote_cover`, a watch): a Python exception is logged with the plugin and method named,
+/// never silently swallowed. Silent `None` is reserved for the genuinely optional answers — the method is
+/// absent, or the plugin itself returned `None` (no cover image, no local path, no free-space figure).
+fn optional_value<T>(plugin: &str, method: &str, result: Result<Option<T>, VfsError>) -> Option<T> {
+    match result {
+        Ok(value) => value,
+        Err(err) => {
+            eprintln!("rsimgv: plugin {plugin}: {method}: {err}");
+            None
+        }
     }
 }
 
@@ -194,7 +271,14 @@ fn metadata(file: &Bound<'_, PyAny>, name: Option<std::ffi::OsString>) -> PyResu
         return Err(PyValueError::new_err(format!("{text:?} cannot be a file's name")));
     }
     let is_symlink = field::<bool>(file, "is_symlink")?.unwrap_or(false);
-    let kind = if field::<bool>(file, "is_dir")?.unwrap_or(false) { FileKind::Directory } else { FileKind::File };
+    // A symlink is a symlink whatever it points at, directory included.
+    let kind = if is_symlink {
+        FileKind::Symlink
+    } else if field::<bool>(file, "is_dir")?.unwrap_or(false) {
+        FileKind::Directory
+    } else {
+        FileKind::File
+    };
     // Times may be given as whole or fractional seconds.
     let time = |key: &str| field::<f64>(file, key).map(|time| time.map(|seconds| seconds as i64));
     Ok(Metadata {
@@ -242,8 +326,8 @@ impl Provider for PythonProvider {
     fn list(&self, dir: &Location, cancel: &Cancel, batch: &mut dyn FnMut(Vec<Metadata>)) -> Result<(), VfsError> {
         use gtk::gio::prelude::CancellableExt;
 
-        self.shared.call(|py| {
-            let files = self.object.bind(py).call_method1("list", (dir.uri(),))?;
+        self.shared.call(&self.object, |object| {
+            let files = object.call_method1("list", (dir.uri(),))?;
             let mut pending = Vec::new();
             for file in files.try_iter()? {
                 if cancel.is_cancelled() {
@@ -262,16 +346,16 @@ impl Provider for PythonProvider {
     }
 
     fn stat(&self, location: &Location) -> Result<Metadata, VfsError> {
-        self.shared.call(|py| {
-            let file = self.object.bind(py).call_method1("stat", (location.uri(),))?;
+        self.shared.call(&self.object, |object| {
+            let file = object.call_method1("stat", (location.uri(),))?;
             // A root has no name of its own.
             metadata(&file, Some(location.file_name().unwrap_or_default()))
         })
     }
 
     fn open(&self, location: &Location) -> Result<Box<dyn ReadSeek>, VfsError> {
-        let file = self.shared.call(|py| Ok(self.object.bind(py).call_method1("open", (location.uri(),))?.unbind()))?;
-        Ok(Box::new(PythonFile { shared: self.shared.clone(), file }))
+        let file = self.shared.call(&self.object, |object| Ok(object.call_method1("open", (location.uri(),))?.unbind()))?;
+        Ok(Box::new(PythonFile { shared: self.shared.clone(), file, leftover: Vec::new() }))
     }
 
     fn properties(&self, location: &Location) -> Result<Vec<PropertyGroup>, VfsError> {
@@ -379,16 +463,14 @@ impl Provider for PythonProvider {
         if !self.capabilities.remote_cover {
             return None;
         }
-        self.optional("remote_cover", |object| {
+        let result = self.optional("remote_cover", |object| {
             let image = object.call_method1("remote_cover", (location.uri(),))?;
             if image.is_none() {
                 return Ok(None);
             }
             Ok(Some(image.extract::<Vec<u8>>()?))
-        })
-        .ok()
-        .flatten()
-        .flatten()
+        });
+        optional_value(&self.shared.plugin, "remote_cover", result).flatten()
     }
 
     fn set_remote_cover(&self, location: &Location, image: &[u8]) -> Result<(), VfsError> {
@@ -448,12 +530,10 @@ impl Provider for PythonProvider {
         if !self.has_local_paths {
             return None;
         }
-        self.optional("local_path", |object| {
+        let result = self.optional("local_path", |object| {
             object.call_method1("local_path", (location.uri(),))?.extract::<Option<PathBuf>>()
-        })
-        .ok()
-        .flatten()
-        .flatten()
+        });
+        optional_value(&self.shared.plugin, "local_path", result).flatten()
     }
 
     fn delete(&self, location: &Location) -> Result<(), VfsError> {
@@ -467,22 +547,23 @@ impl Provider for PythonProvider {
     }
 
     fn free_space(&self, location: &Location) -> Option<u64> {
-        self.optional("free_space", |object| {
+        let result = self.optional("free_space", |object| {
             object.call_method1("free_space", (location.uri(),))?.extract::<Option<u64>>()
-        })
-        .ok()
-        .flatten()
-        .flatten()
+        });
+        optional_value(&self.shared.plugin, "free_space", result).flatten()
     }
 
     fn watch(&self, dir: &Location, sink: ChangeSink) -> Option<WatchGuard> {
         if !self.capabilities.watch {
             return None;
         }
-        self.shared.call(|py| self.object.bind(py).call_method1("watch", (dir.uri(),)).map(|_| ())).ok()?;
+        if let Err(err) = self.shared.call(&self.object, |object| object.call_method1("watch", (dir.uri(),)).map(|_| ())) {
+            eprintln!("rsimgv: plugin {}: watch {}: {err}", self.shared.plugin, dir.uri());
+            return None;
+        }
         static WATCHES: AtomicU64 = AtomicU64::new(0);
         let id = WATCHES.fetch_add(1, Ordering::Relaxed);
-        SINKS.with(|sinks| sinks.borrow_mut().push((id, dir.clone(), sink)));
+        register_sink(id, dir.clone(), sink);
         let (shared, object, dir) = (self.shared.clone(), Python::attach(|py| self.object.clone_ref(py)), dir.clone());
         Some(Box::new(Watching { id, shared, object, dir }))
     }
@@ -498,10 +579,10 @@ struct Watching {
 
 impl Drop for Watching {
     fn drop(&mut self) {
-        SINKS.with(|sinks| sinks.borrow_mut().retain(|(id, _, _)| *id != self.id));
-        // A stopped plugin has nothing left to be told.
-        let _ = self.shared.call(|py| {
-            let object = self.object.bind(py);
+        unregister_sink(self.id);
+        // Always attempt the unwatch, even for a retired plugin (whose ordinary calls now abandon): the
+        // plugin must be told to stop reporting, or its watcher leaks past unload.
+        let _ = self.shared.call_forced(&self.object, |object| {
             if object.hasattr("unwatch")? {
                 object.call_method1("unwatch", (self.dir.uri(),))?;
             }
@@ -510,35 +591,140 @@ impl Drop for Watching {
     }
 }
 
-thread_local! {
-    /// Where the changes of each watched folder are reported, on the main thread.
-    static SINKS: RefCell<Vec<(u64, Location, ChangeSink)>> = const { RefCell::new(Vec::new()) };
+/// A change sink held process-wide. Sinks are only ever *called* on the main thread (`deliver_changes`),
+/// which is what the `ChangeSink` contract already promises them; the wrapper therefore only bridges the
+/// `Rc` across threads for registration from any thread, never for concurrent calls.
+struct SinkCell(ChangeSink);
+
+unsafe impl Send for SinkCell {}
+unsafe impl Sync for SinkCell {}
+
+struct SinkEntry {
+    id: u64,
+    dir: Location,
+    sink: SinkCell,
 }
 
-/// Changes plugins have reported from any thread, waiting for the main thread.
-static NOTIFIED: Mutex<Vec<Change>> = Mutex::new(Vec::new());
+/// Where the changes of each watched folder are reported. Process-wide, so a watch created from a worker
+/// thread receives changes on the main thread like any other.
+static SINKS: std::sync::LazyLock<Mutex<Vec<SinkEntry>>> = std::sync::LazyLock::new(|| Mutex::new(Vec::new()));
 
-/// Gives the changes plugins have reported to the watches they concern. For the main thread.
+fn register_sink(id: u64, dir: Location, sink: ChangeSink) {
+    SINKS.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).push(SinkEntry { id, dir, sink: SinkCell(sink) });
+}
+
+fn unregister_sink(id: u64) {
+    SINKS.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).retain(|entry| entry.id != id);
+}
+
+/// Every sink `change` concerns — the folder itself and its parent — each distinct sink once, however many
+/// watches registered it.
+fn matching_sinks(change: &Change) -> Vec<ChangeSink> {
+    let subject = match change {
+        Change::Added(location) | Change::Changed(location) | Change::Removed(location) => location,
+        Change::Unmounted(location) => location,
+        Change::Moved { from, .. } => from,
+    };
+    let folder = subject.parent();
+    let sinks = SINKS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let matched: Vec<ChangeSink> = sinks
+        .iter()
+        .filter(|entry| entry.dir == *subject || Some(&entry.dir) == folder.as_ref())
+        .map(|entry| entry.sink.0.clone())
+        .collect();
+    dedupe_sinks(matched)
+}
+
+fn dedupe_sinks(sinks: Vec<ChangeSink>) -> Vec<ChangeSink> {
+    let mut seen: Vec<*const ()> = Vec::new();
+    let mut kept = Vec::new();
+    for sink in sinks {
+        let identity = std::rc::Rc::as_ptr(&sink) as *const ();
+        if !seen.contains(&identity) {
+            seen.push(identity);
+            kept.push(sink);
+        }
+    }
+    kept
+}
+
+/// The bound on queued change reports, and how many one idle tick delivers.
+const NOTIFY_CAPACITY: usize = 10_000;
+const DELIVER_BUDGET: usize = 512;
+
+fn change_key(change: &Change) -> (u8, String, String) {
+    match change {
+        Change::Added(location) => (0, location.uri().to_owned(), String::new()),
+        Change::Changed(location) => (1, location.uri().to_owned(), String::new()),
+        Change::Removed(location) => (2, location.uri().to_owned(), String::new()),
+        Change::Unmounted(location) => (3, location.uri().to_owned(), String::new()),
+        Change::Moved { from, to } => (4, from.uri().to_owned(), to.uri().to_owned()),
+    }
+}
+
+/// Changes plugins have reported from any thread, waiting for the main thread: bounded, with an identical
+/// report for a path coalesced while one is already queued, and drained a budget at a time so a chatty
+/// plugin reprograms no freeze into the GTK thread (later ticks take the rest).
+#[derive(Default)]
+struct NotifyQueue {
+    queue: std::collections::VecDeque<Change>,
+    present: std::collections::HashSet<(u8, String, String)>,
+    dropped: u64,
+}
+
+impl NotifyQueue {
+    /// Queues `change`; `false` if an identical report is already queued (coalesced) or the queue is full
+    /// (dropped and counted, never grown without bound).
+    fn push(&mut self, change: Change) -> bool {
+        self.push_capped(change, NOTIFY_CAPACITY)
+    }
+
+    fn push_capped(&mut self, change: Change, capacity: usize) -> bool {
+        let key = change_key(&change);
+        if self.present.contains(&key) {
+            return false;
+        }
+        if self.queue.len() >= capacity {
+            self.dropped += 1;
+            return false;
+        }
+        self.present.insert(key);
+        self.queue.push_back(change);
+        true
+    }
+
+    fn drain_budget(&mut self, budget: usize) -> Vec<Change> {
+        let mut batch = Vec::new();
+        while batch.len() < budget {
+            match self.queue.pop_front() {
+                Some(change) => {
+                    self.present.remove(&change_key(&change));
+                    batch.push(change);
+                }
+                None => break,
+            }
+        }
+        batch
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.queue.len()
+    }
+}
+
+static NOTIFIED: std::sync::LazyLock<Mutex<NotifyQueue>> = std::sync::LazyLock::new(|| Mutex::new(NotifyQueue::default()));
+
+/// Gives the changes plugins have reported to every watch they concern. For the main thread. Drains at most
+/// a budget per call (one 50 ms pump tick); the rest wait for the next tick.
 pub fn deliver_changes() {
-    let changes = std::mem::take(&mut *NOTIFIED.lock().unwrap_or_else(|poisoned| poisoned.into_inner()));
+    let changes = {
+        let mut queue = NOTIFIED.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        queue.drain_budget(DELIVER_BUDGET)
+    };
     for change in changes {
-        let subject = match &change {
-            Change::Added(location) | Change::Changed(location) | Change::Removed(location) => location,
-            Change::Unmounted(location) => location,
-            Change::Moved { from, .. } => from,
-        };
-        let folder = subject.parent();
-        let sinks: Vec<ChangeSink> = SINKS.with(|sinks| {
-            sinks
-                .borrow()
-                .iter()
-                .filter(|(_, dir, _)| dir == subject || Some(dir) == folder.as_ref())
-                .map(|(_, _, sink)| sink.clone())
-                .collect()
-        });
-        // Every watch reports to the same queue, so one report of a change is enough.
-        if let Some(sink) = sinks.first() {
-            sink(change);
+        for sink in matching_sinks(&change) {
+            sink(change.clone());
         }
     }
 }
@@ -547,20 +733,39 @@ pub fn deliver_changes() {
 struct PythonFile {
     shared: Arc<Shared>,
     file: Py<PyAny>,
+    /// Bytes a plugin returned beyond what a read asked for, served on the next reads: an over-read is
+    /// never silently dropped (and is discarded by a seek, which moves away from it).
+    leftover: Vec<u8>,
+}
+
+/// Copies as much of `leftover` followed by `data` into `buffer` as fits, keeping the excess buffered for
+/// the next read. Returns the count copied.
+fn serve_bytes(leftover: &mut Vec<u8>, data: Vec<u8>, buffer: &mut [u8]) -> usize {
+    let mut combined = std::mem::take(leftover);
+    combined.extend_from_slice(&data);
+    let count = combined.len().min(buffer.len());
+    buffer[..count].copy_from_slice(&combined[..count]);
+    *leftover = combined[count..].to_vec();
+    count
 }
 
 impl Read for PythonFile {
     fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
-        self.shared
-            .call(|py| {
-                let data = self.file.bind(py).call_method1("read", (buffer.len(),))?;
+        if buffer.is_empty() {
+            return Ok(0);
+        }
+        if !self.leftover.is_empty() {
+            return Ok(serve_bytes(&mut self.leftover, Vec::new(), buffer));
+        }
+        let data = self
+            .shared
+            .call(&self.file, |file| {
+                let data = file.call_method1("read", (buffer.len(),))?;
                 let data = data.cast::<PyBytes>().map_err(|_| PyValueError::new_err("read must return bytes"))?;
-                let data = data.as_bytes();
-                let count = data.len().min(buffer.len());
-                buffer[..count].copy_from_slice(&data[..count]);
-                Ok(count)
+                Ok(data.as_bytes().to_vec())
             })
-            .map_err(std::io::Error::other)
+            .map_err(std::io::Error::other)?;
+        Ok(serve_bytes(&mut self.leftover, data, buffer))
     }
 }
 
@@ -571,9 +776,9 @@ impl Seek for PythonFile {
             SeekFrom::Current(offset) => (offset, 1),
             SeekFrom::End(offset) => (offset, 2),
         };
+        self.leftover.clear();
         self.shared
-            .call(|py| {
-                let file = self.file.bind(py);
+            .call(&self.file, |file| {
                 file.call_method1("seek", (offset, whence))?;
                 file.call_method0("tell")?.extract::<u64>()
             })
@@ -583,14 +788,45 @@ impl Seek for PythonFile {
 
 impl Drop for PythonFile {
     fn drop(&mut self) {
-        let _ = self.shared.call(|py| {
-            let file = self.file.bind(py);
+        // Attempted even when retired: a stopped plugin's files must still be closed.
+        let _ = self.shared.call_forced(&self.file, |file| {
             if file.hasattr("close")? {
                 file.call_method0("close")?;
             }
             Ok(())
         });
     }
+}
+
+/// The most one `VfsFile.read` call materialises, whether asked for by size or as the rest of the file.
+const READ_ALL_CAP: usize = 32 * 1024 * 1024;
+
+/// Reads up to `limit` bytes from `reader` in chunks. With `refuse_excess`, a file longer than the limit is
+/// an explicit error instead of a silent truncation.
+fn read_limited<R: Read>(reader: &mut R, limit: usize, refuse_excess: bool) -> std::io::Result<Vec<u8>> {
+    let mut data = Vec::new();
+    let mut chunk = [0u8; 64 * 1024];
+    loop {
+        if data.len() >= limit {
+            if refuse_excess {
+                let mut probe = [0u8; 1];
+                if reader.read(&mut probe)? > 0 {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        format!("the file is larger than {limit} bytes; read it in parts with an explicit size"),
+                    ));
+                }
+            }
+            break;
+        }
+        let want = (limit - data.len()).min(chunk.len());
+        let got = reader.read(&mut chunk[..want])?;
+        if got == 0 {
+            break;
+        }
+        data.extend_from_slice(&chunk[..got]);
+    }
+    Ok(data)
 }
 
 /// A file of any location, as `rsimgv.vfs.open` gives it to a plugin.
@@ -618,16 +854,22 @@ impl VfsFile {
 
 #[pymethods]
 impl VfsFile {
-    /// Reads `size` bytes, or fewer at the end. A negative size or `None` reads the rest.
+    /// Reads `size` bytes, or fewer at the end. A negative size or `None` reads the rest, in chunks and up
+    /// to `READ_ALL_CAP` bytes: beyond that the read is refused explicitly rather than materialising a
+    /// whole huge file in memory at once — pass a size and read in parts.
     #[pyo3(signature = (size=None))]
     fn read<'py>(&self, py: Python<'py>, size: Option<i64>) -> PyResult<Bound<'py, PyBytes>> {
-        let data = self.with(py, move |file| {
-            let mut data = Vec::new();
-            match size.and_then(|size| u64::try_from(size).ok()) {
-                Some(size) => file.take(size).read_to_end(&mut data)?,
-                None => file.read_to_end(&mut data)?,
-            };
-            Ok(data)
+        let data = self.with(py, move |file| match size.and_then(|size| u64::try_from(size).ok()) {
+            Some(size) => {
+                if size > READ_ALL_CAP as u64 {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        format!("asked to read {size} bytes in one call; read in parts of at most {READ_ALL_CAP}"),
+                    ));
+                }
+                read_limited(file, size as usize, false)
+            }
+            None => read_limited(file, READ_ALL_CAP, true),
         })?;
         Ok(PyBytes::new(py, &data))
     }
@@ -737,6 +979,7 @@ fn notify(uri: &str, kind: &str, to: Option<&str>) -> PyResult<()> {
     NOTIFIED.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).push(change);
     Ok(())
 }
+
 
 /// The `rsimgv.vfs` module.
 pub fn module(py: Python<'_>) -> PyResult<Bound<'_, PyModule>> {
@@ -867,5 +1110,78 @@ def write(path):
         assert!(!other.is_finished());
         drop(first);
         other.join().unwrap();
+    }
+
+    #[test]
+    fn a_symlink_to_a_directory_is_a_symlink() {
+        Python::attach(|py| {
+            let file = PyDict::new(py);
+            file.set_item("name", "link").unwrap();
+            file.set_item("is_dir", true).unwrap();
+            file.set_item("is_symlink", true).unwrap();
+            let any = file.into_any();
+            let described = metadata(&any, None).unwrap();
+            assert_eq!(described.kind, FileKind::Symlink);
+            assert!(described.is_symlink);
+        });
+    }
+
+    #[test]
+    fn duplicate_sinks_are_delivered_once() {
+        use std::cell::Cell;
+        use std::rc::Rc;
+        let calls = Rc::new(Cell::new(0usize));
+        let sink: ChangeSink = {
+            let calls = calls.clone();
+            Rc::new(move |_| calls.set(calls.get() + 1))
+        };
+        let other: ChangeSink = Rc::new(|_| {});
+        let deduped = dedupe_sinks(vec![sink.clone(), sink.clone(), other]);
+        assert_eq!(deduped.len(), 2);
+        for sink in &deduped {
+            sink(Change::Added(Location::local("/a")));
+        }
+        assert_eq!(calls.get(), 1);
+    }
+
+    #[test]
+    fn the_notify_queue_coalesces_bounds_and_drains_in_order() {
+        let mut queue = NotifyQueue::default();
+        let at = |name: &str| Change::Changed(Location::local(name));
+        assert!(queue.push_capped(at("/a"), 3));
+        assert!(!queue.push_capped(at("/a"), 3), "an identical queued report coalesces");
+        assert!(queue.push_capped(at("/b"), 3));
+        assert!(queue.push_capped(at("/c"), 3));
+        assert!(!queue.push_capped(at("/d"), 3), "beyond the bound reports drop");
+        assert_eq!(queue.dropped, 1);
+        assert_eq!(queue.len(), 3);
+        // A budget drains the oldest first; a delivered path may be reported again.
+        assert_eq!(queue.drain_budget(2), vec![at("/a"), at("/b")]);
+        assert!(queue.push_capped(at("/a"), 3));
+        assert_eq!(queue.drain_budget(10), vec![at("/c"), at("/a")]);
+        assert!(queue.drain_budget(1).is_empty());
+    }
+
+    #[test]
+    fn a_plugin_over_read_is_served_on_the_next_reads() {
+        let mut leftover = Vec::new();
+        let mut first = [0u8; 3];
+        assert_eq!(serve_bytes(&mut leftover, b"hello".to_vec(), &mut first), 3);
+        assert_eq!(&first, b"hel");
+        let mut rest = [0u8; 8];
+        assert_eq!(serve_bytes(&mut leftover, Vec::new(), &mut rest), 2);
+        assert_eq!(&rest[..2], b"lo");
+        assert!(leftover.is_empty());
+    }
+
+    #[test]
+    fn reading_the_rest_refuses_files_past_the_cap() {
+        let mut short = std::io::Cursor::new(b"abc".to_vec());
+        assert_eq!(read_limited(&mut short, 2, false).unwrap(), b"ab");
+        let mut whole = std::io::Cursor::new(b"abc".to_vec());
+        assert_eq!(read_limited(&mut whole, 8, true).unwrap(), b"abc");
+        let mut big = std::io::Cursor::new(vec![7u8; 64]);
+        let err = read_limited(&mut big, 8, true).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
     }
 }

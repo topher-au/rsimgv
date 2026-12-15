@@ -173,13 +173,13 @@ impl Manifest {
     pub fn load(path: &Path, dir: &Path) -> Result<Self, String> {
         let text = std::fs::read_to_string(path)
             .map_err(|err| format!("cannot read {}: {err}", path.display()))?;
-        let manifest: Self = serde_yaml_ng::from_str(&text)
+        let mut manifest: Self = serde_yaml_ng::from_str(&text)
             .map_err(|err| format!("{} is not valid: {err}", path.display()))?;
         manifest.validate(dir)?;
         Ok(manifest)
     }
 
-    pub fn validate(&self, dir: &Path) -> Result<(), String> {
+    pub fn validate(&mut self, dir: &Path) -> Result<(), String> {
         if self.api != API_VERSION {
             return Err(format!("plugin API {} is not supported (this build expects {API_VERSION})", self.api));
         }
@@ -192,9 +192,13 @@ impl Manifest {
         if self.name.trim().is_empty() {
             return Err("the plugin has no name".to_owned());
         }
-        for action in &self.contributes.actions {
+        let mut action_ids = std::collections::HashSet::new();
+        for action in &mut self.contributes.actions {
             if !valid_id(&action.id) {
                 return Err(format!("the action id {:?} is not valid", action.id));
+            }
+            if !action_ids.insert(action.id.clone()) {
+                return Err(format!("the action id {:?} is repeated", action.id));
             }
             if action.label.trim().is_empty() {
                 return Err(format!("the action {:?} has no label", action.id));
@@ -202,6 +206,18 @@ impl Manifest {
             if crate::keybindings::actions::Scope::from_id(&action.scope).is_none() {
                 return Err(format!("the action {:?} names an unknown scope {:?}", action.id, action.scope));
             }
+            // Default keys are stored in the canonical chord form the binding table consumes
+            // (`Ctrl+P`-style spellings resolve to `ctrl+p`); an unparseable chord is refused.
+            let mut canonical_keys = Vec::new();
+            for chord in &action.default_keys {
+                let Some(chord) = crate::keybindings::chord::canonical(chord) else {
+                    return Err(format!("the action {:?} has an invalid default key {:?}", action.id, chord));
+                };
+                if !canonical_keys.contains(&chord) {
+                    canonical_keys.push(chord);
+                }
+            }
+            action.default_keys = canonical_keys;
         }
         for menu in &self.contributes.menus {
             if !matches!(menu.menu.as_str(), "main" | "item-context") {
@@ -259,10 +275,18 @@ impl Manifest {
         self.validate_filesystems()?;
         match self.runtime {
             Runtime::Python => {
-                let entry = self.entry.as_deref().ok_or_else(|| "a Python plugin needs an entry file".to_owned())?;
-                let path = dir.join(entry);
+                let entry = self.entry.clone().ok_or_else(|| "a Python plugin needs an entry file".to_owned())?;
+                let normalized = canonical_entry(&entry)?;
+                self.entry = Some(normalized.to_string_lossy().into_owned());
+                let path = dir.join(&normalized);
                 if !path.is_file() {
                     return Err(format!("the entry file {} does not exist", path.display()));
+                }
+                // A symlinked entry must not lead outside the plugin directory.
+                if let (Ok(base), Ok(target)) = (dir.canonicalize(), path.canonicalize()) {
+                    if !target.starts_with(&base) {
+                        return Err(format!("the entry file {} is outside the plugin directory", path.display()));
+                    }
                 }
             }
             Runtime::Native => {
@@ -325,6 +349,36 @@ impl Manifest {
     }
 }
 
+/// The entry path with `.` components dropped, refused if it is absolute or climbs out of the plugin
+/// directory (`..`, a root or a prefix). The normalised form is stored back on the manifest.
+fn canonical_entry(entry: &str) -> Result<PathBuf, String> {
+    let path = Path::new(entry);
+    let mut parts = Vec::new();
+    for component in path.components() {
+        match component {
+            std::path::Component::Normal(part) => parts.push(part.to_owned()),
+            std::path::Component::CurDir => {}
+            _ => return Err(format!("the entry file {entry:?} must stay inside the plugin directory")),
+        }
+    }
+    if parts.is_empty() {
+        return Err("a Python plugin needs an entry file".to_owned());
+    }
+    Ok(parts.iter().collect())
+}
+
+/// The schemes `manifest` serves that are already in `taken`, if any: filesystem schemes are unique across
+/// every plugin (and the app's built-ins, which `validate_filesystems` checks), decided by the manager at
+/// discovery and at reload.
+pub(crate) fn scheme_collision<'a>(taken: &std::collections::HashSet<String>, manifest: &'a Manifest) -> Option<&'a str> {
+    manifest
+        .contributes
+        .filesystems
+        .iter()
+        .map(|filesystem| filesystem.scheme.as_str())
+        .find(|scheme| taken.contains(*scheme))
+}
+
 pub(crate) fn valid_id(id: &str) -> bool {
     !id.is_empty()
         && !id.starts_with('-')
@@ -346,8 +400,63 @@ mod tests {
         let text = format!(
             "api: 1\nid: test.files\nname: Files\nruntime: python\nentry: Cargo.toml\ncontributes:\n  filesystems:\n{filesystems}"
         );
-        let manifest: Manifest = serde_yaml_ng::from_str(&text).unwrap();
+        let mut manifest: Manifest = serde_yaml_ng::from_str(&text).unwrap();
         manifest.validate(Path::new(env!("CARGO_MANIFEST_DIR"))).err()
+    }
+
+    fn manifest(text: &str) -> Manifest {
+        serde_yaml_ng::from_str(text).unwrap()
+    }
+
+    #[test]
+    fn duplicate_action_ids_are_rejected() {
+        let mut manifest = manifest(
+            "api: 1\nid: test.actions\nname: Actions\nruntime: python\nentry: Cargo.toml\ncontributes:\n  actions:\n    - id: run\n      label: Run\n    - id: run\n      label: Run again\n",
+        );
+        let error = manifest.validate(Path::new(env!("CARGO_MANIFEST_DIR"))).unwrap_err();
+        assert!(error.contains("repeated"), "{error}");
+    }
+
+    #[test]
+    fn default_keys_are_canonicalised_and_invalid_ones_rejected() {
+        let mut manifest = manifest(
+            "api: 1\nid: test.keys\nname: Keys\nruntime: python\nentry: Cargo.toml\ncontributes:\n  actions:\n    - id: run\n      label: Run\n      default_keys: ['Ctrl+P', 'shift+Ctrl+p', 'hyper+q']\n",
+        );
+        let error = manifest.validate(Path::new(env!("CARGO_MANIFEST_DIR"))).unwrap_err();
+        assert!(error.contains("invalid default key"), "{error}");
+
+        let mut manifest = manifest(
+            "api: 1\nid: test.keys\nname: Keys\nruntime: python\nentry: Cargo.toml\ncontributes:\n  actions:\n    - id: run\n      label: Run\n      default_keys: ['Ctrl+P', 'ctrl+p']\n",
+        );
+        manifest.validate(Path::new(env!("CARGO_MANIFEST_DIR"))).unwrap();
+        assert_eq!(manifest.contributes.actions[0].default_keys, ["ctrl+p"]);
+    }
+
+    #[test]
+    fn an_entry_must_stay_inside_the_plugin_directory() {
+        for entry in ["../outside.py", "/etc/passwd", "sub/../../outside.py", "./../outside.py"] {
+            let mut manifest = manifest(&format!(
+                "api: 1\nid: test.entry\nname: Entry\nruntime: python\nentry: {entry}\n"
+            ));
+            let error = manifest.validate(Path::new(env!("CARGO_MANIFEST_DIR"))).unwrap_err();
+            assert!(error.contains("inside the plugin directory"), "{entry}: {error}");
+        }
+        let mut manifest = manifest("api: 1\nid: test.entry\nname: Entry\nruntime: python\nentry: ./Cargo.toml\n");
+        manifest.validate(Path::new(env!("CARGO_MANIFEST_DIR"))).unwrap();
+        assert_eq!(manifest.entry.as_deref(), Some("Cargo.toml"));
+    }
+
+    #[test]
+    fn filesystem_scheme_collisions_across_plugins_are_found() {
+        let taken: std::collections::HashSet<String> = ["zip2".to_owned(), "other".to_owned()].into_iter().collect();
+        let clashing = manifest(
+            "api: 1\nid: test.files\nname: Files\nruntime: python\nentry: Cargo.toml\ncontributes:\n  filesystems:\n    - scheme: zip2\n      label: Archives\n",
+        );
+        assert_eq!(scheme_collision(&taken, &clashing), Some("zip2"));
+        let fine = manifest(
+            "api: 1\nid: test.files\nname: Files\nruntime: python\nentry: Cargo.toml\ncontributes:\n  filesystems:\n    - scheme: fresh\n      label: Fresh\n",
+        );
+        assert_eq!(scheme_collision(&taken, &fine), None);
     }
 
     #[test]

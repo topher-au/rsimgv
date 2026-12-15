@@ -12,6 +12,10 @@ pub mod python;
 
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
+#[cfg(feature = "python")]
+use std::collections::HashMap;
+#[cfg(feature = "python")]
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::SystemTime;
 
 use gtk::gio;
@@ -29,11 +33,39 @@ use crate::vfs;
 
 pub use manifest::Manifest;
 
+/// Who a plugin callback belongs to: its plugin and the generation of its code that registered it. Captured
+/// where a callback is registered (signal connections, timeouts, idle calls) and installed where it runs, so
+/// `host` calls work from every entry point, and a callback queued by an older generation can be dropped.
+#[derive(Clone, Debug)]
+pub struct PluginCtx {
+    pub id: String,
+    pub generation: u64,
+    /// The sync action in flight for this context, if it is one (`invoke_action_sync`); lets a tokenless
+    /// `rsimgv.action_done` resolve on the GTK thread.
+    pub action_token: Option<u64>,
+}
+
+impl PluginCtx {
+    pub fn new(id: &str, generation: u64) -> Self {
+        Self { id: id.to_owned(), generation, action_token: None }
+    }
+}
+
+/// Runs `f` with `ctx` as the plugin context. The single wrapper every plugin entry point goes through:
+/// `activate`/`deactivate`, panel creation and destruction, action and event invocation, signal, timeout and
+/// idle callbacks, and filesystem calls.
+#[cfg(feature = "python")]
+pub fn run_with_ctx<T>(ctx: &PluginCtx, f: impl FnOnce() -> pyo3::PyResult<T>) -> pyo3::PyResult<T> {
+    python::api::run_with_ctx(ctx, f)
+}
+
 /// The icon the keybinding editor shows for plugin actions.
 const PLUGIN_ICON: &str = "application-x-addon-symbolic";
 
 struct Panel {
     window: glib::WeakRef<Window>,
+    /// This panel's entry in the manager's live-panels set.
+    key: PanelKey,
     panel_id: String,
     instance_id: u64,
     container: gtk::Box,
@@ -59,13 +91,30 @@ struct Entry {
     panels: Vec<Panel>,
     modified: Option<SystemTime>,
     generation: u64,
+    /// Tokens of this plugin's catalogue entries, unregistered and replaced when its manifest changes.
+    action_tokens: Vec<actions::PluginActionToken>,
 }
 
 #[cfg(feature = "python")]
 struct Signal {
     plugin: String,
+    /// A weak reference to the widget where Python allows one (so a dead widget pins nothing), else the widget.
     widget: pyo3::Py<pyo3::PyAny>,
+    weak: bool,
     id: u64,
+}
+
+#[cfg(feature = "python")]
+struct Source {
+    plugin: String,
+    id: u32,
+}
+
+/// The identity of a live panel: its plugin, its manifest panel id, and the window holding it.
+type PanelKey = (String, String, usize);
+
+fn window_key(window: &Window) -> usize {
+    <gtk::Widget as gtk::glib::object::ObjectType>::as_ptr(window.upcast_ref::<gtk::Widget>()) as usize
 }
 
 struct Manager {
@@ -73,10 +122,12 @@ struct Manager {
     entries: Vec<Entry>,
     next_instance: u64,
     events: Vec<(String, Value)>,
+    /// Live panels, so rebuilding a window's panels (or reloading one plugin) never duplicates another's.
+    live_panels: std::collections::HashSet<PanelKey>,
     #[cfg(feature = "python")]
     signals: Vec<Signal>,
     #[cfg(feature = "python")]
-    sources: Vec<(String, u32)>,
+    sources: Vec<Source>,
 }
 
 impl Default for Manager {
@@ -86,6 +137,7 @@ impl Default for Manager {
             entries: Vec::new(),
             next_instance: 1,
             events: Vec::new(),
+            live_panels: std::collections::HashSet::new(),
             #[cfg(feature = "python")]
             signals: Vec::new(),
             #[cfg(feature = "python")]
@@ -96,12 +148,72 @@ impl Default for Manager {
 
 thread_local! {
     static MANAGER: RefCell<Manager> = RefCell::new(Manager::default());
-    /// The result of the plugin action an IPC call is waiting for.
-    #[cfg(feature = "python")]
-    static PENDING_ACTION: RefCell<Option<Result<Value, String>>> = const { RefCell::new(None) };
-    /// The nested main loop an IPC call runs while it waits for a plugin action.
-    #[cfg(feature = "python")]
-    static ACTION_WAIT: RefCell<Option<glib::MainLoop>> = const { RefCell::new(None) };
+}
+
+/// One sync action an IPC call is waiting for, keyed process-wide by its token so completion works from any
+/// thread (the plugin's own worker included) and nested waits cannot quit each other's loop.
+#[cfg(feature = "python")]
+struct Pending {
+    /// `(plugin id, generation, action id)` the token was minted for.
+    key: (String, u64, String),
+    loop_: glib::MainLoop,
+    result: std::sync::Mutex<Option<Result<Value, String>>>,
+}
+
+#[cfg(feature = "python")]
+static PENDING: std::sync::LazyLock<std::sync::Mutex<HashMap<u64, std::sync::Arc<Pending>>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
+
+#[cfg(feature = "python")]
+static NEXT_TOKEN: AtomicU64 = AtomicU64::new(1);
+
+#[cfg(feature = "python")]
+fn mint_token() -> u64 {
+    NEXT_TOKEN.fetch_add(1, Ordering::Relaxed)
+}
+
+/// Which pending token a completion names. An explicit token wins; otherwise the context's in-flight token;
+/// otherwise the oldest pending token for the context's `(plugin, generation)`; otherwise — a worker thread
+/// with no context at all — the single pending token, or the oldest if several are in flight (the legacy
+/// behaviour; concurrent completions from workers must pass their token). Pure, for testing.
+#[cfg(feature = "python")]
+fn resolve_pending_token(
+    pending: &HashMap<u64, (String, u64, String)>,
+    explicit: Option<u64>,
+    ctx: Option<&PluginCtx>,
+) -> Option<u64> {
+    if let Some(token) = explicit {
+        return pending.contains_key(&token).then_some(token);
+    }
+    if let Some(token) = ctx.and_then(|ctx| ctx.action_token) {
+        if pending.contains_key(&token) {
+            return Some(token);
+        }
+    }
+    if let Some(ctx) = ctx {
+        return pending
+            .iter()
+            .filter(|(_, (id, generation, _))| id == &ctx.id && *generation == ctx.generation)
+            .map(|(token, _)| *token)
+            .min();
+    }
+    pending.keys().min().copied()
+}
+
+#[cfg(feature = "python")]
+fn complete_pending(token: u64, value: Result<Value, String>) {
+    let pending = {
+        let mut map = PENDING.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        map.remove(&token)
+    };
+    if let Some(pending) = pending {
+        if let Ok(mut slot) = pending.result.lock() {
+            if slot.is_none() {
+                *slot = Some(value);
+            }
+        }
+        pending.loop_.quit();
+    }
 }
 
 /// Clones a Python object with the GIL held. Used when a stored plugin instance has to outlive a manager
@@ -111,10 +223,12 @@ fn clone_py(value: &Py<PyAny>) -> Py<PyAny> {
     Python::attach(|py| value.clone_ref(py))
 }
 
-/// Queued calls from Python worker threads. Worker threads have their own thread-locals, so this queue is a
-/// process-wide mutex rather than part of the thread-local manager.
+/// Queued calls from Python worker threads, with the context captured where they were queued (`None` when a
+/// worker thread queued them — those run context-free, as before, and are never dropped as stale). Worker
+/// threads have their own thread-locals, so this queue is a process-wide mutex rather than part of the
+/// thread-local manager.
 #[cfg(feature = "python")]
-static IDLE: std::sync::Mutex<Vec<pyo3::Py<pyo3::PyAny>>> = std::sync::Mutex::new(Vec::new());
+static IDLE: std::sync::Mutex<Vec<(Option<PluginCtx>, pyo3::Py<pyo3::PyAny>)>> = std::sync::Mutex::new(Vec::new());
 
 /// Where plugins are looked for, in order. `RSIMGV_PLUGINS` is a colon-separated list, which is useful while
 /// developing without installing. The last entries come from the `plugins.extra-directories` setting.
@@ -141,6 +255,8 @@ pub fn search_dirs(settings: &Settings) -> Vec<PathBuf> {
 pub fn discover(settings: &Settings) {
     let enabled_ids: Vec<String> = settings.strv("plugins.enabled").iter().map(|id| id.to_string()).collect();
     let mut seen = std::collections::HashSet::new();
+    // Filesystem schemes are unique across every plugin, not just within one manifest.
+    let mut schemes = std::collections::HashSet::new();
     let mut found = Vec::new();
 
     for root in search_dirs(settings) {
@@ -161,17 +277,25 @@ pub fn discover(settings: &Settings) {
                 eprintln!("rsimgv: plugin {} appears more than once; using the first", manifest.id);
                 continue;
             }
+            if let Some(scheme) = manifest::scheme_collision(&schemes, &manifest) {
+                eprintln!("rsimgv: plugin {}: filesystem scheme {scheme:?} is already provided by another plugin; skipping it", manifest.id);
+                continue;
+            }
+            for filesystem in &manifest.contributes.filesystems {
+                schemes.insert(filesystem.scheme.clone());
+            }
+            let mut action_tokens = Vec::new();
             for action in &manifest.contributes.actions {
                 let scope = Scope::from_id(&action.scope).unwrap_or(Scope::Global);
                 let name = manifest.action_name(&action.id);
-                actions::register_plugin_action(
+                action_tokens.push(actions::register_plugin_action(
                     &name,
                     &action.label,
                     &action.description,
                     scope,
                     PLUGIN_ICON,
                     &action.default_keys,
-                );
+                ));
             }
             let enabled = enabled_ids.contains(&manifest.id);
             let modified = modified_time(&dir);
@@ -187,6 +311,7 @@ pub fn discover(settings: &Settings) {
                 panels: Vec::new(),
                 modified,
                 generation: 1,
+                action_tokens,
             });
         }
     }
@@ -277,9 +402,10 @@ fn start_filesystems(index: usize) {
         })
     });
     let Some((instance, id, generation, schemes)) = running else { return };
+    let ctx = PluginCtx::new(&id, generation);
     for scheme in schemes {
         // The plugin is called with the manager free, since it may call back into the app.
-        match python::create_filesystem(&instance, &id, generation, &scheme) {
+        match python::create_filesystem(&instance, &ctx, &scheme) {
             Ok(provider) => {
                 let provider = std::sync::Arc::new(provider);
                 vfs::register(&scheme, provider.clone());
@@ -438,6 +564,22 @@ fn add_panels(window: &Window, only: Option<usize>) {
         let mut work = Vec::new();
         MANAGER.with(|manager| {
             let mut manager = manager.borrow_mut();
+            // Forget panels of windows that have gone, so their keys cannot shadow a later window.
+            let mut dead_keys = Vec::new();
+            for entry in &mut manager.entries {
+                let mut alive = Vec::new();
+                for panel in std::mem::take(&mut entry.panels) {
+                    if panel.window.upgrade().is_some() {
+                        alive.push(panel);
+                    } else {
+                        dead_keys.push(panel.key.clone());
+                    }
+                }
+                entry.panels = alive;
+            }
+            for key in dead_keys {
+                manager.live_panels.remove(&key);
+            }
             for index in 0..manager.entries.len() {
                 if only.is_some_and(|wanted| wanted != index) || manager.entries[index].python.is_none() {
                     continue;
@@ -451,6 +593,12 @@ fn add_panels(window: &Window, only: Option<usize>) {
                     .map(|panel| (panel.id.clone(), panel.title.clone(), panel.slot.clone(), panel.position.clone()))
                     .collect();
                 for (panel_id, title, slot, position) in panels {
+                    let key = (manager.entries[index].manifest.id.clone(), panel_id.clone(), window_key(window));
+                    // Already live in this window (a rebuild, or another plugin's reload): never duplicate.
+                    if manager.live_panels.contains(&key) {
+                        continue;
+                    }
+                    manager.live_panels.insert(key.clone());
                     let instance_id = manager.next_instance;
                     manager.next_instance += 1;
                     let container = gtk::Box::new(gtk::Orientation::Vertical, 4);
@@ -500,6 +648,7 @@ fn add_panels(window: &Window, only: Option<usize>) {
                     };
                     manager.entries[index].panels.push(Panel {
                         window: window.downgrade(),
+                        key,
                         panel_id: panel_id.clone(),
                         instance_id,
                         container: container.clone(),
@@ -522,9 +671,8 @@ fn add_panels(window: &Window, only: Option<usize>) {
             });
             if let Some(instance) = instance {
                 let context = panel_context(window);
-                if let Err(err) =
-                    python::create_panel(&instance, &id, generation, &panel_id, instance_id, &container, &context)
-                {
+                let ctx = PluginCtx::new(&id, generation);
+                if let Err(err) = python::create_panel(&instance, &ctx, &panel_id, instance_id, &container, &context) {
                     eprintln!("rsimgv: plugin {id}: {err}");
                 }
             }
@@ -579,6 +727,12 @@ fn collect_menu_items() {
 
 /// Runs the plugin action `name` for `window`. Returns whether the action belonged to a plugin.
 pub fn invoke_action(name: &str, window: &Window) -> bool {
+    invoke_action_with_token(name, window, None)
+}
+
+/// As `invoke_action`, with `token` (a sync invocation's) in the context as `action_token` and installed as
+/// the running context's in-flight token.
+fn invoke_action_with_token(name: &str, window: &Window, token: Option<u64>) -> bool {
     #[cfg(feature = "python")]
     {
         let lazy = MANAGER.with(|manager| {
@@ -633,8 +787,13 @@ pub fn invoke_action(name: &str, window: &Window) -> bool {
                         .and_then(|entry| entry.python.as_ref().map(|plugin| plugin.generation))
                         .unwrap_or(0)
                 });
-                let context = action_context(window);
-                if let Err(err) = python::invoke_action(&instance, &id, generation, &action, &context) {
+                let mut context = action_context(window);
+                if let (Some(token), Value::Object(map)) = (token, &mut context) {
+                    map.insert("action_token".to_owned(), json!(token));
+                }
+                let mut ctx = PluginCtx::new(&id, generation);
+                ctx.action_token = token;
+                if let Err(err) = python::invoke_action(&instance, &ctx, &action, &context) {
                     eprintln!("rsimgv: plugin {id}: {err}");
                 }
             }
@@ -647,40 +806,66 @@ pub fn invoke_action(name: &str, window: &Window) -> bool {
     }
     #[cfg(not(feature = "python"))]
     {
-        let _ = (name, window);
+        let _ = (name, window, token);
         false
     }
 }
 
 /// Runs a plugin action for an IPC caller and waits for `rsimgv.action_done`. The nested main loop keeps the
-/// window responsive and lets the plugin's worker thread finish and post its result.
+/// window responsive and lets the plugin's worker thread finish and post its result. The wait is keyed by a
+/// freshly minted token: completion from any thread (by token, or by the in-flight-token shim) resolves
+/// exactly this wait, and a sync action invoked re-entrantly from inside this one gets its own token and loop.
 #[cfg(feature = "python")]
 pub fn invoke_action_sync(name: &str, window: &Window, timeout: std::time::Duration) -> Result<Value, String> {
-    PENDING_ACTION.with(|pending| *pending.borrow_mut() = None);
-    let loop_ = glib::MainLoop::new(None, false);
-    ACTION_WAIT.with(|wait| *wait.borrow_mut() = Some(loop_.clone()));
+    // Peek at the provider first, so the pending entry is keyed before the action runs (it may complete
+    // synchronously inside `invoke_action_with_token`).
+    let key = MANAGER.with(|manager| {
+        let manager = manager.borrow();
+        manager.entries.iter().find_map(|entry| {
+            entry
+                .manifest
+                .contributes
+                .actions
+                .iter()
+                .find(|action| entry.manifest.action_name(&action.id) == name)
+                .map(|action| {
+                    (
+                        entry.manifest.id.clone(),
+                        entry.python.as_ref().map_or(entry.generation, |plugin| plugin.generation),
+                        action.id.clone(),
+                    )
+                })
+        })
+    });
+    let (id, generation, action) = key.unwrap_or_else(|| (String::new(), 0, name.to_owned()));
 
-    let timeout_loop = loop_.clone();
+    let token = mint_token();
+    let loop_ = glib::MainLoop::new(None, false);
+    let pending = std::sync::Arc::new(Pending {
+        key: (id, generation, action),
+        loop_: loop_.clone(),
+        result: std::sync::Mutex::new(None),
+    });
+    PENDING.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).insert(token, pending.clone());
+
     let timeout_id = glib::timeout_add_local_once(timeout, move || {
-        PENDING_ACTION.with(|pending| {
-            *pending.borrow_mut() = Some(Err("the plugin did not answer in time".to_owned()));
-        });
-        timeout_loop.quit();
+        complete_pending(token, Err("the plugin did not answer in time".to_owned()));
     });
 
-    if !invoke_action(name, window) {
+    if !invoke_action_with_token(name, window, Some(token)) {
         unsafe { glib::ffi::g_source_remove(timeout_id.as_raw()) };
-        ACTION_WAIT.with(|wait| *wait.borrow_mut() = None);
+        PENDING.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).remove(&token);
         return Err(format!("no plugin provides {name}"));
     }
 
-    if PENDING_ACTION.with(|pending| pending.borrow().is_none()) {
+    if pending.result.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).is_none() {
         loop_.run();
     }
 
     unsafe { glib::ffi::g_source_remove(timeout_id.as_raw()) };
-    ACTION_WAIT.with(|wait| *wait.borrow_mut() = None);
-    match PENDING_ACTION.with(|pending| pending.borrow_mut().take()) {
+    PENDING.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).remove(&token);
+    let result = pending.result.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).take();
+    match result {
         Some(Ok(Value::Object(map))) if map.contains_key("error") => {
             Err(map.get("error").and_then(Value::as_str).unwrap_or("the plugin reported an error").to_owned())
         }
@@ -690,19 +875,26 @@ pub fn invoke_action_sync(name: &str, window: &Window, timeout: std::time::Durat
     }
 }
 
-/// Called by `rsimgv.action_done`. Ignored unless an IPC call is waiting for a plugin action.
+/// Called by `rsimgv.action_done` without a token. Ignored unless an IPC call is waiting for a plugin action.
 #[cfg(feature = "python")]
+#[allow(dead_code)]
 pub fn action_done(value: Value) {
-    let waiting = ACTION_WAIT.with(|wait| wait.borrow().is_some());
-    if !waiting {
-        return;
+    action_done_token(value, None, None);
+}
+
+/// Called by `rsimgv.action_done`. `token` is the sync invocation's token when the caller captured it
+/// (worker threads must pass it); `ctx` is the calling thread's context when it has one. Resolves by token
+/// first, then by the context's in-flight token, then by legacy fallback — see `resolve_pending_token`.
+#[cfg(feature = "python")]
+pub fn action_done_token(value: Value, token: Option<u64>, ctx: Option<PluginCtx>) {
+    let resolved = {
+        let map = PENDING.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let keys: HashMap<u64, (String, u64, String)> = map.iter().map(|(token, pending)| (*token, pending.key.clone())).collect();
+        resolve_pending_token(&keys, token, ctx.as_ref())
+    };
+    if let Some(token) = resolved {
+        complete_pending(token, Ok(value));
     }
-    PENDING_ACTION.with(|pending| *pending.borrow_mut() = Some(Ok(value)));
-    ACTION_WAIT.with(|wait| {
-        if let Some(loop_) = wait.borrow().as_ref() {
-            loop_.quit();
-        }
-    });
 }
 
 #[cfg(not(feature = "python"))]
@@ -919,25 +1111,79 @@ fn reload_one(id: &str) -> Result<(), String> {
         err
     })?;
 
+    // A scheme another plugin now serves refuses the reload the same way: the running plugin stays.
+    let collision = MANAGER.with(|manager| {
+        let manager = manager.borrow();
+        let mut taken = std::collections::HashSet::new();
+        for (other, entry) in manager.entries.iter().enumerate() {
+            if other != index {
+                for filesystem in &entry.manifest.contributes.filesystems {
+                    taken.insert(filesystem.scheme.clone());
+                }
+            }
+        }
+        manifest::scheme_collision(&taken, &manifest).map(str::to_owned)
+    });
+    if let Some(scheme) = collision {
+        let error = format!("plugin {id}: filesystem scheme {scheme:?} is already provided by another plugin");
+        MANAGER.with(|manager| manager.borrow_mut().entries[index].error = Some(error.clone()));
+        return Err(error);
+    }
+
     unload_entry(index);
     withdraw_filesystems(index);
+
+    // Replace the catalogue entries: old tokens out, the new manifest's actions in (with canonicalised keys).
+    let old_tokens = MANAGER.with(|manager| std::mem::take(&mut manager.borrow_mut().entries[index].action_tokens));
+    for token in old_tokens {
+        actions::unregister_plugin_action(token);
+    }
+    let mut new_tokens = Vec::new();
+    for action in &manifest.contributes.actions {
+        let scope = Scope::from_id(&action.scope).unwrap_or(Scope::Global);
+        new_tokens.push(actions::register_plugin_action(
+            &manifest.action_name(&action.id),
+            &action.label,
+            &action.description,
+            scope,
+            PLUGIN_ICON,
+            &action.default_keys,
+        ));
+    }
 
     MANAGER.with(|manager| {
         let mut manager = manager.borrow_mut();
         manager.entries[index].manifest = manifest;
+        manager.entries[index].action_tokens = new_tokens;
         manager.entries[index].modified = modified_time(&dir);
         manager.entries[index].generation = manager.entries[index].generation.saturating_add(1);
     });
     offer_filesystems(index);
     load_entry(index);
     collect_menu_items();
+    resync_binding_table();
 
     for window in open_windows() {
-        build_panels(&window);
+        // Only this plugin's panels were removed; only its are added back, per window.
+        add_panels(&window, Some(index));
         build_menu(&window);
         window.refresh_locations();
     }
     Ok(())
+}
+
+/// Rebuilds the live binding table from the current catalogue and the bindings file, after a reload changed
+/// which plugin actions exist (the table is index-aligned with the catalogue).
+fn resync_binding_table() {
+    let text = std::fs::read_to_string(crate::keybindings::path()).ok();
+    crate::keybindings::with_table(|table| {
+        table.reset_all();
+        if let Some(text) = &text {
+            for problem in table.apply_yaml(text) {
+                eprintln!("rsimgv: keybindings: {problem}");
+            }
+        }
+    });
 }
 
 /// Turns a plugin on or off and saves the choice to `plugins.enabled`. Turning a plugin off stops its code and
@@ -1001,26 +1247,30 @@ fn withdraw_filesystems(index: usize) {
 fn unload_entry(index: usize) {
     #[cfg(feature = "python")]
     {
-        let (id, instance, module_name) = MANAGER.with(|manager| {
+        let (id, generation, instance, module_name, sys_path) = MANAGER.with(|manager| {
             let manager = manager.borrow();
             let entry = &manager.entries[index];
             (
                 entry.manifest.id.clone(),
+                entry.python.as_ref().map_or(entry.generation, |plugin| plugin.generation),
                 entry.python.as_ref().map(|plugin| clone_py(&plugin.instance)),
                 entry.python.as_ref().map(|plugin| plugin.module_name.clone()),
+                entry.python.as_ref().and_then(|plugin| plugin.sys_path.clone()),
             )
         });
         stop_filesystems(index);
         if let Some(instance) = instance {
-            if let Err(err) = python::deactivate(&instance) {
+            let ctx = PluginCtx::new(&id, generation);
+            if let Err(err) = python::deactivate(&instance, &ctx) {
                 eprintln!("rsimgv: plugin {id}: {err}");
             }
         }
         remove_panels(index);
         disconnect_signals(&id);
         remove_sources(&id);
+        drop_idle_for(&id, generation);
         if let Some(module_name) = module_name {
-            python::purge(&module_name);
+            python::purge(&module_name, &python::legacy_module_name(&id), sys_path.as_deref());
         }
         MANAGER.with(|manager| manager.borrow_mut().entries[index].python = None);
     }
@@ -1043,13 +1293,20 @@ fn open_windows() -> Vec<Window> {
 fn remove_panels(index: usize) {
     let panels = MANAGER.with(|manager| std::mem::take(&mut manager.borrow_mut().entries[index].panels));
     for panel in panels {
+        MANAGER.with(|manager| {
+            manager.borrow_mut().live_panels.remove(&panel.key);
+        });
         #[cfg(feature = "python")]
         {
-            let instance = MANAGER.with(|manager| {
-                manager.borrow().entries[index].python.as_ref().map(|plugin| clone_py(&plugin.instance))
+            let found = MANAGER.with(|manager| {
+                let manager = manager.borrow();
+                let entry = &manager.entries[index];
+                entry.python.as_ref().map(|plugin| {
+                    (clone_py(&plugin.instance), PluginCtx::new(&entry.manifest.id, plugin.generation))
+                })
             });
-            if let Some(instance) = instance {
-                let _ = python::panel_destroyed(&instance, &panel.panel_id, panel.instance_id);
+            if let Some((instance, ctx)) = found {
+                let _ = python::panel_destroyed(&instance, &ctx, &panel.panel_id, panel.instance_id);
             }
         }
         match &panel.overlay {
@@ -1072,8 +1329,23 @@ fn start_event_pump() {
         #[cfg(feature = "python")]
         {
             let callbacks = IDLE.lock().map(|mut idle| std::mem::take(&mut *idle)).unwrap_or_default();
-            for callback in callbacks {
-                python::run_idle(callback);
+            for (ctx, callback) in callbacks {
+                // Drop callbacks queued by a stale generation, or by a plugin now disabled or unloaded.
+                if let Some(ctx) = &ctx {
+                    let live = MANAGER.with(|manager| {
+                        let manager = manager.borrow();
+                        manager.entries.iter().any(|entry| {
+                            entry.manifest.id == ctx.id
+                                && entry.enabled
+                                && entry.generation == ctx.generation
+                                && entry.python.as_ref().is_some_and(|plugin| plugin.generation == ctx.generation)
+                        })
+                    });
+                    if !live {
+                        continue;
+                    }
+                }
+                python::run_idle(callback, ctx.as_ref());
             }
             python::vfs::deliver_changes();
         }
@@ -1117,7 +1389,8 @@ fn dispatch_event(name: &str, data: &Value) {
                 .collect::<Vec<_>>()
         });
         for (instance, id, generation) in targets {
-            if let Err(err) = python::on_event(&instance, &id, generation, name, data) {
+            let ctx = PluginCtx::new(&id, generation);
+            if let Err(err) = python::on_event(&instance, &ctx, name, data) {
                 eprintln!("rsimgv: plugin {id}: {err}");
             }
         }
@@ -1183,32 +1456,49 @@ fn modified_time(dir: &Path) -> Option<SystemTime> {
     newest
 }
 
-/// Stops every plugin, called when the application shuts down.
+/// Stops every plugin, called when the application shuts down: filesystems retired, panels and menus gone,
+/// signals disconnected, timeouts removed, idle queues dropped — not only `deactivate`.
 pub fn shutdown() {
+    let indices: Vec<usize> = MANAGER.with(|manager| (0..manager.borrow().entries.len()).collect());
+    for index in indices {
+        unload_entry(index);
+    }
     #[cfg(feature = "python")]
     {
-        let instances = MANAGER.with(|manager| {
-            manager
-                .borrow()
-                .entries
-                .iter()
-                .filter_map(|entry| entry.python.as_ref().map(|plugin| clone_py(&plugin.instance)))
-                .collect::<Vec<_>>()
-        });
-        for instance in instances {
-            let _ = python::deactivate(&instance);
+        if let Ok(mut idle) = IDLE.lock() {
+            idle.clear();
         }
+        PENDING.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clear();
     }
-    MANAGER.with(|manager| manager.borrow_mut().entries.clear());
+    MANAGER.with(|manager| {
+        let mut manager = manager.borrow_mut();
+        manager.entries.clear();
+        manager.live_panels.clear();
+        #[cfg(feature = "python")]
+        {
+            manager.signals.clear();
+            manager.sources.clear();
+        }
+    });
 }
 
-/// Records a GTK signal connection so a reload can disconnect it. Called from the Python `ui.connect`.
+/// Records a GTK signal connection so a reload can disconnect it. Called from the Python `ui.connect`. The
+/// widget is held by weak reference where Python allows it, so a destroyed widget pins nothing.
 #[cfg(feature = "python")]
-pub fn track_signal(plugin: &str, widget: pyo3::Py<pyo3::PyAny>, id: u64) {
-    MANAGER.with(|manager| manager.borrow_mut().signals.push(Signal { plugin: plugin.to_owned(), widget, id }));
+pub fn track_signal(ctx: &PluginCtx, widget: pyo3::Py<pyo3::PyAny>, id: u64) {
+    let (widget, weak) = pyo3::Python::attach(|py| {
+        let bound = widget.bind(py);
+        match py.import("weakref").and_then(|weakref| weakref.call_method1("ref", (bound.clone(),))) {
+            Ok(reference) => (reference.unbind(), true),
+            Err(_) => (widget.clone_ref(py), false),
+        }
+    });
+    MANAGER.with(|manager| {
+        manager.borrow_mut().signals.push(Signal { plugin: ctx.id.clone(), widget, weak, id })
+    });
 }
 
-/// Disconnects every tracked signal belonging to `plugin`.
+/// Disconnects every tracked signal belonging to `plugin`, forgetting them.
 #[cfg(feature = "python")]
 pub fn disconnect_signals(plugin: &str) {
     let signals: Vec<Signal> = MANAGER.with(|manager| {
@@ -1219,23 +1509,57 @@ pub fn disconnect_signals(plugin: &str) {
     });
     pyo3::Python::attach(|py| {
         for signal in signals {
-            let _ = signal.widget.bind(py).call_method1("disconnect", (signal.id,));
+            let widget = signal.widget.bind(py);
+            let target = if signal.weak {
+                widget.call0().ok().filter(|value| !value.is_none())
+            } else {
+                Some(widget.clone())
+            };
+            if let Some(target) = target {
+                let _ = target.call_method1("disconnect", (signal.id,));
+            }
         }
     });
 }
 
-/// Queues a Python callable to run on the GTK main thread. Safe to call from a plugin's worker thread.
+/// Queues a Python callable to run on the GTK main thread with `ctx` (captured where it was queued; `None`
+/// from a worker thread with no context). Safe to call from a plugin's worker thread.
 #[cfg(feature = "python")]
-pub fn queue_idle(callback: pyo3::Py<pyo3::PyAny>) {
+pub fn queue_idle_ctx(ctx: Option<PluginCtx>, callback: pyo3::Py<pyo3::PyAny>) {
     if let Ok(mut idle) = IDLE.lock() {
-        idle.push(callback);
+        idle.push((ctx, callback));
+    }
+}
+
+/// Drops queued idle calls captured for `plugin` at `generation`.
+#[cfg(feature = "python")]
+fn drop_idle_for(plugin: &str, generation: u64) {
+    if let Ok(mut idle) = IDLE.lock() {
+        idle.retain(|(ctx, _)| ctx.as_ref().is_none_or(|ctx| ctx.id != plugin || ctx.generation != generation));
     }
 }
 
 /// Records a GLib timeout source so a reload can remove it.
 #[cfg(feature = "python")]
-pub fn track_source(plugin: &str, id: u32) {
-    MANAGER.with(|manager| manager.borrow_mut().sources.push((plugin.to_owned(), id)));
+pub fn track_source(ctx: &PluginCtx, id: u32) {
+    MANAGER.with(|manager| {
+        manager.borrow_mut().sources.push(Source { plugin: ctx.id.clone(), id })
+    });
+}
+
+/// Forgets a timeout source id (removed by the plugin, or expired on its own), so an unload never calls
+/// `g_source_remove` on a stale id.
+#[cfg(feature = "python")]
+pub fn untrack_source(id: u32) {
+    MANAGER.with(|manager| {
+        let mut manager = manager.borrow_mut();
+        remove_source_id(&mut manager.sources, id);
+    });
+}
+
+#[cfg(feature = "python")]
+fn remove_source_id(sources: &mut Vec<Source>, id: u32) {
+    sources.retain(|source| source.id != id);
 }
 
 #[cfg(feature = "python")]
@@ -1243,9 +1567,9 @@ fn remove_sources(plugin: &str) {
     let sources: Vec<u32> = MANAGER.with(|manager| {
         let mut manager = manager.borrow_mut();
         let (ours, rest): (Vec<_>, Vec<_>) =
-            std::mem::take(&mut manager.sources).into_iter().partition(|(owner, _)| owner == plugin);
+            std::mem::take(&mut manager.sources).into_iter().partition(|source| source.plugin == plugin);
         manager.sources = rest;
-        ours.into_iter().map(|(_, id)| id).collect()
+        ours.into_iter().map(|source| source.id).collect()
     });
     for id in sources {
         unsafe { gtk::glib::ffi::g_source_remove(id) };
@@ -1268,6 +1592,43 @@ mod tests {
         assert_eq!(plugin_config("../../tmp/x"), Value::Object(serde_json::Map::new()));
         assert!(set_plugin_setting("../../tmp/x", "k", json!(1)).is_err());
         assert!(set_plugin_setting("never.discovered", "k", json!(1)).is_err());
+    }
+
+    #[cfg(feature = "python")]
+    #[test]
+    fn pending_tokens_resolve_by_token_then_context_then_oldest() {
+        let mut pending: HashMap<u64, (String, u64, String)> = HashMap::new();
+        pending.insert(7, ("one".to_owned(), 1, "run".to_owned()));
+        pending.insert(9, ("two".to_owned(), 3, "run".to_owned()));
+        pending.insert(11, ("one".to_owned(), 1, "again".to_owned()));
+
+        // An explicit token wins outright, and an unknown one resolves nowhere.
+        assert_eq!(resolve_pending_token(&pending, Some(9), None), Some(9));
+        assert_eq!(resolve_pending_token(&pending, Some(4), None), None);
+        // The context's in-flight token, then its oldest pending token for that generation.
+        let mut ctx = PluginCtx::new("one", 1);
+        assert_eq!(resolve_pending_token(&pending, None, Some(&ctx)), Some(7));
+        ctx.action_token = Some(11);
+        assert_eq!(resolve_pending_token(&pending, None, Some(&ctx)), Some(11));
+        // No context (a worker thread): the oldest pending token, the legacy single-flight case.
+        assert_eq!(resolve_pending_token(&pending, None, None), Some(7));
+        assert_eq!(resolve_pending_token(&HashMap::new(), None, None), None);
+        // A stale generation matches nothing of its own.
+        let stale = PluginCtx::new("one", 2);
+        assert_eq!(resolve_pending_token(&pending, None, Some(&stale)), None);
+    }
+
+    #[cfg(feature = "python")]
+    #[test]
+    fn expired_sources_are_forgotten_by_id() {
+        let mut sources = vec![
+            Source { plugin: "p".to_owned(), id: 10 },
+            Source { plugin: "p".to_owned(), id: 11 },
+            Source { plugin: "q".to_owned(), id: 12 },
+        ];
+        remove_source_id(&mut sources, 10);
+        remove_source_id(&mut sources, 99);
+        assert_eq!(sources.iter().map(|source| source.id).collect::<Vec<_>>(), [11, 12]);
     }
 }
 
