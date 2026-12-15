@@ -24,11 +24,12 @@ use std::process::Stdio;
 use std::time::{Duration, Instant};
 use std::fs::DirBuilder;
 use std::os::unix::fs::DirBuilderExt;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{mpsc, Arc};
 
 use gtk::glib::object::Cast;
 use gtk::prelude::PaintableExt;
@@ -55,6 +56,12 @@ pub const MAX_FRAMES: usize = 10;
 const MAX_FRAME_JOBS: usize = 1;
 /// How long `ffmpeg` or `ffprobe` may run on one file before it is stopped.
 const TOOL_TIMEOUT: Duration = Duration::from_secs(30);
+/// The most output a tool may write before it is stopped as runaway. A frame PNG is a few megabytes at most;
+/// `ffprobe`'s JSON is kilobytes.
+const MAX_OUTPUT_BYTES: usize = 16 * 1024 * 1024;
+/// How long to wait for a tool's output reader to finish after the tool has been killed or has exited, before
+/// giving up on it and leaving its thread to end when the pipe closes.
+const READER_JOIN_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// A thumbnail size, in pixels, one of `SIZES`.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
@@ -245,7 +252,52 @@ struct Inner {
     /// Whether a pass over `holders` is waiting to run.
     unload_pending: Cell<bool>,
     /// The things that could not be made, so they are not tried again.
-    failed: RefCell<HashSet<Key>>,
+    failed: RefCell<FailedSet>,
+}
+
+/// The things that could not be made, oldest first, remembered up to a bound so a folder of broken files cannot
+/// grow this without limit for the life of the process. Inserting past the bound forgets the oldest, which is then
+/// tried again if it is asked for — the same bounding `hold` applies to one thumbnail's holders.
+#[derive(Default)]
+struct FailedSet {
+    keys: HashSet<Key>,
+    /// The keys in insertion order, oldest first; may hold stale entries for keys already forgotten.
+    oldest: VecDeque<Key>,
+}
+
+/// How many failures are remembered.
+const MAX_FAILED: usize = 4096;
+
+impl FailedSet {
+    fn insert(&mut self, key: Key) {
+        if self.keys.insert(key.clone()) {
+            self.oldest.push_back(key);
+            while self.keys.len() > MAX_FAILED {
+                let Some(oldest) = self.oldest.pop_front() else { break };
+                self.keys.remove(&oldest);
+            }
+        }
+    }
+
+    fn contains(&self, key: &Key) -> bool {
+        self.keys.contains(key)
+    }
+
+    fn remove(&mut self, key: &Key) {
+        if self.keys.remove(key) {
+            self.oldest.retain(|oldest| oldest != key);
+        }
+    }
+
+    fn retain(&mut self, keep: impl Fn(&Key) -> bool) {
+        self.keys.retain(&keep);
+        self.oldest.retain(|key| keep(key));
+    }
+
+    /// The remembered failures matching `matching`, oldest first.
+    fn matching(&self, matching: impl Fn(&Key) -> bool) -> Vec<Key> {
+        self.oldest.iter().filter(|key| matching(*key) && self.keys.contains(*key)).cloned().collect()
+    }
 }
 
 /// The timers that follow the running jobs and let go of thumbnails nothing shows. They are owned here so that
@@ -274,6 +326,15 @@ const MAX_HOLDERS: usize = 8;
 /// How many days a thumbnail may go unmade before the start-up sweep removes it. It is made again when it is needed.
 const KEEP_DAYS: u64 = 90;
 
+/// How long a temporary thumbnail write may be left behind before the start-up sweep removes it. A write takes
+/// moments, so an hour-old temporary is a crash's, never a concurrent instance's fresh write.
+const TEMP_GRACE: Duration = Duration::from_secs(60 * 60);
+
+/// How many days an orphaned temporary file beside the settings, playlist and folder-sort files may be left before
+/// the start-up sweep removes it. Longer than a thumbnail's grace, since those are written rarely, and a writer
+/// may be another instance still running.
+const CONFIG_TEMP_DAYS: u64 = 7;
+
 thread_local! {
     static SHARED: Thumbnails = start_shared();
 }
@@ -282,33 +343,76 @@ thread_local! {
 fn start_shared() -> Thumbnails {
     let root = glib::user_cache_dir().join("rsimgv");
     sweep(root.clone());
+    // The settings file's folder also holds the playlist and folder-sort files, whose atomic writes can be
+    // orphaned by a crash the same way; sweep those orphans too, on their longer leash.
+    if let Some(dir) = crate::settings::config_path().parent().map(Path::to_path_buf).filter(|dir| !dir.as_os_str().is_empty()) {
+        sweep_config_orphans(dir);
+    }
     Thumbnails::with_root(root)
 }
 
 /// Removes, in the background, the thumbnails under `root` that have not been made for `KEEP_DAYS`, and the temporary
-/// files that writes left behind.
+/// files that writes left behind long enough ago (`TEMP_GRACE`) that they cannot be a concurrent instance's work.
 fn sweep(root: PathBuf) {
-    std::thread::spawn(move || {
-        let Some(oldest) = std::time::SystemTime::now().checked_sub(Duration::from_secs(KEEP_DAYS * 24 * 60 * 60)) else {
-            return;
-        };
-        let mut folders = vec![root];
-        while let Some(folder) = folders.pop() {
-            let Ok(read) = std::fs::read_dir(&folder) else { continue };
-            for entry in read.flatten() {
-                let path = entry.path();
-                if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
-                    folders.push(path);
-                    continue;
-                }
-                let temporary = path.extension().is_some_and(|extension| extension == "tmp");
-                let stale = entry.metadata().and_then(|metadata| metadata.modified()).is_ok_and(|modified| modified < oldest);
-                if temporary || stale {
-                    let _ = std::fs::remove_file(&path);
-                }
+    std::thread::spawn(move || sweep_once(&root, std::time::SystemTime::now()));
+}
+
+fn sweep_once(root: &Path, now: std::time::SystemTime) {
+    let (Some(oldest), Some(temp_oldest)) = (
+        now.checked_sub(Duration::from_secs(KEEP_DAYS * 24 * 60 * 60)),
+        now.checked_sub(TEMP_GRACE),
+    ) else {
+        return;
+    };
+    let mut folders = vec![root.to_path_buf()];
+    while let Some(folder) = folders.pop() {
+        let Ok(read) = std::fs::read_dir(&folder) else { continue };
+        for entry in read.flatten() {
+            let path = entry.path();
+            if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                folders.push(path);
+                continue;
+            }
+            let temporary = path.extension().is_some_and(|extension| extension == "tmp");
+            let limit = if temporary { temp_oldest } else { oldest };
+            if entry.metadata().and_then(|metadata| metadata.modified()).is_ok_and(|modified| modified < limit) {
+                let _ = std::fs::remove_file(&path);
             }
         }
-    });
+    }
+}
+
+/// Removes, in the background, the orphaned temporary files in the config folder `dir` (beside the settings,
+/// playlist and folder-sort files) older than `CONFIG_TEMP_DAYS`. Only names an atomic write of ours could have
+/// left are touched; anything else in that folder is the user's or another program's.
+fn sweep_config_orphans(dir: PathBuf) {
+    std::thread::spawn(move || sweep_config_orphans_once(&dir, std::time::SystemTime::now()));
+}
+
+fn sweep_config_orphans_once(dir: &Path, now: std::time::SystemTime) {
+    let Some(oldest) = now.checked_sub(Duration::from_secs(CONFIG_TEMP_DAYS * 24 * 60 * 60)) else {
+        return;
+    };
+    let Ok(read) = std::fs::read_dir(dir) else { return };
+    for entry in read.flatten() {
+        if !is_atomic_orphan(&entry.file_name()) {
+            continue;
+        }
+        if entry.metadata().and_then(|metadata| metadata.modified()).is_ok_and(|modified| modified < oldest) {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
+/// Whether `name` is the temporary file an atomic write leaves when it dies between creating it and renaming it:
+/// `<name>.<pid>.<counter>.tmp`, the pattern `storage::atomic_file` documents.
+fn is_atomic_orphan(name: &std::ffi::OsStr) -> bool {
+    let Some(name) = name.to_str() else { return false };
+    let Some(stem) = name.strip_suffix(".tmp") else { return false };
+    let numeric = |part: &str| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit());
+    let mut parts = stem.rsplit('.');
+    // Counter, then pid, then at least some of the file's own name before them.
+    matches!((parts.next(), parts.next(), parts.next()), (Some(counter), Some(pid), Some(name)) if numeric(counter) && numeric(pid) && !name.is_empty())
 }
 
 /// The thumbnails of the app: one per process, like the file store.
@@ -368,12 +472,22 @@ impl Thumbnails {
         self.stop_unwanted();
         self.start_jobs();
         if changed {
-            let watchers: Vec<Rc<dyn Fn()>> = {
-                let mut watchers = self.inner.aggression_watchers.borrow_mut();
-                watchers.retain(|(_, alive, _)| alive());
-                watchers.iter().map(|(_, _, callback)| callback.clone()).collect()
-            };
-            for watcher in watchers {
+            // Whether a watcher is still alive is asked, and the watchers are called, with no borrow held, so one
+            // that sets the level again (re-entering here) cannot panic on the borrow.
+            let snapshot: Vec<(u64, Rc<dyn Fn() -> bool>, Rc<dyn Fn()>)> = self.inner.aggression_watchers.borrow().clone();
+            let mut dead = Vec::new();
+            let mut callbacks = Vec::new();
+            for (id, alive, callback) in &snapshot {
+                if alive() {
+                    callbacks.push(callback.clone());
+                } else {
+                    dead.push(*id);
+                }
+            }
+            if !dead.is_empty() {
+                self.inner.aggression_watchers.borrow_mut().retain(|(id, _, _)| !dead.contains(id));
+            }
+            for watcher in callbacks {
                 watcher();
             }
         }
@@ -387,8 +501,14 @@ impl Thumbnails {
         let alive: Rc<dyn Fn() -> bool> = Rc::new(move || guard.upgrade().is_some());
         let id = self.inner.aggression_watch_next.get();
         self.inner.aggression_watch_next.set(id + 1);
+        // Dead watchers are pruned first, asking whether each is alive with no borrow held.
+        let snapshot: Vec<(u64, Rc<dyn Fn() -> bool>)> =
+            self.inner.aggression_watchers.borrow().iter().map(|(id, alive, _)| (*id, alive.clone())).collect();
+        let dead: Vec<u64> = snapshot.into_iter().filter(|(_, alive)| !alive()).map(|(id, _)| id).collect();
         let mut watchers = self.inner.aggression_watchers.borrow_mut();
-        watchers.retain(|(_, alive, _)| alive());
+        if !dead.is_empty() {
+            watchers.retain(|(watcher, _, _)| !dead.contains(watcher));
+        }
         watchers.push((id, alive, Rc::new(callback)));
         id
     }
@@ -419,17 +539,23 @@ impl Thumbnails {
     /// that something still wants goes back in the queue.
     fn stop_unwanted(&self) {
         let paused = self.paused();
-        let stop: Vec<Arc<AtomicBool>> = {
+        // Whether anything still wants each running job is asked with no borrow held, so a `wanted` that asks
+        // for a thumbnail again (re-entering `request`) cannot panic on a borrow already out.
+        let running: Vec<(Arc<AtomicBool>, Vec<Wanted>)> = {
             let cancels = self.inner.cancels.borrow();
             let waiters = self.inner.waiters.borrow();
             cancels
                 .iter()
-                .filter(|(key, _)| paused || !waiters.get(*key).is_some_and(|list| list.iter().any(|waiter| (waiter.wanted)())))
-                .map(|(_, flag)| flag.clone())
+                .map(|(key, flag)| {
+                    let wanteds = waiters.get(key).map_or_else(Vec::new, |list| list.iter().map(|waiter| waiter.wanted.clone()).collect());
+                    (flag.clone(), wanteds)
+                })
                 .collect()
         };
-        for flag in stop {
-            flag.store(true, Ordering::Relaxed);
+        for (flag, wanteds) in running {
+            if paused || !wanteds.iter().any(|wanted| wanted()) {
+                flag.store(true, Ordering::Relaxed);
+            }
         }
     }
 
@@ -497,10 +623,22 @@ impl Thumbnails {
 
     /// Forgets what is no longer on screen, and lets go of the thumbnails that leaves with nothing to show them.
     fn unload_offscreen(&self) {
-        self.inner.holders.borrow_mut().retain(|_, list| {
-            list.retain(|wanted| wanted());
-            !list.is_empty()
-        });
+        // Whether each holder still shows its thumbnail is asked with no borrow held, so a `wanted` that asks
+        // for a thumbnail again cannot panic on the borrow; the holders are then pruned to the ones still wanted.
+        let snapshot: Vec<(Key, Vec<Wanted>)> = self.inner.holders.borrow().iter().map(|(key, list)| (key.clone(), list.clone())).collect();
+        let still_wanted: Vec<(Key, Vec<Wanted>)> =
+            snapshot.into_iter().map(|(key, list)| (key, list.into_iter().filter(|wanted| wanted()).collect())).collect();
+        {
+            let mut holders = self.inner.holders.borrow_mut();
+            for (key, kept) in &still_wanted {
+                if let Some(list) = holders.get_mut(key) {
+                    list.retain(|wanted| kept.iter().any(|kept| Rc::ptr_eq(kept, wanted)));
+                }
+            }
+            // A key from the snapshot whose holders have all gone leaves the map; one that arrived while
+            // `wanted` was being asked is not this pass's to judge.
+            holders.retain(|key, list| !list.is_empty() || still_wanted.iter().all(|(kept, _)| kept != key));
+        }
         if !self.inner.unload_offscreen.get() {
             return;
         }
@@ -566,9 +704,13 @@ impl Thumbnails {
     /// cycling asks for the same pictures again and again, so only the latest few holders are kept. Losing one costs
     /// at most reading the thumbnail back.
     fn hold(&self, key: &Key, wanted: Wanted) {
+        // Whether the holders so far still show it is asked with no borrow held, so a `wanted` that asks for a
+        // thumbnail again cannot panic on the borrow; only the ones still wanted are kept.
+        let existing: Vec<Wanted> = self.inner.holders.borrow().get(key).cloned().unwrap_or_default();
+        let kept: Vec<Wanted> = existing.into_iter().filter(|wanted| wanted()).collect();
         let mut holders = self.inner.holders.borrow_mut();
         let list = holders.entry(key.clone()).or_default();
-        list.retain(|wanted| wanted());
+        list.retain(|wanted| kept.iter().any(|kept| Rc::ptr_eq(kept, wanted)));
         if list.len() >= MAX_HOLDERS {
             list.remove(0);
         }
@@ -724,8 +866,7 @@ impl Thumbnails {
             self.forget(key);
             self.inner.failed.borrow_mut().remove(key);
         }
-        let failed: Vec<Key> =
-            self.inner.failed.borrow().iter().filter(|key| key.location == *location && matches!(key.job, Job::Still(_))).cloned().collect();
+        let failed: Vec<Key> = self.inner.failed.borrow().matching(|key| key.location == *location && matches!(key.job, Job::Still(_)));
         for key in failed {
             self.inner.failed.borrow_mut().remove(&key);
         }
@@ -763,13 +904,33 @@ impl Thumbnails {
             rank,
             on_ready: Box::new(on_ready),
         };
-        let mut waiters = self.inner.waiters.borrow_mut();
-        if let Some(list) = waiters.get_mut(&key) {
-            // Requests that no longer want it are dropped first, so the list does not grow each time a cell asks again.
-            list.retain(|waiter| (waiter.wanted)());
-            list.push(waiter);
-            let urgent = list.iter().any(|waiter| waiter.urgent);
-            drop(waiters);
+        // Requests that no longer want it are dropped first, so the list does not grow each time a cell asks again.
+        // Whether they still want it is asked with no borrow held, so a `wanted` that asks for a thumbnail again
+        // cannot panic on the borrow.
+        let existing = self
+            .inner
+            .waiters
+            .borrow()
+            .get(&key)
+            .map(|list| list.iter().map(|waiter| waiter.wanted.clone()).collect::<Vec<_>>());
+        if let Some(wanteds) = existing {
+            let mut kept = wanteds.iter().map(|wanted| wanted()).collect::<Vec<_>>().into_iter();
+            let urgent = {
+                let mut waiters = self.inner.waiters.borrow_mut();
+                match waiters.get_mut(&key) {
+                    Some(list) => {
+                        list.retain(|_| kept.next().unwrap_or(true));
+                        list.push(waiter);
+                        list.iter().any(|waiter| waiter.urgent)
+                    }
+                    // It finished while `wanted` was being asked, so this is a new request for the thing.
+                    None => {
+                        let urgent = waiter.urgent;
+                        waiters.insert(key.clone(), vec![waiter]);
+                        urgent
+                    }
+                }
+            };
             // Asked for again while queued, so it is wanted now: it moves to the front of the queue.
             if self.inner.queued.borrow().contains_key(&key) {
                 self.enqueue(key, urgent);
@@ -778,8 +939,7 @@ impl Thumbnails {
             return;
         }
         let urgent = waiter.urgent;
-        waiters.insert(key.clone(), vec![waiter]);
-        drop(waiters);
+        self.inner.waiters.borrow_mut().insert(key.clone(), vec![waiter]);
         self.enqueue(key, urgent);
         self.make_room_for(urgent);
         self.start_jobs();
@@ -826,13 +986,18 @@ impl Thumbnails {
 
     /// How far from the screen the item of the queued job `key` is now: the nearest of those waiting for it.
     fn rank_of(&self, key: &Key) -> f64 {
-        let waiters = self.inner.waiters.borrow();
-        waiters
+        // Asked with no borrow held, so a `wanted` or `rank` that asks for a thumbnail again cannot panic on it.
+        let snapshot: Vec<(Wanted, Option<Rc<dyn Fn() -> f64>>)> = self
+            .inner
+            .waiters
+            .borrow()
             .get(key)
-            .into_iter()
-            .flatten()
-            .filter(|waiter| (waiter.wanted)())
-            .filter_map(|waiter| waiter.rank.as_ref().map(|rank| rank()))
+            .map(|list| list.iter().map(|waiter| (waiter.wanted.clone(), waiter.rank.clone())).collect())
+            .unwrap_or_default();
+        snapshot
+            .iter()
+            .filter(|(wanted, _)| wanted())
+            .filter_map(|(_, rank)| rank.as_ref().map(|rank| rank()))
             .min_by(f64::total_cmp)
             .unwrap_or(f64::MAX)
     }
@@ -852,13 +1017,25 @@ impl Thumbnails {
                 return Some((key, stamp));
             }
         }
-        let mut queue = self.inner.queue_low.borrow_mut();
-        {
-            let queued = self.inner.queued.borrow();
-            queue.retain(|(key, stamp)| queued.get(key) == Some(stamp));
+        // How near each of the rest is asked with no borrow held (a `rank` is the caller's own code and may ask
+        // for a thumbnail again), then the nearest is taken from the queue as it stands after that asking.
+        loop {
+            let entries: Vec<(Key, u64)> = {
+                let mut queue = self.inner.queue_low.borrow_mut();
+                {
+                    let queued = self.inner.queued.borrow();
+                    queue.retain(|(key, stamp)| queued.get(key) == Some(stamp));
+                }
+                queue.clone()
+            };
+            let nearest = entries.iter().enumerate().min_by(|a, b| self.rank_of(&a.1 .0).total_cmp(&self.rank_of(&b.1 .0))).map(|(index, _)| index)?;
+            let chosen = entries[nearest].clone();
+            let mut queue = self.inner.queue_low.borrow_mut();
+            if let Some(position) = queue.iter().position(|entry| entry == &chosen) {
+                return Some(queue.swap_remove(position));
+            }
+            // The chosen one went while its rank was being asked: ask again over what is left.
         }
-        let nearest = queue.iter().enumerate().min_by(|a, b| self.rank_of(&a.1 .0).total_cmp(&self.rank_of(&b.1 .0))).map(|(index, _)| index)?;
-        Some(queue.swap_remove(nearest))
     }
 
     /// Marks the cached thing `key` as the most recently used.
@@ -902,12 +1079,14 @@ impl Thumbnails {
                 continue;
             }
             self.inner.queued.borrow_mut().remove(&key);
-            let wanted = self
+            // Asked with no borrow held, so a `wanted` that asks for a thumbnail again cannot panic on it.
+            let wanteds = self
                 .inner
                 .waiters
                 .borrow()
                 .get(&key)
-                .is_some_and(|list| list.iter().any(|waiter| (waiter.wanted)()));
+                .map(|list| list.iter().map(|waiter| waiter.wanted.clone()).collect::<Vec<_>>());
+            let wanted = wanteds.as_ref().is_some_and(|list| list.iter().any(|wanted| wanted()));
             if wanted {
                 break Some(key);
             }
@@ -931,10 +1110,16 @@ impl Thumbnails {
         }
         if stopped {
             // A job that was stopped made nothing, which is no failure. If something still wants it, it waits its turn again.
-            let urgent = {
-                let waiters = self.inner.waiters.borrow();
-                waiters.get(&key).filter(|list| list.iter().any(|waiter| (waiter.wanted)())).map(|list| list.iter().any(|waiter| waiter.urgent))
-            };
+            // Asked with no borrow held, so a `wanted` that asks for a thumbnail again cannot panic on it.
+            let snapshot: Option<Vec<(Wanted, bool)>> = self
+                .inner
+                .waiters
+                .borrow()
+                .get(&key)
+                .map(|list| list.iter().map(|waiter| (waiter.wanted.clone(), waiter.urgent)).collect());
+            let flags: Vec<(bool, bool)> =
+                snapshot.map(|list| list.into_iter().map(|(wanted, urgent)| (wanted(), urgent)).collect()).unwrap_or_default();
+            let urgent = flags.iter().any(|(wanted, _)| *wanted).then(|| flags.iter().any(|(_, urgent)| *urgent));
             match urgent {
                 Some(urgent) => self.enqueue(key, urgent),
                 None => {
@@ -1201,15 +1386,25 @@ thread_local! {
     static CANCEL: RefCell<Option<Arc<AtomicBool>>> = const { RefCell::new(None) };
 }
 
+/// Restores the `CANCEL` a job replaced, on drop — including while unwinding from a panic in the job, so a thread
+/// that goes on to another job never sees the stopped job's flag. Holds the value replaced, in case jobs nest.
+struct CancelGuard(Option<Arc<AtomicBool>>);
+
+impl Drop for CancelGuard {
+    fn drop(&mut self) {
+        let previous = self.0.take();
+        let _ = CANCEL.try_with(|current| *current.borrow_mut() = previous);
+    }
+}
+
 /// `make`, with `cancel` set where the programs it runs can see it.
 fn make_cancellable(root: Option<&Path>, key: &Key, cancel: Arc<AtomicBool>) -> Option<Vec<Pixels>> {
     if cancel.load(Ordering::Relaxed) {
         return None;
     }
-    CANCEL.with(|current| *current.borrow_mut() = Some(cancel));
-    let made = make(root, key);
-    CANCEL.with(|current| *current.borrow_mut() = None);
-    made
+    let previous = CANCEL.with(|current| current.borrow_mut().replace(cancel));
+    let _guard = CancelGuard(previous);
+    make(root, key)
 }
 
 /// The pixels of the largest still thumbnail in the cache under `root` for the file at `path` modified at `mtime`, if there
@@ -1515,39 +1710,105 @@ fn run_tool(command: &mut Command) -> Option<Vec<u8>> {
 }
 
 /// What `command` wrote to its standard output, or `None` if it reported failure. An error is returned when it cannot
-/// be run, or takes longer than `TOOL_TIMEOUT`: such a run is killed, so a stalled file does not hold its job slot for good.
+/// be run, takes longer than `TOOL_TIMEOUT`, or writes more than `MAX_OUTPUT_BYTES`: such a run, and everything it
+/// started, is killed, so a stalled file does not hold its job slot for good.
 pub(crate) fn run_program(command: &mut Command) -> std::io::Result<Option<Vec<u8>>> {
     run_within(command, TOOL_TIMEOUT)
 }
 
 fn run_within(command: &mut Command, timeout: Duration) -> std::io::Result<Option<Vec<u8>>> {
-    let mut child = command.stdout(Stdio::piped()).stderr(Stdio::null()).spawn()?;
+    let too_large = || std::io::Error::new(std::io::ErrorKind::InvalidData, "the program's output was too large");
+    // In its own process group, so stopping it stops everything it started as well: a shell that launched the tool
+    // must not leave the tool behind, running on and holding the output pipe after the shell is killed.
+    let mut child = command.stdout(Stdio::piped()).stderr(Stdio::null()).process_group(0).spawn()?;
     let mut stdout = child.stdout.take().ok_or(std::io::ErrorKind::BrokenPipe)?;
-    // The output is read while the program runs, so a large frame does not fill the pipe and stall it.
+    let (sender, receiver) = mpsc::channel();
+    let overflow = Arc::new(AtomicBool::new(false));
+    let reader_overflow = overflow.clone();
+    // The output is read while the program runs, so a large frame does not fill the pipe and stall it. Reading
+    // stops past `MAX_OUTPUT_BYTES`, which the loop below sees at once and stops the program for.
     let reader = std::thread::spawn(move || {
         let mut data = Vec::new();
-        stdout.read_to_end(&mut data).map(|_| data)
+        let mut chunk = [0u8; 8192];
+        let outcome = loop {
+            match stdout.read(&mut chunk) {
+                Ok(0) => break Ok(data),
+                Ok(read) => {
+                    if data.len() + read > MAX_OUTPUT_BYTES {
+                        reader_overflow.store(true, Ordering::Relaxed);
+                        break Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "the program's output was too large"));
+                    }
+                    data.extend_from_slice(&chunk[..read]);
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(err) => break Err(err),
+            }
+        };
+        let _ = sender.send(outcome);
     });
     let deadline = Instant::now() + timeout;
     let status = loop {
+        if overflow.load(Ordering::Relaxed) {
+            kill_group(&mut child);
+            let _ = child.wait();
+            let _ = collect_reader(&receiver, reader);
+            return Err(too_large());
+        }
         if let Some(status) = child.try_wait()? {
             break status;
         }
         if Instant::now() >= deadline {
-            let _ = child.kill();
+            kill_group(&mut child);
             let _ = child.wait();
+            let _ = collect_reader(&receiver, reader);
             return Err(std::io::ErrorKind::TimedOut.into());
         }
         // A job that was stopped does not wait for its program, which is killed.
         if CANCEL.with(|current| current.borrow().as_ref().is_some_and(|flag| flag.load(Ordering::Relaxed))) {
-            let _ = child.kill();
+            kill_group(&mut child);
             let _ = child.wait();
+            let _ = collect_reader(&receiver, reader);
             return Err(std::io::ErrorKind::Interrupted.into());
         }
         std::thread::sleep(Duration::from_millis(20));
     };
-    let data = reader.join().map_err(|_| std::io::Error::other("the output reader panicked"))??;
+    let data = collect_reader(&receiver, reader)?;
     Ok(status.success().then_some(data))
+}
+
+/// Kills the process group `child` leads (`process_group` in `run_within`), falling back to the child itself should
+/// there be no group to kill. The child's pid cannot have been reused against it: until it is waited for it is a
+/// running child or a zombie, and process ids are not recycled while either exists.
+fn kill_group(child: &mut std::process::Child) {
+    // Process ids fit an `i32` with room to spare on any Linux system (pid_max is well below 2^31).
+    let group = -(child.id() as i32);
+    let killed = unsafe { libc::kill(group, libc::SIGKILL) };
+    if killed != 0 {
+        let _ = child.kill();
+    }
+}
+
+/// Takes what the output reader produced, waiting at most `READER_JOIN_TIMEOUT` for it: once the program and its
+/// group are dead the pipe closes and the reader ends at once, so a reader still going after that is holding onto
+/// a pipe a process outside the group kept open, and is left to end when it closes rather than holding this
+/// thread (and the job slot) hostage. Its send then simply finds no receiver.
+fn collect_reader(
+    receiver: &mpsc::Receiver<std::io::Result<Vec<u8>>>,
+    reader: std::thread::JoinHandle<()>,
+) -> std::io::Result<Vec<u8>> {
+    match receiver.recv_timeout(READER_JOIN_TIMEOUT) {
+        Ok(outcome) => {
+            let _ = reader.join();
+            outcome
+        }
+        Err(mpsc::RecvTimeoutError::Timeout) => {
+            Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "the program's output reader did not finish"))
+        }
+        Err(mpsc::RecvTimeoutError::Disconnected) => {
+            let _ = reader.join();
+            Err(std::io::Error::other("the output reader panicked"))
+        }
+    }
 }
 
 /// A stamp of when the file at `location` was last modified: its time in nanoseconds since the epoch, or 0 if it is not
@@ -1893,6 +2154,150 @@ mod tests {
         assert_eq!(output.as_deref(), Some(&b"done"[..]));
         assert_eq!(run_program(&mut Command::new("false")).unwrap(), None);
         assert!(run_program(&mut Command::new("rsimgv-no-such-program")).is_err());
+    }
+
+    #[test]
+    fn a_program_that_writes_too_much_is_stopped() {
+        // More than `MAX_OUTPUT_BYTES`, said to a program that exits happily: the amount alone stops it.
+        let outcome = run_within(Command::new("sh").args(["-c", "head -c 20000000 /dev/zero"]), Duration::from_secs(5));
+        assert_eq!(outcome.unwrap_err().kind(), std::io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn stopping_a_program_stops_what_it_started() {
+        let (_root, dir) = folder("group-kill");
+        let pid_file = dir.join("sleep.pid");
+        let script = format!("sleep 30 & echo $! > {}; wait", pid_file.display());
+        let outcome = run_within(Command::new("sh").args(["-c", &script]), Duration::from_millis(100));
+        assert_eq!(outcome.unwrap_err().kind(), std::io::ErrorKind::TimedOut);
+
+        // The grandchild is in the shell's process group, so it was killed with the shell rather than left
+        // asleep — holding the output pipe open — after it.
+        let mut pid = None;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while pid.is_none() && Instant::now() < deadline {
+            pid = std::fs::read_to_string(&pid_file).ok().and_then(|text| text.trim().parse::<u32>().ok());
+            if pid.is_none() {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+        let pid = pid.expect("the shell wrote its child's pid");
+        let alive = |pid: u32| Path::new(&format!("/proc/{pid}")).exists();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while alive(pid) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let killed = !alive(pid);
+        if !killed {
+            let _ = Command::new("kill").arg(pid.to_string()).status();
+        }
+        assert!(killed, "the program the shell started was killed with it");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_failure_memory_forgets_the_oldest_past_its_bound() {
+        let mut failed = FailedSet::default();
+        let job = |index: usize| key(&Location::local(format!("broken-{index}.png")), 1, Size::for_pixels(128), Job::Still(Media::Picture));
+        for index in 0..=MAX_FAILED {
+            failed.insert(job(index));
+        }
+        assert!(!failed.contains(&job(0)), "the oldest failure is forgotten first");
+        assert!(failed.contains(&job(1)));
+        assert!(failed.contains(&job(MAX_FAILED)));
+
+        failed.remove(&job(1));
+        assert!(!failed.contains(&job(1)));
+        assert_eq!(failed.matching(|key| key.location == Location::local("broken-2.png")), vec![job(2)]);
+    }
+
+    /// Ages the file at `path` so it looks `age` old, as a crash orphan or a stale thumbnail would.
+    fn aged(path: &Path, age: Duration) {
+        let when = std::time::SystemTime::now() - age;
+        std::fs::File::options().append(true).open(path).unwrap().set_modified(when).unwrap();
+    }
+
+    #[test]
+    fn the_sweep_only_takes_temporary_files_past_their_grace() {
+        let (root, dir) = folder("sweep");
+        std::fs::create_dir_all(&root).unwrap();
+        let fresh_temp = root.join("fresh.jpg.1.1.tmp");
+        let old_temp = root.join("old.jpg.1.1.tmp");
+        let stale = root.join("stale.jpg");
+        let fresh = root.join("new.jpg");
+        for path in [&fresh_temp, &old_temp, &stale, &fresh] {
+            std::fs::write(path, b"x").unwrap();
+        }
+        aged(&old_temp, TEMP_GRACE + Duration::from_secs(3600));
+        aged(&stale, Duration::from_secs((KEEP_DAYS + 1) * 24 * 60 * 60));
+
+        sweep_once(&root, std::time::SystemTime::now());
+
+        assert!(fresh_temp.exists(), "a fresh temporary may still be a concurrent instance's write");
+        assert!(!old_temp.exists(), "a temporary past its grace is a crash's");
+        assert!(!stale.exists(), "a thumbnail unmade past keeping is stale");
+        assert!(fresh.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_config_sweep_only_takes_old_atomic_orphans() {
+        assert!(is_atomic_orphan(std::ffi::OsStr::new("settings.yaml.1234.7.tmp")));
+        assert!(!is_atomic_orphan(std::ffi::OsStr::new("settings.yaml.tmp")));
+        assert!(!is_atomic_orphan(std::ffi::OsStr::new("settings.yaml.x.7.tmp")));
+        assert!(!is_atomic_orphan(std::ffi::OsStr::new("settings.yaml.1234.7")));
+        assert!(!is_atomic_orphan(std::ffi::OsStr::new("notes.tmp")));
+
+        let (_root, dir) = folder("config-sweep");
+        let old_orphan = dir.join("rsimgv.conf.1234.7.tmp");
+        let fresh_orphan = dir.join("playlist.xspf.99.3.tmp");
+        let old_other_temp = dir.join("notes.tmp");
+        let old_unmatched = dir.join("folder_sort.yaml.x.7.tmp");
+        for path in [&old_orphan, &fresh_orphan, &old_other_temp, &old_unmatched] {
+            std::fs::write(path, b"x").unwrap();
+        }
+        let week = Duration::from_secs(24 * 60 * 60);
+        aged(&old_orphan, ((CONFIG_TEMP_DAYS + 1) as u32) * week);
+        aged(&old_other_temp, 30 * week);
+        aged(&old_unmatched, 30 * week);
+
+        sweep_config_orphans_once(&dir, std::time::SystemTime::now());
+
+        assert!(!old_orphan.exists(), "an orphan past a week goes");
+        assert!(fresh_orphan.exists(), "a fresh orphan may be a live instance's write");
+        assert!(old_other_temp.exists(), "a temporary that is not an atomic write's is not ours to take");
+        assert!(old_unmatched.exists(), "a name whose pid is not a number is not an atomic write's");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_wanted_that_asks_again_while_being_asked_does_not_panic() {
+        // Asking whether the waiters for a thing still want it must not hold the waiters borrowed, or a
+        // `wanted` that asks for the same thing again — from a callback that rebuilds its cell, say — panics.
+        let thumbnails = Thumbnails::with_root(PathBuf::new());
+        let job = key(&Location::local("picture.png"), 1, Size::for_pixels(128), Job::Still(Media::Picture));
+        let reentered = Rc::new(Cell::new(false));
+        let (again_thumbnails, again_job, flag) = (thumbnails.clone(), job.clone(), reentered.clone());
+        let waiter = Waiter {
+            wanted: Rc::new(move || {
+                if !flag.replace(true) {
+                    again_thumbnails.request(again_job.clone(), None, || true, |_| {});
+                }
+                true
+            }),
+            urgent: true,
+            rank: None,
+            on_ready: Box::new(|_| {}),
+        };
+        thumbnails.inner.waiters.borrow_mut().insert(job.clone(), vec![waiter]);
+
+        glib::MainContext::new()
+            .with_thread_default(|| thumbnails.request(job.clone(), None, || true, |_| {}))
+            .expect("a fresh main context is not owned");
+
+        // The first waiter, the one it asked for again, and the request that started this: none were dropped.
+        assert_eq!(thumbnails.inner.waiters.borrow()[&job].len(), 3);
+        assert!(reentered.get());
     }
 
     #[test]

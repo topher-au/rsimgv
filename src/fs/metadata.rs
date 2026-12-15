@@ -1,6 +1,7 @@
 //! Metadata of pictures and videos: their size, duration, frame rate, codecs and bit rate. `ffprobe` reads each file
 //! once on a worker thread, and its answer is kept in a SQLite database in the user's data directory for as long as the
-//! file is unchanged. A picture's size still comes from its header when `ffprobe` is not there.
+//! file is unchanged. A picture's size still comes from its header when `ffprobe` is not there: that absence is then
+//! remembered for the life of the process, so it is not looked for again on every file.
 
 use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::{HashMap, VecDeque};
@@ -9,6 +10,7 @@ use std::io::Read;
 use std::path::Path;
 use std::process::Command;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use gtk::{gdk_pixbuf, gio, glib};
 use serde_json::Value;
@@ -210,19 +212,34 @@ impl MediaInfo {
             wanted: Rc::new(wanted),
             on_ready: Box::new(on_ready),
         };
-        let mut waiters = self.inner.waiters.borrow_mut();
-        if let Some(list) = waiters.get_mut(&key) {
-            // Already being read: this request is told too when it is. Requests that no longer want the file are
-            // dropped first, so the list does not grow each time a cell asks again.
-            list.retain(|waiter| (waiter.wanted)());
-            list.push(waiter);
+        // Already being read: this request is told too when it is. Requests that no longer want the file are
+        // dropped first, so the list does not grow each time a cell asks again. Whether they still want it is
+        // asked with no borrow held, so a `wanted` that asks for metadata again cannot panic on the borrow.
+        let existing = self
+            .inner
+            .waiters
+            .borrow()
+            .get(&key)
+            .map(|list| list.iter().map(|waiter| waiter.wanted.clone()).collect::<Vec<_>>());
+        if let Some(wanteds) = existing {
+            let mut kept = wanteds.iter().map(|wanted| wanted()).collect::<Vec<_>>().into_iter();
+            let mut waiters = self.inner.waiters.borrow_mut();
+            match waiters.get_mut(&key) {
+                Some(list) => {
+                    list.retain(|_| kept.next().unwrap_or(true));
+                    list.push(waiter);
+                }
+                // It finished while `wanted` was being asked, so this is a new request for it.
+                None => {
+                    waiters.insert(key.clone(), vec![waiter]);
+                }
+            }
             drop(waiters);
             // Asked for again while queued, so it is wanted now: it moves to the front of the queue.
             self.prioritise(path, mtime, size);
             return None;
         }
-        waiters.insert(key.clone(), vec![waiter]);
-        drop(waiters);
+        self.inner.waiters.borrow_mut().insert(key.clone(), vec![waiter]);
         self.inner.queue.borrow_mut().push_back(key);
         self.start_jobs();
         None
@@ -256,12 +273,15 @@ impl MediaInfo {
     fn next_wanted(&self) -> Option<Key> {
         loop {
             let key = self.inner.queue.borrow_mut().pop_back()?;
-            let wanted = self
+            // Asked with no borrow held, so a `wanted` that asks for metadata again (re-entering `request`)
+            // does not panic on a borrow already out.
+            let wanteds = self
                 .inner
                 .waiters
                 .borrow()
                 .get(&key)
-                .is_some_and(|list| list.iter().any(|waiter| (waiter.wanted)()));
+                .map(|list| list.iter().map(|waiter| waiter.wanted.clone()).collect::<Vec<_>>());
+            let wanted = wanteds.as_ref().is_some_and(|list| list.iter().any(|wanted| wanted()));
             if wanted {
                 return Some(key);
             }
@@ -308,13 +328,15 @@ async fn run(info: MediaInfo, key: Key) {
     let probed = gio::spawn_blocking(move || read(&work, keeps_hash)).await.ok().flatten();
     match probed {
         Some(stored) => info.finish(key, stored, true),
-        // Without ffprobe, or if it stalls, nothing is saved, so the next run asks again.
+        // `ffprobe` stalled on the file, so nothing is saved and the next run asks again. With no `ffprobe`
+        // at all, `read` still gives back what the header says, and that is saved like any other answer.
         None => info.finish(key, Stored::default(), false),
     }
 }
 
-/// The metadata of the file in `key`, read with `ffprobe`, with its content hash if `keeps_hash`. `None` if `ffprobe`
-/// cannot be run.
+/// The metadata of the file in `key`, read with `ffprobe`, with its content hash if `keeps_hash`. `None` only when
+/// `ffprobe` stalls on the file; when there is no `ffprobe` to run, the probe is empty and a picture's size still
+/// comes from its header.
 fn read(key: &Key, keeps_hash: bool) -> Option<Stored> {
     let location = &key.0;
     // `ffprobe` needs a path, so a file without one is copied to the cache.
@@ -378,21 +400,43 @@ impl MetadataStore for NoStore {
 /// are read elsewhere.
 const PROBE_TAGS: &str = "location,location-eng,com.apple.quicktime.location.ISO6709,creation_time,date";
 
-/// `ffprobe`'s answer for the file at `path`: its JSON, or `None` if it could not read the file. An error is
-/// returned when `ffprobe` cannot be run at all, or stalls on the file.
+/// Whether `ffprobe` has been looked for and not found. Looked for once per process: a running system does not gain
+/// an `ffprobe` mid-run, and asking on every file would spawn a program that is not there each time.
+static FFPROBE_ABSENT: AtomicBool = AtomicBool::new(false);
+
+/// `ffprobe`'s answer for the file at `path`: its JSON, or `None` if it could not read the file or is not there at
+/// all. An error is returned only when `ffprobe` stalls on the file.
 fn run_ffprobe(path: &Path) -> std::io::Result<Option<Value>> {
+    probe_with("ffprobe", path, true)
+}
+
+/// Runs `program` as a probe of `path`. A program that cannot be started because there is none (`NotFound`) is an
+/// empty probe, not an error — the caller carries on with it, so a picture's size comes from its header — and when
+/// `remember_absent` that absence is remembered for the life of the process (see `FFPROBE_ABSENT`).
+fn probe_with(program: &str, path: &Path, remember_absent: bool) -> std::io::Result<Option<Value>> {
+    if remember_absent && FFPROBE_ABSENT.load(Ordering::Relaxed) {
+        return Ok(None);
+    }
     let entries = format!(
         "format=duration,bit_rate:\
          stream=codec_type,codec_name,width,height,sample_aspect_ratio,avg_frame_rate,duration,bit_rate:stream_tags={PROBE_TAGS}:\
          stream_disposition=attached_pic"
     );
-    let output = run_program(
-        Command::new("ffprobe")
+    match run_program(
+        Command::new(program)
             .args(["-v", "error", "-print_format", "json", "-show_entries"])
             .arg(entries)
             .arg(path),
-    )?;
-    Ok(output.and_then(|output| serde_json::from_slice(&output).ok()))
+    ) {
+        Ok(output) => Ok(output.and_then(|output| serde_json::from_slice(&output).ok())),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            if remember_absent {
+                FFPROBE_ABSENT.store(true, Ordering::Relaxed);
+            }
+            Ok(None)
+        }
+        Err(err) => Err(err),
+    }
 }
 
 #[cfg(test)]
@@ -472,5 +516,31 @@ mod tests {
     #[test]
     fn no_probe_gives_nothing() {
         assert_eq!(MediaMetadata::from_probe(&Value::Null), MediaMetadata::default());
+    }
+
+    #[test]
+    fn without_a_probe_program_a_pictures_size_comes_from_its_header() {
+        // A program that is not there stands in for a system with no `ffprobe` (the same trick the thumbnail
+        // tests use for a missing program), without disturbing `PATH` for tests running alongside this one.
+        let dir = std::env::temp_dir().join(format!("rsimgv-metadata-no-probe-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("picture.png");
+        let pixbuf = gdk_pixbuf::Pixbuf::new(gdk_pixbuf::Colorspace::Rgb, false, 8, 640, 480).unwrap();
+        pixbuf.fill(0x3366ccff);
+        pixbuf.savev(&path, "png", &[]).unwrap();
+
+        // No program to run: an empty probe, not an error, so `read` carries on to the header.
+        let probe = probe_with("rsimgv-no-such-probe-program", &path, false).unwrap().unwrap_or(Value::Null);
+        let mut metadata = MediaMetadata::from_probe(&probe);
+        size_from_header(&mut metadata, &path);
+        assert_eq!((metadata.width, metadata.height), (Some(640), Some(480)));
+
+        // And when the absence is remembered, the flag is set and the program is not looked for again.
+        probe_with("rsimgv-no-such-probe-program", &path, true).unwrap();
+        assert!(FFPROBE_ABSENT.load(Ordering::Relaxed));
+        // Leave the process as it was found, for any other test that probes for real.
+        FFPROBE_ABSENT.store(false, Ordering::Relaxed);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
