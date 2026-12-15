@@ -88,6 +88,9 @@ pub struct PlaylistPanel {
     lengths: Rc<RefCell<Vec<glib::WeakRef<gtk::Label>>>>,
     /// The heart images in the name cells showing an item now, shown again as a favourite changes. Weak, as `lengths` is.
     hearts: Rc<RefCell<Vec<glib::WeakRef<gtk::Image>>>>,
+    /// The length column, sized to what its cells show. Shared with the cell factory, whose length labels ask for it to
+    /// be sized again when a length is read or changes.
+    length_column: Rc<RefCell<Option<gtk::ColumnViewColumn>>>,
     /// The filter that keeps the items the search field matches, and the model it filters.
     filter: gtk::CustomFilter,
     filtered: gtk::FilterListModel,
@@ -113,6 +116,7 @@ impl PlaylistPanel {
         let rows = Rc::new(RefCell::new(Vec::new()));
         let lengths = Rc::new(RefCell::new(Vec::new()));
         let hearts = Rc::new(RefCell::new(Vec::new()));
+        let length_column: Rc<RefCell<Option<gtk::ColumnViewColumn>>> = Rc::new(RefCell::new(None));
         let paths = gtk::StringList::new(&[]);
         let query = Rc::new(RefCell::new(String::new()));
         let searchable: Rc<RefCell<HashMap<String, String>>> = Rc::new(RefCell::new(HashMap::new()));
@@ -144,8 +148,11 @@ impl PlaylistPanel {
         let mut sortable = Vec::new();
         let saved_widths: Vec<i32> = settings.value("playlist.columns.widths").get().unwrap_or_default();
         for (index, (key, _, _, title, width)) in COLUMNS.into_iter().enumerate() {
-            let factory = cell_factory(index, settings, &current, &rows, &lengths, &hearts, &searchable, &filter);
+            let factory = cell_factory(index, settings, &current, &rows, &lengths, &hearts, &length_column, &searchable, &filter);
             let column = gtk::ColumnViewColumn::new(Some(title), Some(factory));
+            if index == 2 {
+                *length_column.borrow_mut() = Some(column.clone());
+            }
             column.set_resizable(width >= 0);
             // The name fills the room between the position and the length, which are sized to their contents.
             column.set_expand(index == 1);
@@ -258,6 +265,7 @@ impl PlaylistPanel {
             rows,
             lengths,
             hearts,
+            length_column,
             filter,
             filtered,
             searchable,
@@ -310,6 +318,8 @@ impl PlaylistPanel {
         *shown = items;
         crate::debug_log!("playlist-debug: refresh done items={} rows={} lengths={}", self.paths.n_items(), self.rows.borrow().len(), self.lengths.borrow().len());
         drop(shown);
+        // The items may have changed which lengths are shown, so the length column is sized to them again.
+        autosize_length_column(&self.length_column);
         // A change to the model drops the selection and the place the list was scrolled to, so they are put back as
         // they were. The items are selected by their paths, wherever they moved to, so they stay selected when the list
         // is rearranged, whether from a key, a button or a drop.
@@ -586,12 +596,56 @@ fn number_text(position: u32) -> String {
     (position + 1).to_string()
 }
 
-/// The length a time of `duration` seconds is shown as, `HH:MM:SS`, or `--:--:--` if it is not known.
+/// The length a time of `duration` seconds is shown as, `MM:SS` under an hour and `HH:MM:SS` from an hour on,
+/// or `--:--` if it is not known.
 fn length_text(duration: Option<f64>) -> String {
-    let Some(seconds) = duration.filter(|seconds| seconds.is_finite() && *seconds >= 0.0) else { return "--:--:--".to_owned() };
+    let Some(seconds) = duration.filter(|seconds| seconds.is_finite() && *seconds >= 0.0) else { return "--:--".to_owned() };
     let total = seconds.round() as u64;
     let (hours, minutes, seconds) = (total / 3600, total % 3600 / 60, total % 60);
-    format!("{hours:02}:{minutes:02}:{seconds:02}")
+    if hours > 0 {
+        format!("{hours:02}:{minutes:02}:{seconds:02}")
+    } else {
+        format!("{minutes:02}:{seconds:02}")
+    }
+}
+
+/// How wide `text` is in pixels, measured with a label of its own.
+fn text_width(text: &str) -> i32 {
+    gtk::Label::new(Some(text)).measure(gtk::Orientation::Horizontal, -1).1
+}
+
+/// Sizes the length column to its contents: as wide as the widest length the playlist shows — `MM:SS`, or `HH:MM:SS`
+/// where an item is an hour or more — and at least as wide as its heading. The cells' margins and padding, and the
+/// heading's own padding and sort marker, are allowed for.
+fn autosize_length_column(length_column: &Rc<RefCell<Option<gtk::ColumnViewColumn>>>) {
+    let Some(column) = length_column.borrow().clone() else { return };
+    let (mut short, mut long) = (false, false);
+    playlist::with(|list| {
+        for path in list.order() {
+            if !is_video(path) {
+                continue;
+            }
+            match list.duration(path).filter(|seconds| seconds.is_finite() && *seconds >= 0.0) {
+                Some(seconds) if seconds.round() >= 3600.0 => long = true,
+                _ => short = true,
+            }
+            if short && long {
+                break;
+            }
+        }
+    });
+    let mut width = text_width("Length") + 24;
+    if short {
+        width = width.max(text_width("00:00"));
+    }
+    if long {
+        width = width.max(text_width("00:00:00"));
+    }
+    // The length label's margins and the cell's padding.
+    width += 10;
+    if column.fixed_width() != width {
+        column.set_fixed_width(width);
+    }
 }
 
 /// The modification time and size of the file at `path`, which its metadata is kept against.
@@ -706,11 +760,13 @@ fn cell_factory(
     rows: &Rc<RefCell<Vec<glib::WeakRef<gtk::ListItem>>>>,
     lengths: &Rc<RefCell<Vec<glib::WeakRef<gtk::Label>>>>,
     hearts: &Rc<RefCell<Vec<glib::WeakRef<gtk::Image>>>>,
+    length_column: &Rc<RefCell<Option<gtk::ColumnViewColumn>>>,
     searchable: &Rc<RefCell<HashMap<String, String>>>,
     filter: &gtk::CustomFilter,
 ) -> gtk::SignalListItemFactory {
     let factory = gtk::SignalListItemFactory::new();
     let setup_settings = settings.clone();
+    let setup_length_column = length_column.clone();
     let mapped_current = current.clone();
     factory.connect_setup(move |_, item| {
         let Some(item) = item.downcast_ref::<gtk::ListItem>() else { return };
@@ -729,6 +785,11 @@ fn cell_factory(
             _ => EllipsizeMode::End,
         });
         label.set_hexpand(index != 0);
+        if index == 2 {
+            // A length being read or changing may make the column's contents wider or narrower.
+            let length_column = setup_length_column.clone();
+            label.connect_notify_local(Some("label"), move |_, _| autosize_length_column(&length_column));
+        }
         if index == 0 {
             let (weak, current) = (item.downgrade(), mapped_current.clone());
             label.connect_map(move |_| {
@@ -1205,4 +1266,20 @@ fn reveal_rows(view: &gtk::ColumnView, rows: &[u32]) {
         return;
     };
     view.scroll_to(target, None::<&gtk::ColumnViewColumn>, gtk::ListScrollFlags::NONE, None);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::length_text;
+
+    #[test]
+    fn lengths_under_an_hour_are_minutes_and_seconds() {
+        assert_eq!(length_text(Some(0.0)), "00:00");
+        assert_eq!(length_text(Some(65.0)), "01:05");
+        assert_eq!(length_text(Some(3599.0)), "59:59");
+        assert_eq!(length_text(Some(3599.6)), "01:00:00");
+        assert_eq!(length_text(Some(3725.0)), "01:02:05");
+        assert_eq!(length_text(None), "--:--");
+        assert_eq!(length_text(Some(-1.0)), "--:--");
+    }
 }
