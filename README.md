@@ -145,7 +145,10 @@ and <kbd>I</kbd> to add the item under the cursor to the [playlist](https://toph
 Settings are YAML in `~/.config/rsimgv/rsimgv.conf` (`RSIMGV_CONFIG` selects another file) and are applied the
 moment they change, whether from the preferences dialog, the menu or the file. Metadata and the viewing history are
 kept in `media-index.sqlite3` in the user's data directory (`RSIMGV_DATA` overrides its folder). A file that cannot
-be parsed makes the settings read-only until it is fixed, so it is never overwritten.
+be parsed makes the settings read-only until it parses again, so it is never overwritten; external edits are picked
+up even when an editor saves by replacing the file. Concurrent instances serialise their settings writes with a
+`<file>.lock` beside the settings file. A `media-index.sqlite3` written by a newer build is refused (with a log
+line) rather than rebuilt, so its history is preserved for that build.
 
 ```yaml
 window:

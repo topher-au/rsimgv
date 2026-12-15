@@ -145,7 +145,11 @@ contributes:
 
 - `api` must be `1`.
 - Plugin ids may contain lowercase letters, digits, dots and hyphens.
-- Action names become `plugin.<id>.<action>` and can be bound in the keybinding editor.
+- Action names become `plugin.<id>.<action>` and can be bound in the keybinding editor. Action ids must be
+  unique within a plugin; a manifest that repeats one is rejected.
+- `entry` must name a file inside the plugin's own directory (a symlink out of it is rejected).
+- `default_keys` are canonicalised through the chord parser (so `Ctrl+P` and `ctrl+p` are the same binding);
+  an invalid chord rejects the manifest.
 - Panel slots: `sidebar.bottom`, `browse.sidebar`, `browse.header`, `viewer.overlay`, `preferences.plugins`. Only
   `sidebar.bottom`, `browse.sidebar` and `viewer.overlay` are built so far. A `browse.sidebar` panel is in a
   sidebar on the right of the browse view, outside the playlist's, whose width can be dragged. The sidebar is
@@ -204,7 +208,9 @@ contributes:
 ```
 
 A scheme is two or more lower-case letters, digits, `+`, `-` or `.`, starting with a letter. `file`, `http`, `https`
-and the schemes GIO already serves (`sftp`, `smb`, `trash` and so on) cannot be taken.
+and the schemes GIO already serves (`sftp`, `smb`, `trash` and so on) cannot be taken. A scheme must also be unique
+across all enabled plugins: a plugin claiming a scheme another plugin already serves is skipped at load, and a
+reload that would collide is refused (the running plugin is kept).
 
 When a location of the scheme is first wanted, the plugin is started if need be and `create_filesystem(scheme)` is
 called on it. It returns an object with these methods. Every `uri` is a string.
@@ -274,7 +280,7 @@ rsimgv.ui.disconnect_all()
 rsimgv.notify(text, level="info", seconds=4)
 rsimgv.request_reload()
 rsimgv.__version__            # the version of rsimgv, such as "1.2.3"
-rsimgv.action_done(result)
+rsimgv.action_done(result, token=None)
 
 rsimgv.vfs.open(uri) -> file          # any location, read-only: read, seek, tell, close
 rsimgv.vfs.stat(uri) -> dict          # name, is_dir, size, modified
@@ -285,8 +291,24 @@ rsimgv.vfs.notify(uri, kind, to=None) # kind: added, changed, removed, moved, un
 - `host.call` runs the same methods as the JSON IPC, on the GTK main thread.
 - `ui.idle_add` is safe to call from a worker thread and runs the callback on the GTK main thread.
 - `ui.connect` and `ui.timeout_add` are tracked and cleaned up on reload.
+- The plugin context is available in every callback the host runs for the plugin — `ui.connect` and
+  `ui.timeout_add` callbacks, signal handlers, `idle_add` callbacks queued from the main thread, panel
+  destruction and deactivation — so `host.config_path()`, `host.plugin_id`, `host.generation`,
+  `ui.disconnect_all()` and friends work there. Reloading runs the old generation's callbacks out; an
+  `idle_add` callback queued by a previous generation is dropped rather than run.
 - `action_done` reports an action's result. An IPC `actions.run` waits for it and returns the result to the
-  client (up to 120 seconds); a dictionary with an `error` key becomes an error response.
+  client (up to 120 seconds); a dictionary with an `error` key becomes an error response. Called without a
+  token it resolves the in-flight sync action; a plugin finishing on its own worker thread should pass the
+  token it was handed (`rsimgv.host.action_token`, also `context["action_token"]` on a sync invocation) as
+  `action_done(result, token=...)` so nested and concurrent sync actions cannot complete each other.
+- Reloading one plugin replaces only that plugin's panels and actions; other plugins' panels are untouched.
+  Renamed or removed actions stop existing (their bindings report as unknown) and new manifest actions appear.
+- A plugin's Python module name is derived from its id with `-` and `.` escaped (`_dash_`, `_dot_`), so
+  `a-b` and `a.b` coexist; do not rely on the exact `sys.modules` name.
+- `vfs.open` files: `read(n)` never drops bytes the plugin returns past `n` (they are served by the next
+  read). Reading a whole file with `read()` is capped at 32 MiB and oversized reads past the cap fail with an
+  error instead of allocating. Change notifications are coalesced and delivered in bounded batches, so a
+  chatty plugin cannot freeze the window.
 - Plugins are trusted code. A C-extension crash can terminate rsimgv.
 
 ## IPC

@@ -59,6 +59,30 @@
 > in the step commits above; Phase 14 sweep remains. Verification so far:
 > Meson baseline build, repeated `./dev.sh cargo build`, one plain
 > `cargo build` (12.2); unit-test suite NOT run (standing instruction).
+>
+> **Progress after the second implementation session (2026-12-16):** DONE —
+> the load-time hang fix (Phase 4.3's queued `start_check` callbacks multiplied
+> whole-tree restyles; deduped at the `expandable_of` call site, OS name cached;
+> verified by isolated-config repro: main thread idles, no spin), a
+> preferences-open panic fix found in manual use (`RefCell` borrow in a match
+> scrutinee living across its arms; hoisted, other scrutinee sites audited,
+> verified by activating the `preferences` action over D-Bus), Phase 6
+> (6.1 window-keyed slots, 6.2 preview/held-click/thumbnail scoping, 6.3
+> config fan-out, 6.4 socket inode guard; 6.5 verified present), Phase 7
+> (7A.1–7A.7 context/generations/token `action_done`/reload/unload/manifest,
+> 7B.1–7B.6 VFS robustness — compat shims keep bundled examples working
+> unchanged), Phase 8 remainder (8.2 flock, 8.3 merge honesty incl. S2/S3 per
+> D5 default, 8.4 parent-dir watcher, 8.6 single shared SQLite handle incl.
+> `RemoteInfo`, 8.8 IPC batch atomicity, 10.7 leftover casts), Phase 9
+> remainder (9.1 remote offload via `dispatch`, 9.2 upscaled LRU + async
+> hashing, 9.4 cancellable chunked reads + generation-stamped RAII slots,
+> 9.6 bounded listing channel, `read` 256 MiB cap, mpv reply-line cap), and
+> the Phase 13 verdicts + Phase 14.1/14.2 sweep recorded below. Verification:
+> repeated warning-free `./dev.sh cargo build` and Meson builds, hang repro
+> re-run clean on the final tree, isolated two-window launch smoke. Unit-test
+> suite NOT run (not authorised at the Phase 14 gate); manual GUI matrix
+> (two-window playback independence, SVP on/off, GL rotation/teardown,
+> plugin reload/disable with a GUI) NOT exercised — see Phase 14.3.
 
 ## How to use this plan
 
@@ -910,6 +934,43 @@ its fix (if any) is attempted; fixes already scheduled elsewhere cross-ref.
   free); record driver evidence.
 - **13.7 E-§4.27 latent render-thread orphan** — guarded in 6.5; record
   single-call-site verification.
+
+**Verdicts recorded (2026-12-16, second session):**
+
+- **13.1 S1 (watcher inode):** confirmed and fixed in 8.4 — the settings
+  monitor now watches the parent directory filtered by basename; a test
+  covers an external rename-over edit being observed.
+- **13.2 S2/S3:** decided per D5 default in 8.3 — a successful `refresh()`
+  of a previously unparseable file clears `writable` (settings writable
+  again without restart); a settings file that existed at startup and is
+  missing at `apply` time is an error, while one missing at startup stays
+  "create on first save". Documented in README's Configuration section.
+- **13.3 S5 (YAML depth):** capped in 8.10 (depth 100 ⇒ corrupt-document
+  path); settings documents in this app are shallow by construction.
+- **13.4 S6 (media edges):** cheap clamps/checks landed in 10.8 rather than
+  full proofs. Residual risk: hand-corrupted state files only (truncated
+  buffers, out-of-range zoom/speed) — accepted, since all writers are
+  in-tree and validate on load.
+- **13.5 S7 (f64 sizes):** fixed in 10.8 — search size comparisons use
+  `i128`; no wont-fix needed.
+- **13.6 E-§4.12 suspected cycles:** downgraded in 3.7 regardless (the fix
+  was free; no live cycle was demonstrated by the driver).
+- **13.7 E-§4.27:** verified at the single `start_renderer` call site —
+  the previous renderer is stopped/joined before replacement (Phase 11
+  work, re-verified in Phase 6); `set_wakeup` is debug_asserted set-once.
+
+**Phase 14.1 grep-audit results (2026-12-16, final tree):** zero
+`OnceLock<Option<…>>` caching transient failures remain (the one survivor,
+`fs_tree`'s OS-name cache, caches a missing `/etc/os-release` key — not a
+transient failure — and is documented in code); zero unbounded
+`read_to_end`/`read_line` on untrusted input remain (plugin VFS reads cap
+at 32 MiB, `blocking::read` at 256 MiB, mpv reply lines and IPC lines are
+capped); every production `expect` is an internal invariant (signal
+argument unpacking, set-once fields, template objects, literal CStrings,
+startup resource/display) — none reachable from user input. The only
+unstored settings `connect_changed` ids are `main.rs`'s IPC/thumbnail
+handlers, registered once at startup on the process-lifetime settings and
+never disconnected by design.
 
 ---
 
