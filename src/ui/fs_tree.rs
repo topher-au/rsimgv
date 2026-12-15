@@ -100,6 +100,10 @@ mod imp {
         pub(super) selection: RefCell<Option<gtk::SingleSelection>>,
         /// Bumped by each reveal, so a reveal that is overtaken by a newer one selects nothing.
         pub(super) reveal_generation: Cell<u64>,
+        /// Folders whose subdir check is running and whose row-restyle callback is already queued.
+        /// Without this, styling a row whose check is still running queues another whole-tree
+        /// restyle per row per completion — the callbacks multiply into a main-thread spin.
+        pub(super) check_pending: RefCell<std::collections::HashSet<Location>>,
         /// Where a row sat when an arrow press began, restored once the toggle has laid out.
         pub(super) pending_anchor: RefCell<Option<Anchor>>,
         pub(super) filter: RefCell<Option<gtk::CustomFilter>>,
@@ -783,9 +787,14 @@ impl FsTree {
     /// `None` means the answer is not known yet; the row is restyled once it is.
     fn expandable_of(&self, node: &FsNode) -> Option<bool> {
         let known = node.expandable(self.show_hidden());
-        if known.is_none() {
+        let queued = known.is_none() && self.imp().check_pending.borrow_mut().insert(node.location().clone());
+        if queued {
             let tree = self.clone();
-            node.start_check(move || tree.restyle_rows());
+            let pending = node.location().clone();
+            node.start_check(move || {
+                tree.imp().check_pending.borrow_mut().remove(&pending);
+                tree.restyle_rows();
+            });
         }
         known
     }
@@ -915,8 +924,11 @@ fn friendly_root(path: &Location) -> Option<(&'static str, String)> {
         return Some(("user-home-symbolic", user));
     }
     if *path == Location::local(FILESYSTEM_ROOT) {
-        let os = glib::os_info("PRETTY_NAME")?;
-        return Some(("drive-harddisk-symbolic", os.to_string()));
+        // Read once per process: restyling rows is frequent, and os_info re-reads /etc/os-release
+        // from disk every call.
+        static OS_NAME: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+        let os = OS_NAME.get_or_init(|| glib::os_info("PRETTY_NAME").map(|name| name.to_string())).as_ref()?;
+        return Some(("drive-harddisk-symbolic", os.clone()));
     }
     None
 }
