@@ -5067,7 +5067,10 @@ impl Window {
     /// second one would stack a duplicate set on the shared `Settings`.
     fn present_preferences(&self, page: Option<&str>) {
         if let Some(settings) = self.imp().settings.get() {
-            let dialog = match self.imp().preferences_dialog.borrow().as_ref().and_then(glib::WeakRef::upgrade) {
+            // Bound first: a `borrow()` temporary in the match scrutinee would live across the arms and
+            // panic on the `borrow_mut()` that records a newly built dialog.
+            let existing = self.imp().preferences_dialog.borrow().as_ref().and_then(glib::WeakRef::upgrade);
+            let dialog = match existing {
                 Some(dialog) => dialog,
                 None => {
                     let dialog = PreferencesDialog::new(settings);
