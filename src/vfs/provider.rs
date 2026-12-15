@@ -120,6 +120,9 @@ pub struct Metadata {
     /// Performers another system knows the file by, in the order it gives them, such as a Stash scene's.
     /// Empty where none are known.
     pub performers: Vec<String>,
+    /// The title another system knows the file by, such as a Stash scene's, where it has one separate from
+    /// its name in this filesystem. `None` where it has none: an ordinary file has none.
+    pub title: Option<String>,
 }
 
 /// What another system knows of a file that the app does not hold itself, looked up on demand for the item in
@@ -133,6 +136,8 @@ pub struct Enrichment {
     pub rating: Option<u8>,
     pub views: u64,
     pub watched_seconds: f64,
+    /// The title another system knows the file by, such as a Stash scene's, where it has one.
+    pub title: Option<String>,
 }
 
 impl Metadata {
@@ -180,6 +185,35 @@ pub struct Capabilities {
     pub edit_tags: bool,
     /// Whether a file's performers can be changed through `set_performers`.
     pub edit_performers: bool,
+    /// Whether a file's editable properties can be changed through `set_properties`.
+    pub edit_properties: bool,
+    /// Whether a file has a still picture another system holds for it, fetched through `remote_cover`
+    /// and replaced through `set_remote_cover`, such as a Stash scene's cover image.
+    pub remote_cover: bool,
+}
+
+/// How an editable property is edited.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum PropertyKind {
+    /// One line of text.
+    #[default]
+    Text,
+    /// Several lines of text.
+    Multiline,
+    /// A choice of on or off; the value is `true` or `false`.
+    Bool,
+}
+
+/// One property of a file that its filesystem lets the user change, as the property editor shows it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct EditableProperty {
+    /// The name the filesystem knows the property by, such as `title`.
+    pub key: String,
+    /// What the property is called where it is shown.
+    pub label: String,
+    /// Its value now, as text: for a `Bool` property, `true` or `false`.
+    pub value: String,
+    pub kind: PropertyKind,
 }
 
 /// What happened to a file.
@@ -282,6 +316,31 @@ pub trait Provider: Send + Sync {
 
     /// Gives the file at `location` exactly `performers`, taking away the ones it had that are not among them.
     fn set_performers(&self, _location: &Location, _performers: &[String]) -> Result<(), VfsError> {
+        Err(VfsError::Unsupported)
+    }
+
+    /// The properties of the file at `location` that can be changed through `set_properties`, with their
+    /// values now. Empty where there are none to change.
+    fn editable_properties(&self, _location: &Location) -> Result<Vec<EditableProperty>, VfsError> {
+        Err(VfsError::Unsupported)
+    }
+
+    /// Gives the file at `location` the given properties, each a property's key and its new value as text:
+    /// for a `Bool` property, `true` or `false`. Only the properties named are changed.
+    fn set_properties(&self, _location: &Location, _properties: &[(String, String)]) -> Result<(), VfsError> {
+        Err(VfsError::Unsupported)
+    }
+
+    /// A still picture another system holds for the file at `location`, as encoded image bytes, or `None`
+    /// where it has none: such as a Stash scene's cover image, shown as a video's thumbnail where the
+    /// user has chosen no frame of their own for it.
+    fn remote_cover(&self, _location: &Location) -> Option<Vec<u8>> {
+        None
+    }
+
+    /// Replaces the still picture another system holds for the file at `location`, given as encoded image
+    /// bytes, with `image`.
+    fn set_remote_cover(&self, _location: &Location, _image: &[u8]) -> Result<(), VfsError> {
         Err(VfsError::Unsupported)
     }
 

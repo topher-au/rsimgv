@@ -25,8 +25,8 @@ pub use gvfs::mount;
 pub use local::LocalProvider;
 pub use location::{Location, LOCAL_SCHEME};
 pub use provider::{
-    Cancel, Capabilities, Change, ChangeSink, Child, Enrichment, FileKind, Metadata, PropertyGroup, Provider, ReadSeek, Usage, VfsError,
-    WatchGuard,
+    Cancel, Capabilities, Change, ChangeSink, Child, EditableProperty, Enrichment, FileKind, Metadata, PropertyGroup, PropertyKind,
+    Provider, ReadSeek, Usage, VfsError, WatchGuard,
 };
 
 /// A file type that a scheme opens as though it were a folder.
@@ -229,12 +229,17 @@ fn all_providers() -> Vec<(String, Arc<dyn Provider>)> {
 /// Whether any provider can change the tags of the file at `location`: its own, or another that looks files
 /// up wherever they are, such as Stash matching a local file by its hash. For the main thread.
 pub fn tags_editable(location: &Location) -> bool {
-    capabilities(location).edit_tags || !editors(true).is_empty()
+    capabilities(location).edit_tags || !editors(Editable::Tags).is_empty()
 }
 
 /// Whether any provider can change the performers of the file at `location`, as `tags_editable` is for tags.
 pub fn performers_editable(location: &Location) -> bool {
-    capabilities(location).edit_performers || !editors(false).is_empty()
+    capabilities(location).edit_performers || !editors(Editable::Performers).is_empty()
+}
+
+/// Whether any provider can change the editable properties of the file at `location`, as `tags_editable` is for tags.
+pub fn properties_editable(location: &Location) -> bool {
+    capabilities(location).edit_properties || !editors(Editable::Properties).is_empty()
 }
 
 /// What another system knows of the file at `location`, looked up through every provider: the file's own
@@ -257,15 +262,27 @@ pub async fn enrich(location: &Location) -> Option<Enrichment> {
     .flatten()
 }
 
-/// The providers that can change the tags (`tags`) or the performers of a file at any location, by looking
-/// it up as `enrich` does.
-fn editors(tags: bool) -> Vec<Arc<dyn Provider>> {
+/// What a file can be given through a provider that looks it up wherever it is, as `enrich` does.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Editable {
+    Tags,
+    Performers,
+    Properties,
+}
+
+/// The providers that can change the `kind` of a file at any location, by looking it up as `enrich` does.
+fn editors(kind: Editable) -> Vec<Arc<dyn Provider>> {
     all_providers()
         .into_iter()
         .map(|(_, provider)| provider)
         .filter(|provider| {
             let capabilities = provider.capabilities();
-            (if tags { capabilities.edit_tags } else { capabilities.edit_performers }) && provider.has_enrich()
+            let capable = match kind {
+                Editable::Tags => capabilities.edit_tags,
+                Editable::Performers => capabilities.edit_performers,
+                Editable::Properties => capabilities.edit_properties,
+            };
+            capable && provider.has_enrich()
         })
         .collect()
 }
@@ -276,7 +293,7 @@ pub async fn available_tags(location: &Location) -> Result<Vec<String>, VfsError
     if capabilities(location).edit_tags {
         return run(location, |provider, location| provider.available_tags(location)).await;
     }
-    let editors = editors(true);
+    let editors = editors(Editable::Tags);
     let location = location.clone();
     gio::spawn_blocking(move || {
         for provider in &editors {
@@ -295,7 +312,7 @@ pub async fn available_performers(location: &Location) -> Result<Vec<String>, Vf
     if capabilities(location).edit_performers {
         return run(location, |provider, location| provider.available_performers(location)).await;
     }
-    let editors = editors(false);
+    let editors = editors(Editable::Performers);
     let location = location.clone();
     gio::spawn_blocking(move || {
         for provider in &editors {
@@ -316,7 +333,7 @@ pub async fn set_tags(location: &Location, tags: &[String]) -> Result<(), VfsErr
         let tags = tags.to_vec();
         return run(location, move |provider, location| provider.set_tags(location, &tags)).await;
     }
-    let editors = editors(true);
+    let editors = editors(Editable::Tags);
     let (location, tags) = (location.clone(), tags.to_vec());
     gio::spawn_blocking(move || {
         for provider in &editors {
@@ -336,11 +353,138 @@ pub async fn set_performers(location: &Location, performers: &[String]) -> Resul
         let performers = performers.to_vec();
         return run(location, move |provider, location| provider.set_performers(location, &performers)).await;
     }
-    let editors = editors(false);
+    let editors = editors(Editable::Performers);
     let (location, performers) = (location.clone(), performers.to_vec());
     gio::spawn_blocking(move || {
         for provider in &editors {
             if let Ok(()) = provider.set_performers(&location, &performers) {
+                return Ok(());
+            }
+        }
+        Err(VfsError::Unsupported)
+    })
+    .await
+    .unwrap_or_else(|_| Err(VfsError::Other("The filesystem provider failed".to_owned())))
+}
+
+/// The editable properties of the file at `location`, as its filesystem offers them for changing. A filesystem
+/// that cannot change properties of its own files is passed over for one that looks the file up wherever it is.
+pub async fn editable_properties(location: &Location) -> Result<Vec<EditableProperty>, VfsError> {
+    if capabilities(location).edit_properties {
+        return run(location, |provider, location| provider.editable_properties(location)).await;
+    }
+    let editors = editors(Editable::Properties);
+    let location = location.clone();
+    gio::spawn_blocking(move || {
+        for provider in &editors {
+            if let Ok(properties) = provider.editable_properties(&location) {
+                return Ok(properties);
+            }
+        }
+        Err(VfsError::Unsupported)
+    })
+    .await
+    .unwrap_or_else(|_| Err(VfsError::Other("The filesystem provider failed".to_owned())))
+}
+
+/// Gives the file at `location` the given properties, as `set_tags` is for tags.
+pub async fn set_properties(location: &Location, properties: &[(String, String)]) -> Result<(), VfsError> {
+    if capabilities(location).edit_properties {
+        let properties = properties.to_vec();
+        return run(location, move |provider, location| provider.set_properties(location, &properties)).await;
+    }
+    let editors = editors(Editable::Properties);
+    let (location, properties) = (location.clone(), properties.to_vec());
+    gio::spawn_blocking(move || {
+        for provider in &editors {
+            if let Ok(()) = provider.set_properties(&location, &properties) {
+                return Ok(());
+            }
+        }
+        Err(VfsError::Unsupported)
+    })
+    .await
+    .unwrap_or_else(|_| Err(VfsError::Other("The filesystem provider failed".to_owned())))
+}
+
+thread_local! {
+    /// The titles another system is known to give each file, for the main thread: `Some(None)` where it was
+    /// asked and it has none, where an absent entry means it has not been asked yet.
+    static REMOTE_TITLES: RefCell<HashMap<Location, Option<String>>> = RefCell::new(HashMap::new());
+    /// What is still waiting to be told of a file's remote title, while it is being looked up.
+    static REMOTE_TITLE_WAITING: RefCell<HashMap<Location, Vec<Rc<dyn Fn(Option<String>)>>>> = RefCell::new(HashMap::new());
+}
+
+/// The title another system is known to give the file at `location`, where one was looked up: `Some(None)`
+/// where it was asked and there is none, and `None` where it has not been asked yet. For the main thread.
+pub fn cached_remote_title(location: &Location) -> Option<Option<String>> {
+    REMOTE_TITLES.with(|titles| titles.borrow().get(location).cloned())
+}
+
+/// Notes the title another system gives the file at `location`, telling whatever was waiting for it. For the main thread.
+pub fn set_cached_remote_title(location: &Location, title: Option<String>) {
+    REMOTE_TITLES.with(|titles| {
+        let mut titles = titles.borrow_mut();
+        if titles.len() >= 50_000 {
+            titles.clear();
+        }
+        titles.insert(location.clone(), title.clone());
+    });
+    let waiting = REMOTE_TITLE_WAITING.with(|waiting| waiting.borrow_mut().remove(location).unwrap_or_default());
+    for ready in waiting {
+        ready(title.clone());
+    }
+}
+
+/// Looks up the title another system gives the file at `location`, calling `ready` with it on the main loop:
+/// at once where it is already known, and otherwise once it has been looked up through `enrich` — which is
+/// asked for only once per file, however many ask. For the main thread.
+pub fn request_remote_title(location: &Location, ready: impl Fn(Option<String>) + 'static) {
+    if let Some(title) = cached_remote_title(location) {
+        ready(title);
+        return;
+    }
+    let ready: Rc<dyn Fn(Option<String>)> = Rc::new(ready);
+    let looking = REMOTE_TITLE_WAITING.with(|waiting| {
+        let mut waiting = waiting.borrow_mut();
+        if waiting.contains_key(location) {
+            waiting.get_mut(location).expect("just checked").push(ready);
+            false
+        } else {
+            waiting.insert(location.clone(), vec![ready]);
+            true
+        }
+    });
+    if !looking {
+        return;
+    }
+    let location = location.clone();
+    glib::spawn_future_local(async move {
+        let title = enrich(&location)
+            .await
+            .and_then(|enriched| enriched.title)
+            .map(|title| title.trim().to_owned())
+            .filter(|title| !title.is_empty());
+        set_cached_remote_title(&location, title);
+    });
+}
+
+/// Replaces the still picture another system holds for the file at `location` with `image`, through its own
+/// filesystem if it can, and otherwise through one that holds such a picture wherever it finds the file.
+pub async fn set_remote_cover(location: &Location, image: &[u8]) -> Result<(), VfsError> {
+    if capabilities(location).remote_cover {
+        let image = image.to_vec();
+        return run(location, move |provider, location| provider.set_remote_cover(location, &image)).await;
+    }
+    let providers: Vec<Arc<dyn Provider>> = all_providers()
+        .into_iter()
+        .map(|(_, provider)| provider)
+        .filter(|provider| provider.capabilities().remote_cover && provider.has_enrich())
+        .collect();
+    let (location, image) = (location.clone(), image.to_vec());
+    gio::spawn_blocking(move || {
+        for provider in &providers {
+            if let Ok(()) = provider.set_remote_cover(&location, &image) {
                 return Ok(());
             }
         }
@@ -398,6 +542,22 @@ pub mod blocking {
 
     pub fn free_space(location: &Location) -> Option<u64> {
         provider_for(location).ok()?.free_space(location)
+    }
+
+    /// A still picture another system holds for the file at `location`, as encoded image bytes: its own
+    /// filesystem first, then any that look files up wherever they are, as `enrich` does.
+    pub fn remote_cover(location: &Location) -> Option<Vec<u8>> {
+        let mut providers: Vec<Arc<dyn Provider>> = read_registry().providers.values().cloned().collect();
+        providers.sort_by_key(|provider| !provider.capabilities().remote_cover);
+        if let Some(own) = registered(location) {
+            providers.retain(|provider| !Arc::ptr_eq(provider, &own));
+            providers.insert(0, own);
+        }
+        providers
+            .iter()
+            .filter(|provider| provider.capabilities().remote_cover)
+            .filter_map(|provider| provider.remote_cover(location))
+            .find(|image| !image.is_empty())
     }
 
     pub fn local_copy(location: &Location) -> Result<PathBuf, VfsError> {

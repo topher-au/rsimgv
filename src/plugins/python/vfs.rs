@@ -20,8 +20,8 @@ use pyo3::types::{PyAny, PyBytes, PyDict, PyModule};
 
 use super::api;
 use crate::vfs::{
-    self, Cancel, Capabilities, Change, ChangeSink, Enrichment, FileKind, Location, Metadata, PropertyGroup, Provider, ReadSeek,
-    VfsError, WatchGuard,
+    self, Cancel, Capabilities, Change, ChangeSink, EditableProperty, Enrichment, FileKind, Location, Metadata, PropertyGroup,
+    PropertyKind, Provider, ReadSeek, VfsError, WatchGuard,
 };
 
 /// Files given to the app per batch of a listing.
@@ -132,6 +132,8 @@ impl PythonProvider {
             set_mode: bound.hasattr("set_mode")?,
             edit_tags: bound.hasattr("set_tags")?,
             edit_performers: bound.hasattr("set_performers")?,
+            edit_properties: bound.hasattr("set_properties")?,
+            remote_cover: bound.hasattr("remote_cover")?,
         };
         let shared = Arc::new(Shared {
             plugin: plugin.to_owned(),
@@ -216,6 +218,7 @@ fn metadata(file: &Bound<'_, PyAny>, name: Option<std::ffi::OsString>) -> PyResu
         tags: field(file, "tags")?.unwrap_or_default(),
         rating: field::<i64>(file, "rating")?.map(|rating| rating.clamp(1, 100) as u8),
         performers: field(file, "performers")?.unwrap_or_default(),
+        title: field(file, "title")?,
     })
 }
 
@@ -317,6 +320,72 @@ impl Provider for PythonProvider {
         .ok_or(VfsError::Unsupported)
     }
 
+    fn editable_properties(&self, location: &Location) -> Result<Vec<EditableProperty>, VfsError> {
+        let properties = self.optional("editable_properties", |object| {
+            let mut properties = Vec::new();
+            for property in object.call_method1("editable_properties", (location.uri(),))?.try_iter()? {
+                let property = property?;
+                let property = property.cast::<PyDict>().map_err(|_| PyValueError::new_err("an editable property must be a dictionary"))?;
+                let key: String = field(property, "key")?.unwrap_or_default();
+                if key.is_empty() {
+                    continue;
+                }
+                let label: String = field(property, "label")?.unwrap_or_else(|| key.clone());
+                // A bool property's value may be given as one, or as the text `true` or `false`.
+                let value = match property.get_item("value")? {
+                    Some(value) if value.is_none() => String::new(),
+                    Some(value) => match value.extract::<bool>() {
+                        Ok(on) => if on { "true" } else { "false" }.to_owned(),
+                        Err(_) => value.extract::<String>().unwrap_or_default(),
+                    },
+                    None => String::new(),
+                };
+                let kind = match field::<String>(property, "kind")?.as_deref() {
+                    Some("multiline") => PropertyKind::Multiline,
+                    Some("bool") => PropertyKind::Bool,
+                    _ => PropertyKind::Text,
+                };
+                properties.push(EditableProperty { key, label, value, kind });
+            }
+            Ok(properties)
+        })?;
+        properties.ok_or(VfsError::Unsupported)
+    }
+
+    fn set_properties(&self, location: &Location, properties: &[(String, String)]) -> Result<(), VfsError> {
+        self.optional("set_properties", |object| {
+            let given = pyo3::types::PyDict::new(object.py());
+            for (key, value) in properties {
+                given.set_item(key, value)?;
+            }
+            object.call_method1("set_properties", (location.uri(), given)).map(|_| ())
+        })?
+        .ok_or(VfsError::Unsupported)
+    }
+
+    fn remote_cover(&self, location: &Location) -> Option<Vec<u8>> {
+        if !self.capabilities.remote_cover {
+            return None;
+        }
+        self.optional("remote_cover", |object| {
+            let image = object.call_method1("remote_cover", (location.uri(),))?;
+            if image.is_none() {
+                return Ok(None);
+            }
+            Ok(Some(image.extract::<Vec<u8>>()?))
+        })
+        .ok()
+        .flatten()
+        .flatten()
+    }
+
+    fn set_remote_cover(&self, location: &Location, image: &[u8]) -> Result<(), VfsError> {
+        self.optional("set_remote_cover", |object| {
+            object.call_method1("set_remote_cover", (location.uri(), pyo3::types::PyBytes::new(object.py(), image))).map(|_| ())
+        })?
+        .ok_or(VfsError::Unsupported)
+    }
+
     fn has_enrich(&self) -> bool {
         self.has_enrichment
     }
@@ -337,6 +406,7 @@ impl Provider for PythonProvider {
                 rating: field::<i64>(enriched, "rating")?.map(|rating| rating.clamp(1, 100) as u8),
                 views: field::<u64>(enriched, "views")?.unwrap_or(0),
                 watched_seconds: field::<f64>(enriched, "watched_seconds")?.unwrap_or(0.0),
+                title: field(enriched, "title")?,
             }))
         })?;
         Ok(found.flatten())
@@ -602,6 +672,7 @@ fn stat<'py>(py: Python<'py>, uri: &str) -> PyResult<Bound<'py, PyDict>> {
     result.set_item("tags", file.tags)?;
     result.set_item("performers", file.performers)?;
     result.set_item("rating", file.rating)?;
+    result.set_item("title", file.title)?;
     Ok(result)
 }
 

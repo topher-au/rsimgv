@@ -36,7 +36,7 @@ fn file(location: &Location) -> gio::File {
 impl Provider for GioProvider {
     fn capabilities(&self) -> Capabilities {
         // What a particular place allows is only found out by trying.
-        Capabilities { watch: true, delete: true, set_mode: true, edit_tags: false, edit_performers: false }
+        Capabilities { watch: true, delete: true, set_mode: true, edit_tags: false, edit_performers: false, edit_properties: false, remote_cover: false }
     }
 
     fn list(&self, dir: &Location, cancel: &Cancel, batch: &mut dyn FnMut(Vec<Metadata>)) -> Result<(), VfsError> {
