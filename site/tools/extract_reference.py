@@ -188,7 +188,7 @@ SECTIONS = [
     ("Browsing", [
         "browse.show-hidden", "browse.media-only", "browse.show-images", "browse.show-videos",
         "browse.show-directories", "browse.collapse-on-navigate", "browse.item-size",
-        "browse.filename-display", "browse.video-frame-previews",
+        "browse.filename-display", "browse.video-frame-previews", "browse.rating-badges", "browse.remote-titles",
         "browse.info.layout", "browse.info.fields",
         "browse.sort.by", "browse.sort.order", "browse.sort.remember-per-folder",
         "browse.folder-previews.enabled", "browse.folder-previews.count", "browse.folder-previews.fit",

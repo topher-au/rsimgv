@@ -97,6 +97,31 @@ there fill in what rsimgv does not hold — in the tooltip, the status bar, the 
 rsimgv's own records still win where it has any, and nothing is read back into them: the lookup only shows, and
 **Edit Tags**/**Edit Performers** on such a file changes those of the scene it matched.
 
+## Titles, properties and cover images
+
+A scene's or image's title is shown for a file on this computer that the server also has, in place of its file name
+in the browse view, the playlist's name column and the thumbnail bar — while the folder is still loading and the
+titles are being fetched, items simply show their file names, and each one is replaced by its title as it arrives.
+The **Toggle Remote Titles** action (no default key) and **Browsing → Items → Show remote titles** in the preferences
+turn this off. A title given to an item in the playlist itself still stands over the server's. Files are still sorted
+and found by their file names, and by their remote titles too where those were looked up.
+
+Titles and the rest of what the server says of a file are asked for in batches — one request for a folder's worth of
+files, gathered as they are shown — and kept in rsimgv's metadata database for a week, so a folder already asked about
+shows them at once on later runs, without asking the server again. Anything changed through rsimgv itself, such as a
+title edited below, is updated there at once; asking for the item in the viewer always asks the server afresh.
+
+The **Edit Properties** action (no default key) opens a window on the item in front of you — the one the viewer
+shows, or the one under the cursor while browsing — with its title, code, details, director (a scene) or photographer
+(an image), date, URLs and organized flag, as the server holds them. Saving sends only what changed, to the matching
+scene or image, for a file on this computer as for one opened from Stash. Rating is not among them, as what rsimgv
+holds of it is the truth and syncing sends it.
+
+A scene's cover image is shown as its thumbnail — in the browse view and the thumbnail bar alike — where no frame
+was chosen for the video locally with **Set Current Frame as Thumbnail**; a frame chosen locally is the thumbnail,
+as before. Choosing a frame locally also sends it to the server as the scene's cover image, replacing the one it had,
+so the two stay in step. Where the scene has no cover, the thumbnail is made from the video as before.
+
 ## Properties
 
 The properties window of a scene or an image shows everything the server knows of it: its details, ratings and play
@@ -108,7 +133,8 @@ removed from the addresses shown. This needs the server to allow GraphQL introsp
 
 ## Limits
 
-- Files are never changed or deleted. The rating, plays, time watched and `Favourite` tag of a scene are written to Stash by syncing, replaced with what rsimgv holds; tags are changed on the server only when you save them in **Edit Tags**.
+- Files are never changed or deleted on this computer. The rating, plays, time watched and `Favourite` tag of a scene are written to Stash by syncing, replaced with what rsimgv holds; tags, performers and properties are changed on the server only when they are saved through **Edit Tags**, **Edit Performers** or **Edit Properties**, and a scene's cover image is replaced when a thumbnail frame is chosen locally.
+- A file on this computer is matched to its scene, not its image, for titles, tags, performers, properties and covers, as syncing matches it: an image opened from Stash itself has all of them.
 - Videos not on this computer are played from the server directly. `ffmpeg` and `ffprobe` also read them there to
   make thumbnails, so a large folder makes many requests the first time.
 - **The API key is visible while videos are streamed.** `ffmpeg`, `ffprobe` and the player are given an address with the

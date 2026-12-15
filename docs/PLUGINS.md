@@ -221,7 +221,12 @@ called on it. It returns an object with these methods. Every `uri` is a string.
 | `performers(uri)` | The file's performers, as a list of strings. Without it, a `performers` list in the file's dictionary is used. |
 | `available_performers(uri)` | Every performer the file could be given, as a list of strings, for the performer editor. |
 | `set_performers(uri, performers)` | Gives the file exactly `performers`. With it, the editor is offered, and the `edit_performers` capability is reported. |
-| `enrich(uri)` | What another system knows of a file at any location — a dictionary with `tags`, `performers`, `rating` (1 to 100), `views` and `watched_seconds` — or `None`. Asked for the item in front of the user, wherever it is: a filesystem marks itself able to enrich by having this method, and is then also asked for available tags and tag changes of files it matched elsewhere. |
+| `editable_properties(uri)` | The properties of the file that can be changed, as dictionaries with `key`, `label`, `value` and `kind` (`text`, `multiline` or `bool`; a bool's value is `true` or `false`, given as one or as text), for the property editor. |
+| `set_properties(uri, properties)` | Gives the file the properties named in the dictionary of keys to new values, as text. With it, the editor is offered, and the `edit_properties` capability is reported. |
+| `remote_cover(uri)` | A still picture another system holds for the file, as encoded image bytes, or `None`: shown as a video's thumbnail where no frame was chosen for it locally. |
+| `set_remote_cover(uri, data)` | Replaces that picture with the encoded image bytes `data`: a frame chosen locally for a video's thumbnail is sent this way. With `remote_cover`, the `remote_cover` capability is reported. |
+| `enrich(uri)` | What another system knows of a file at any location — a dictionary with `title`, `tags`, `performers`, `rating` (1 to 100), `views` and `watched_seconds` — or `None`. Asked for the item in front of the user, wherever it is: a filesystem marks itself able to enrich by having this method, and is then also asked for available tags and tag changes of files it matched elsewhere. What it answers is kept locally for a week and shown from there until it goes stale, except where one file is asked for on its own. |
+| `enrich_many(uris)` | What it knows of each of a list of addresses, as a dictionary by address to the same dictionaries as `enrich`, asked for together — used for the titles shown across a folder, so a filesystem with a server asks once for many files. Without it, each file is asked for on its own. |
 | `local_path(uri)` | A path at which other programs can read the file, or `None`. |
 | `delete(uri)` | Deletes the file. Without it, the app does not offer to. |
 | `set_mode(uri, mode)` | Sets the permission bits. Without it, permissions cannot be changed. |
@@ -231,7 +236,8 @@ called on it. It returns an object with these methods. Every `uri` is a string.
 A file's dictionary has `name` (without any `/`), and optionally `is_dir`, `size`, `modified`, `accessed` and
 `created` (seconds since the epoch), `content_type` (guessed from the name otherwise), `display_name`, `hidden`,
 `is_symlink`, `symlink_target`, `mode`, `owner`, `group`, `tags` and `performers` (lists of strings another
-system knows the file by, shown in the status bar and the browse tooltip) and `rating` (1 to 100).
+system knows the file by, shown in the status bar and the browse tooltip), `title` (the title another system
+knows the file by, shown in its place where remote titles are shown) and `rating` (1 to 100).
 
 Raise `FileNotFoundError` for a file that is not there and `PermissionError` for one that may not be read. Any other
 exception is printed and shown as the reason the operation failed.
@@ -308,7 +314,14 @@ key in its settings. What rsimgv holds of a file — its rating, views, time wat
 sent to the matching scene, replacing what the server holds, a favourite as a `Favourite` tag; the **Export all data to
 Stash** button in its settings sends everything at once. A scene's or image's tags and performers are shown in the
 status bar and the browse tooltip, and the **Edit Tags** and **Edit Performers** actions change them on the server;
-for a file on this computer that the server also has, they are looked up by oshash the same way. A file that is also on this computer, at the server's path and with the same oshash, is read from disk.
+for a file on this computer that the server also has, they are looked up by oshash the same way. A scene's or image's
+title is likewise shown for such a file in place of its file name, in the browse view, the playlist and the thumbnail
+bar, where remote titles are shown: the **Toggle Remote Titles** action and the *Show remote titles* setting turn that
+off. Titles and the rest of what the server says are asked for in batches and kept locally for a week, so a folder
+already asked about shows them at once. The **Edit Properties** action changes a scene's or image's title, code,
+details, director or photographer, date, URLs and organized flag on the server. A scene's cover image is shown as its
+thumbnail where no frame was chosen for it locally, and a frame chosen locally is sent to the server as its cover.
+A file that is also on this computer, at the server's path and with the same oshash, is read from disk.
 Other videos play from the server directly, with the key in the address given to the player and
 `ffmpeg`. See the plugin's README for the layout and limits.
 
