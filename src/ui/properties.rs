@@ -6,6 +6,7 @@
 //! What it shows is worked out in `fs::properties`; this draws it.
 
 use std::cell::{Cell, RefCell};
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -239,8 +240,14 @@ impl Properties {
     fn load(self: &Rc<Self>) {
         self.build_pages();
         let this = self.clone();
+        let generation = self.refresh_generation.get();
         glib::spawn_future_local(async move {
             let (facts, free) = this.query().await;
+            // The dialog closed (or a refresh superseded this load) while reading: filling the pages
+            // and starting watches/counts now would resurrect a dialog that is already gone.
+            if this.refresh_generation.get() != generation {
+                return;
+            }
             if facts.is_empty() {
                 this.show_unreadable();
                 return;
@@ -262,9 +269,10 @@ impl Properties {
         let [location] = self.paths.as_slice() else { return };
         let location = location.clone();
         let weak = Rc::downgrade(self);
+        let generation = self.refresh_generation.get();
         glib::spawn_future_local(async move {
             let details = vfs::run(&location, |provider, location| provider.properties(location)).await;
-            let Some(this) = weak.upgrade() else { return };
+            let Some(this) = weak.upgrade().filter(|this| this.refresh_generation.get() == generation) else { return };
             let groups = details.unwrap_or_else(|err| {
                 vec![PropertyGroup {
                     title: "Details".to_owned(),
@@ -781,8 +789,14 @@ impl Properties {
     /// Reads the files again and shows what they are now. The dialog closes if none is left.
     fn refresh(self: &Rc<Self>) {
         let this = self.clone();
+        let generation = self.refresh_generation.get();
         glib::spawn_future_local(async move {
             let (facts, free) = this.query().await;
+            // Superseded (a newer refresh is queued, or the dialog closed) while reading: applying
+            // these facts would overwrite the newer read, or resurrect counts on a gone dialog.
+            if this.refresh_generation.get() != generation {
+                return;
+            }
             if facts.is_empty() {
                 this.close();
                 return;
@@ -803,11 +817,16 @@ impl Properties {
         let facts = self.facts.borrow();
         let Some(file) = facts.first() else { return };
         let Some(target) = file.link_target.as_deref() else { return };
-        // A relative target is taken from the folder the link is in, and its `..` worked out by reading it back.
+        // A relative target is taken from the folder the link is in, with `.` and `..` worked out
+        // lexically (no filesystem access): a target like `../shared/dir` must open that folder,
+        // not a path with the dots still in it.
         let target = match file.location.parent() {
             Some(parent) => {
                 let joined = parent.join(target);
-                if joined.is_local() { joined } else { Location::from_stored(joined.uri()) }
+                match joined.as_local_path() {
+                    Some(path) => Location::local(normalize_path(path)),
+                    None => Location::from_stored(joined.uri()),
+                }
             }
             None => Location::from_stored(target),
         };
@@ -841,6 +860,34 @@ impl Properties {
 }
 
 /// The rows of one group of what a filesystem knows of a file. The text is the filesystem's, so none of it is markup.
+/// Resolves `.` and `..` components of `path` lexically, without touching the filesystem: `..` pops
+/// the last normal component (never below the root), `.` is dropped, and everything else is kept.
+fn normalize_path(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut normalized = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::RootDir => normalized.push("/"),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                // Pop a normal component; at the root there is nothing to pop, and in a relative
+                // path a leading `..` that resolves to nothing yet is kept.
+                if matches!(normalized.components().last(), Some(Component::Normal(_))) {
+                    normalized.pop();
+                } else if !normalized.has_root() {
+                    normalized.push("..");
+                }
+            }
+            Component::Normal(part) => normalized.push(part),
+            Component::Prefix(prefix) => normalized.push(prefix.as_os_str()),
+        }
+    }
+    if normalized.as_os_str().is_empty() {
+        normalized.push(".");
+    }
+    normalized
+}
+
 fn details_group(details: &PropertyGroup) -> adw::PreferencesGroup {
     let group = adw::PreferencesGroup::builder().title(glib::markup_escape_text(&details.title)).build();
     for (name, value) in &details.rows {
@@ -877,6 +924,17 @@ pub(crate) mod tests {
                 std::thread::sleep(Duration::from_millis(1));
             }
         }
+    }
+
+    #[test]
+    fn paths_normalize_dot_components_lexically() {
+        assert_eq!(normalize_path(Path::new("/a/b/../c")), PathBuf::from("/a/c"));
+        assert_eq!(normalize_path(Path::new("/a/./b/./")), PathBuf::from("/a/b"));
+        assert_eq!(normalize_path(Path::new("/a/../../b")), PathBuf::from("/b"));
+        assert_eq!(normalize_path(Path::new("a/../b")), PathBuf::from("b"));
+        assert_eq!(normalize_path(Path::new("../a")), PathBuf::from("../a"));
+        assert_eq!(normalize_path(Path::new("./a")), PathBuf::from("a"));
+        assert_eq!(normalize_path(Path::new("/")), PathBuf::from("/"));
     }
 
     fn root(name: &str) -> PathBuf {

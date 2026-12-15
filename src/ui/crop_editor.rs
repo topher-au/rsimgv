@@ -195,24 +195,34 @@ fn position_entries(fixed: &gtk::Fixed, entries: &Entries, state: &State, width:
 }
 
 fn adjust_edge(pixels: &mut CropRect, edge: Edge, value: i32, source: (i32, i32)) {
+    // Every clamp's range must be non-empty (a degenerate rect or source would invert it and panic);
+    // an adjustment whose range has collapsed is skipped, leaving the edge where it was.
     match edge {
         Edge::Left => {
             let right = pixels.left + pixels.width;
-            pixels.left = value.clamp(0, right - 2);
-            pixels.width = right - pixels.left;
+            if right - 2 >= 0 {
+                pixels.left = value.clamp(0, right - 2);
+                pixels.width = right - pixels.left;
+            }
         }
         Edge::Top => {
             let bottom = pixels.top + pixels.height;
-            pixels.top = value.clamp(0, bottom - 2);
-            pixels.height = bottom - pixels.top;
+            if bottom - 2 >= 0 {
+                pixels.top = value.clamp(0, bottom - 2);
+                pixels.height = bottom - pixels.top;
+            }
         }
         Edge::Right => {
-            let right = value.clamp(pixels.left + 2, source.0);
-            pixels.width = right - pixels.left;
+            if pixels.left + 2 <= source.0 {
+                let right = value.clamp(pixels.left + 2, source.0);
+                pixels.width = right - pixels.left;
+            }
         }
         Edge::Bottom => {
-            let bottom = value.clamp(pixels.top + 2, source.1);
-            pixels.height = bottom - pixels.top;
+            if pixels.top + 2 <= source.1 {
+                let bottom = value.clamp(pixels.top + 2, source.1);
+                pixels.height = bottom - pixels.top;
+            }
         }
     }
 }
@@ -226,7 +236,8 @@ fn adjust_edge_mirrored(pixels: &mut CropRect, edge: Edge, value: i32, source: (
         Edge::Bottom => (source.1, false),
     };
     // The most each side may take, leaving the crop at least two pixels, and even so every offset stays even.
-    let most = ((size - 2) / 2) & !1;
+    // A source under two pixels leaves no room; the most is then zero rather than a negative bound.
+    let most = (((size - 2) / 2) & !1).max(0);
     let offset = if is_start { value } else { size - value }.clamp(0, most) & !1;
     match edge {
         Edge::Left | Edge::Right => {

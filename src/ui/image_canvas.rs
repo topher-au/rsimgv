@@ -429,7 +429,9 @@ fn texture_picture(texture: &gdk::Texture) -> Picture {
     let pixels = if stride == row {
         bytes.to_vec()
     } else {
-        bytes.chunks(stride).take(height as usize).flat_map(|line| line[..row].iter().copied()).collect()
+        // A short final chunk (or a stride narrower than a row) has no whole row to take; slicing it
+        // at `row` would panic, so rows that are not fully there are skipped.
+        bytes.chunks(stride).take(height as usize).filter_map(|line| line.get(..row)).flat_map(|line| line.iter().copied()).collect()
     };
     Picture { width, height, pixels }
 }

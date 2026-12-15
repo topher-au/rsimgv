@@ -575,6 +575,9 @@ const SCATTER_READ: usize = 20_000;
 /// used goes first.
 const MAX_CACHED_SCANS: usize = 256;
 
+/// The most folders whose scroll positions are kept, the least recently saved first to go.
+const MAX_SCROLL_MEMORY: usize = 256;
+
 /// Folders scanned at the same time. The scans share GIO's few worker threads with thumbnails and folder listings, so
 /// a screen of large folders must not take them all.
 const MAX_SCANS: usize = 2;
@@ -792,6 +795,9 @@ const FIT_BUDGET: f32 = 0.42;
 /// How many pictures a fitted page takes, from their aspect ratios in order: as many as fit in `FIT_BUDGET`. Each
 /// picture's longest side is `PHOTO_SHARE` of the item, so a wide or tall picture covers less than a square one.
 fn fit_count(aspects: &[f32]) -> usize {
+    if aspects.is_empty() {
+        return 0;
+    }
     let mut used = 0.0;
     let mut count = 0;
     for &aspect in aspects {
@@ -1253,7 +1259,9 @@ mod imp {
         /// The timer that lists the folder again after its changes have settled.
         pub(super) refresh_timer: RefCell<Option<glib::SourceId>>,
         /// How far each folder visited in this view was scrolled, so returning to one restores it.
-        pub(super) scroll_memory: RefCell<std::collections::HashMap<Location, f64>>,
+        /// Scroll value per folder, with the order it was saved in, capped at `MAX_SCROLL_MEMORY`.
+        pub(super) scroll_memory: RefCell<std::collections::HashMap<Location, (f64, u64)>>,
+        pub(super) scroll_memory_used: Cell<u64>,
         pub(super) path: RefCell<Option<Location>>,
         pub(super) info_fields: RefCell<Vec<InfoField>>,
         /// How the info is laid out under a name: `disabled` (hidden), `stacked` (one field a line), or
@@ -1962,9 +1970,16 @@ impl BrowseView {
         let imp = self.imp();
         let scroller = imp.grid.ancestor(gtk::ScrolledWindow::static_type()).and_downcast::<gtk::ScrolledWindow>();
         if let (Some(old), Some(scroller)) = (imp.path.borrow().clone(), &scroller) {
-            imp.scroll_memory.borrow_mut().insert(old, scroller.vadjustment().value());
+            let mut memory = imp.scroll_memory.borrow_mut();
+            if !memory.contains_key(&old) && memory.len() >= MAX_SCROLL_MEMORY {
+                if let Some(oldest) = memory.iter().min_by_key(|(_, (_, used))| *used).map(|(folder, _)| folder.clone()) {
+                    memory.remove(&oldest);
+                }
+            }
+            imp.scroll_memory_used.set(imp.scroll_memory_used.get() + 1);
+            memory.insert(old, (scroller.vadjustment().value(), imp.scroll_memory_used.get()));
         }
-        let saved = imp.scroll_memory.borrow().get(path).copied().unwrap_or(0.0);
+        let saved = imp.scroll_memory.borrow().get(path).map(|(value, _)| *value).unwrap_or(0.0);
         // Listing the folder already shown again is not entering it.
         let entering = imp.path.borrow().as_ref() != Some(path);
         imp.path.replace(Some(path.clone()));

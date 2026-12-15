@@ -626,17 +626,27 @@ impl FsTree {
             self.reveal_path(selected);
             return;
         }
-        let tree = self.clone();
+        // The retry loop holds the tree weakly and stops if a newer reveal/navigation has taken over:
+        // restoring selection and scroll over whatever the user has since moved to would fight them
+        // for up to two seconds.
+        let generation = imp.reveal_generation.get();
+        let weak = self.downgrade();
         glib::spawn_future_local(async move {
+            let still_current = |weak: &glib::WeakRef<FsTree>| {
+                weak.upgrade().filter(|tree| tree.imp().reveal_generation.get() == generation)
+            };
             if let Some(selected) = snapshot.selected {
                 for _ in 0..200 {
+                    let Some(tree) = still_current(&weak) else { return };
                     if tree.select_path(&selected) {
                         break;
                     }
                     glib::timeout_future(std::time::Duration::from_millis(10)).await;
                 }
             }
-            tree.imp().scroller.vadjustment().set_value(snapshot.scroll.unwrap_or(0.0));
+            if let Some(tree) = still_current(&weak) {
+                tree.imp().scroller.vadjustment().set_value(snapshot.scroll.unwrap_or(0.0));
+            }
         });
     }
 
