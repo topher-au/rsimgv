@@ -18,7 +18,8 @@ properties show everything the server says of it, which ``stash_details.py`` wor
 rating, the plays, the time watched and the ``Favourite`` tag of a scene, which ``stash_sync.py`` brings to what
 rsimgv holds of the file — rsimgv is the truth, and nothing is read back — whether the file is read from Stash or is a
 copy on this computer. Its **Export all data to Stash** action, and the button of the same name in its settings, sends
-everything rsimgv holds at once.
+everything rsimgv holds at once. A scene's or image's tags are among what rsimgv shows of it, and can be changed
+there: the **Edit Tags** action offers every tag on the server.
 """
 
 import importlib
@@ -69,8 +70,8 @@ GROUPS = {
     "Tags": ("findTags", "tags", "id name", "tags"),
 }
 
-SCENE_FIELDS = "id title files { path size mod_time fingerprints { type value } }"
-IMAGE_FIELDS = """id title visual_files {
+SCENE_FIELDS = "id title tags { id name } files { path size mod_time fingerprints { type value } }"
+IMAGE_FIELDS = """id title tags { id name } visual_files {
     ... on ImageFile { path size mod_time fingerprints { type value } }
     ... on VideoFile { path size mod_time fingerprints { type value } }
 }"""
@@ -257,6 +258,7 @@ def file_entry(kind, item):
         # Where the server keeps the file, and its hash, to find the same file on this computer.
         "path": file["path"],
         "oshash": next((found.get("value") for found in fingerprints if found.get("type") == "oshash"), None),
+        "tags": [tag["name"] for tag in item.get("tags") or [] if tag.get("name")],
     }
 
 
@@ -455,6 +457,64 @@ class StashFilesystem:
         if errors:
             groups.append(("Stash could not give everything", [("Error", error) for error in errors]))
         return groups
+
+    def tags(self, uri):
+        """The names of the tags of the scene or image at ``uri``."""
+        what, found = classify(uri)
+        if what != "file":
+            return []
+        kind, number = found
+        operation = "findScene" if kind == "s" else "findImage"
+        item = self.server.query(f"query($id: ID) {{ {operation}(id: $id) {{ tags {{ id name }} }} }}", {"id": number})[operation]
+        return [tag["name"] for tag in (item or {}).get("tags") or [] if tag.get("name")]
+
+    def available_tags(self, uri):
+        """The name of every tag on the server, in the order a reader would look for one."""
+        names = [item["name"] for item in self.pages("findTags", "tags", "id name")]
+        return sorted(names, key=lambda name: (name.casefold(), name))
+
+    def set_tags(self, uri, tags):
+        """Gives the scene or image at ``uri`` exactly ``tags``: names the server has no tag for yet are made
+        there, and only the tags added and taken away are changed. What was remembered of the file is forgotten,
+        and its folder is told it changed."""
+        what, found = classify(uri)
+        if what != "file":
+            raise FileNotFoundError(uri)
+        kind, number = found
+        wanted, seen = [], set()
+        for name in tags:
+            name = str(name).strip()
+            if name and name.casefold() not in seen:
+                seen.add(name.casefold())
+                wanted.append(name)
+        by_name = {}
+        for item in self.pages("findTags", "tags", "id name"):
+            by_name.setdefault(item["name"].casefold(), str(item["id"]))
+        wanted_ids = []
+        for name in wanted:
+            tag_id = by_name.get(name.casefold())
+            if tag_id is None:
+                created = self.server.query(
+                    "mutation($input: TagCreateInput!) { tagCreate(input: $input) { id } }",
+                    {"input": {"name": name}})["tagCreate"]
+                tag_id = str(created["id"])
+                by_name[name.casefold()] = tag_id
+            wanted_ids.append(tag_id)
+        operation = "findScene" if kind == "s" else "findImage"
+        item = self.server.query(f"query($id: ID) {{ {operation}(id: $id) {{ tags {{ id }} }} }}", {"id": number})[operation]
+        if item is None:
+            raise FileNotFoundError(uri)
+        held = {str(tag["id"]) for tag in item.get("tags") or []}
+        mutation = "bulkSceneUpdate" if kind == "s" else "bulkImageUpdate"
+        for mode, ids in (("ADD", [tag_id for tag_id in wanted_ids if tag_id not in held]),
+                          ("REMOVE", sorted(held - set(wanted_ids)))):
+            if ids:
+                self.server.query(
+                    f"mutation($input: Bulk{'Scene' if kind == 's' else 'Image'}UpdateInput!) {{ {mutation}(input: $input) {{ id }} }}",
+                    {"input": {"ids": [number], "tag_ids": {"ids": ids, "mode": mode}}})
+        with self.lock:
+            self.files.pop((kind, str(number)), None)
+        rsimgv.vfs.notify(uri, "changed")
 
     def local_path(self, uri):
         """Where the player and ffmpeg read a file from: the same file on this computer if there is one, and otherwise

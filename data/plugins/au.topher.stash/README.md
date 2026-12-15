@@ -81,6 +81,13 @@ large library takes a while; rsimgv stays usable meanwhile.
 
 This needs a Stash version that has play history on scenes. Images have no rating or history sent.
 
+## Tags
+
+A scene's and an image's tags are shown in the viewer's status bar and in the browse view's item tooltip. The
+**Edit Tags** action (no default key) opens a window listing the item's tags and every tag on the server: tick or
+untick tags, or name a new one, and Save gives the item exactly those tags on the server, making any tag it does not
+have yet. Only the tags added and taken away are changed on the server.
+
 ## Properties
 
 The properties window of a scene or an image shows everything the server knows of it: its details, ratings and play
@@ -92,7 +99,7 @@ removed from the addresses shown. This needs the server to allow GraphQL introsp
 
 ## Limits
 
-- Files are never changed or deleted. The rating, plays, time watched and `Favourite` tag of a scene are the only things written to Stash, and they are replaced with what rsimgv holds.
+- Files are never changed or deleted. The rating, plays, time watched and `Favourite` tag of a scene are written to Stash by syncing, replaced with what rsimgv holds; tags are changed on the server only when you save them in **Edit Tags**.
 - Videos not on this computer are played from the server directly. `ffmpeg` and `ffprobe` also read them there to
   make thumbnails, so a large folder makes many requests the first time.
 - **The API key is visible while videos are streamed.** `ffmpeg`, `ffprobe` and the player are given an address with the

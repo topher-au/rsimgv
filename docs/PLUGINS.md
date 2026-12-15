@@ -215,6 +215,9 @@ called on it. It returns an object with these methods. Every `uri` is a string.
 | `stat(uri)` | **Required.** Returns the dictionary for one file; `name` may be left out. |
 | `open(uri)` | **Required.** Returns a binary file object with `read(size)`, `seek(offset, whence)` and `tell()`. |
 | `properties(uri)` | More about a file, for its properties window: a list of `(title, [(name, value), ...])` groups of strings. |
+| `tags(uri)` | The file's tags, as a list of strings. Without it, a `tags` list in the file's dictionary is used. Shown in the status bar and the browse tooltip. |
+| `available_tags(uri)` | Every tag the file could be given, as a list of strings, for the tag editor. Without it, only the file's own tags are offered. |
+| `set_tags(uri, tags)` | Gives the file exactly `tags`. With it, the editor is offered, and the `edit_tags` capability is reported. |
 | `local_path(uri)` | A path at which other programs can read the file, or `None`. |
 | `delete(uri)` | Deletes the file. Without it, the app does not offer to. |
 | `set_mode(uri, mode)` | Sets the permission bits. Without it, permissions cannot be changed. |
@@ -223,7 +226,8 @@ called on it. It returns an object with these methods. Every `uri` is a string.
 
 A file's dictionary has `name` (without any `/`), and optionally `is_dir`, `size`, `modified`, `accessed` and
 `created` (seconds since the epoch), `content_type` (guessed from the name otherwise), `display_name`, `hidden`,
-`is_symlink`, `symlink_target`, `mode`, `owner` and `group`.
+`is_symlink`, `symlink_target`, `mode`, `owner`, `group` and `tags` (a list of strings another system knows the
+file by, shown in the status bar and the browse tooltip).
 
 Raise `FileNotFoundError` for a file that is not there and `PermissionError` for one that may not be read. Any other
 exception is printed and shown as the reason the operation failed.
@@ -298,7 +302,8 @@ does not wait; it reports errors as window notifications.
 performers, studios and tags under `stash:///`, listed under Locations in the sidebar. Set the server address and API
 key in its settings. What rsimgv holds of a file — its rating, views, time watched and favourite — is the truth and is
 sent to the matching scene, replacing what the server holds, a favourite as a `Favourite` tag; the **Export all data to
-Stash** button in its settings sends everything at once. A file that is also on this computer, at the server's path and with the same oshash, is read from disk.
+Stash** button in its settings sends everything at once. A scene's or image's tags are shown in the status bar and the
+browse tooltip, and the **Edit Tags** action changes them on the server. A file that is also on this computer, at the server's path and with the same oshash, is read from disk.
 Other videos play from the server directly, with the key in the address given to the player and
 `ffmpeg`. See the plugin's README for the layout and limits.
 

@@ -1,8 +1,8 @@
 api: 1
 id: au.topher.stash
 name: Stash
-version: 0.3.0
-description: Browse and play the scenes and images of a Stash server, and send rsimgv's ratings, play history and favourites to it.
+version: 0.4.0
+description: Browse and play the scenes and images of a Stash server, send rsimgv's ratings, play history and favourites to it, and show and change its tags.
 runtime: python
 entry: plugin.py
 startup: on-demand
