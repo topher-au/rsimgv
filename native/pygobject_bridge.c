@@ -6,10 +6,18 @@
  * they cannot collide with the copies inside the gi extension modules.
  */
 
+#include <stdatomic.h>
+
 #include <pygobject.h>
 #include <gtk/gtk.h>
 
-static int rsimgv_pygobject_ready = 0;
+/* Invariant: every caller in the tree holds the GIL when it calls into this
+ * file (the Rust side goes through Python::attach), and the widget wrapping
+ * below is only reached from panel creation on the main thread. The flag is
+ * therefore only written under the GIL in practice. It is _Atomic anyway, so
+ * the check in rsimgv_pygobject_init stays race-free if that ever loosens.
+ */
+static _Atomic int rsimgv_pygobject_ready = 0;
 
 int rsimgv_pygobject_init(void)
 {

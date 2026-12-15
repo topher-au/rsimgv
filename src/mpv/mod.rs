@@ -67,7 +67,21 @@ type Wakeup = Box<dyn Fn() + Send + Sync>;
 unsafe extern "C" fn call_wakeup(data: *mut c_void) {
     // SAFETY: `data` is the `Wakeup` boxed in `set_wakeup`, which outlives the player.
     let callback = unsafe { &*(data as *const Wakeup) };
-    callback();
+    // A panic must not unwind across this FFI boundary (that aborts the process); contain it and report it.
+    if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| callback())) {
+        eprintln!("rsimgv: mpv: wakeup callback panicked: {}", panic_text(&payload));
+    }
+}
+
+/// The message of a caught panic, for logging at the FFI boundaries that contain panics.
+fn panic_text(payload: &(dyn std::any::Any + Send)) -> String {
+    if let Some(text) = payload.downcast_ref::<&str>() {
+        (*text).to_owned()
+    } else if let Some(text) = payload.downcast_ref::<String>() {
+        text.clone()
+    } else {
+        "unknown panic".to_owned()
+    }
 }
 
 /// The text of a libmpv error code.
@@ -348,12 +362,29 @@ unsafe fn read_frame(node: &sys::mpv_node) -> Result<Frame, String> {
             }
         }
     }
-    match (width, height, stride, pixels) {
-        (Some(width), Some(height), Some(stride), Some(pixels)) if width > 0 && height > 0 && pixels.len() >= (stride * height) as usize => {
-            Ok(Frame { width: width as i32, height: height as i32, stride: stride as usize, pixels })
-        }
-        _ => Err("mpv returned an incomplete frame".to_owned()),
+    // The dimensions come from libmpv, so none of the arithmetic on them is trusted unchecked: a stride below a
+    // row stride, or a product that overflows, would otherwise read nonsense or wrap to a passing length check.
+    let incomplete = || Err("mpv returned an incomplete frame".to_owned());
+    let (Some(width), Some(height), Some(stride), Some(pixels)) = (width, height, stride, pixels) else {
+        return incomplete();
+    };
+    if width <= 0 || height <= 0 || stride <= 0 {
+        return incomplete();
     }
+    let Some(row) = width.checked_mul(4) else { return incomplete() };
+    if stride < row {
+        return incomplete();
+    }
+    let (Ok(width), Ok(height), Ok(stride)) = (i32::try_from(width), i32::try_from(height), usize::try_from(stride)) else {
+        return incomplete();
+    };
+    let Some(needed) = (usize::try_from(height).ok()).and_then(|height| stride.checked_mul(height)) else {
+        return incomplete();
+    };
+    if pixels.len() < needed {
+        return incomplete();
+    }
+    Ok(Frame { width, height, stride, pixels })
 }
 
 /// The crop in the metadata the cropdetect filter reports: a map of `lavfi.cropdetect.w`, `.h`, `.x` and `.y`, as text.
@@ -385,6 +416,63 @@ unsafe fn read_crop(node: &sys::mpv_node) -> Option<CropRect> {
         }
     }
     Some(CropRect { width: width?, height: height?, left: left?, top: top? }).filter(|rect| rect.width > 0 && rect.height > 0)
+}
+
+/// libmpv's node-array format, for the chapter list. Not declared in `sys` beside the other formats.
+const MPV_FORMAT_NODE_ARRAY: c_int = 7;
+
+/// The most chapters read from one list, however many the container claims: a bound against a corrupt count
+/// turning into an unbounded walk over libmpv's list.
+const MAX_CHAPTERS: usize = 10_000;
+
+/// The chapters in a `chapter-list` node: an array of maps with a `time` in seconds and a `title` that may be
+/// missing. Entries without a finite time are skipped, in order.
+///
+/// # Safety
+/// `node` must be a result libmpv filled in and has not freed.
+unsafe fn read_chapters(node: &sys::mpv_node) -> Vec<Chapter> {
+    if node.format != MPV_FORMAT_NODE_ARRAY || node.u.list.is_null() {
+        return Vec::new();
+    }
+    let mut chapters = Vec::new();
+    // SAFETY: an array holds `num` values, and each map entry `num` keys and values, valid while the node is.
+    unsafe {
+        let list = &*node.u.list;
+        if list.values.is_null() {
+            return chapters;
+        }
+        for entry in (0..list.num.max(0) as usize).take(MAX_CHAPTERS) {
+            let entry = &*list.values.add(entry);
+            if entry.format != sys::MPV_FORMAT_NODE_MAP || entry.u.list.is_null() {
+                continue;
+            }
+            let map = &*entry.u.list;
+            if map.keys.is_null() || map.values.is_null() {
+                continue;
+            }
+            let (mut seconds, mut title) = (None, String::new());
+            for field in 0..map.num.max(0) as usize {
+                let key = *map.keys.add(field);
+                if key.is_null() {
+                    continue;
+                }
+                let key = CStr::from_ptr(key).to_string_lossy();
+                let value = &*map.values.add(field);
+                match (key.as_ref(), value.format) {
+                    ("time", sys::MPV_FORMAT_DOUBLE) => seconds = Some(value.u.double_),
+                    ("time", sys::MPV_FORMAT_INT64) => seconds = Some(value.u.int64 as f64),
+                    ("title", sys::MPV_FORMAT_STRING) if !value.u.string.is_null() => {
+                        title = CStr::from_ptr(value.u.string).to_string_lossy().into_owned();
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(seconds) = seconds.filter(|seconds| seconds.is_finite()) {
+                chapters.push(Chapter { start: (seconds * 1_000_000.0).round() as i64, title });
+            }
+        }
+    }
+    chapters
 }
 
 /// The number the next player is given as its id.
@@ -650,7 +738,9 @@ impl Player {
 
     /// The size of the video as decoded and turned upright, before any crop, if it is known.
     pub fn source_size(&self) -> Option<(i32, i32)> {
-        let (width, height) = (self.get_i64("video-params/w")? as i32, self.get_i64("video-params/h")? as i32);
+        // Reject out-of-range or empty sizes rather than truncating them with a cast.
+        let width = i32::try_from(self.get_i64("video-params/w")?).ok().filter(|width| *width > 0)?;
+        let height = i32::try_from(self.get_i64("video-params/h")?).ok().filter(|height| *height > 0)?;
         Some(if self.rotation.get().rem_euclid(180) == 90 { (height, width) } else { (width, height) })
     }
 
@@ -710,31 +800,20 @@ impl Player {
         (code >= 0).then_some(value)
     }
 
-    pub fn get_string(&self, name: &str) -> Option<String> {
-        let name = CString::new(name).ok()?;
-        let mut value: *mut c_char = std::ptr::null_mut();
-        // SAFETY: libmpv writes a string it owns into `value`, which is copied and then freed.
-        unsafe {
-            let code = sys::mpv_get_property(self.handle, name.as_ptr(), sys::MPV_FORMAT_STRING, &mut value as *mut *mut c_char as *mut c_void);
-            if code < 0 || value.is_null() {
-                return None;
-            }
-            let text = CStr::from_ptr(value).to_string_lossy().into_owned();
-            sys::mpv_free(value as *mut c_void);
-            Some(text)
-        }
-    }
-
     /// The chapters of the file loaded, in order, as the container lists them.
     pub fn chapters(&self) -> Vec<Chapter> {
-        let count = self.get_i64("chapter-list/count").unwrap_or(0).max(0);
-        (0..count)
-            .filter_map(|index| {
-                let seconds = self.get_double(&format!("chapter-list/{index}/time"))?;
-                let title = self.get_string(&format!("chapter-list/{index}/title")).unwrap_or_default();
-                Some(Chapter { start: (seconds * 1_000_000.0).round() as i64, title })
-            })
-            .collect()
+        // One property read for the whole list, instead of two synchronous reads per chapter.
+        let Ok(name) = CString::new("chapter-list") else { return Vec::new() };
+        // SAFETY: the node is filled in by libmpv, read while it is valid, and freed once read.
+        unsafe {
+            let mut node: sys::mpv_node = std::mem::zeroed();
+            if sys::mpv_get_property(self.handle, name.as_ptr(), sys::MPV_FORMAT_NODE, &mut node as *mut _ as *mut c_void) < 0 {
+                return Vec::new();
+            }
+            let chapters = read_chapters(&node);
+            sys::mpv_free_node_contents(&mut node);
+            chapters
+        }
     }
 
     pub fn get_i64(&self, name: &str) -> Option<i64> {
@@ -764,16 +843,27 @@ impl Player {
     /// The next waiting event, or `None` once there are none. Frames are not rendered while there are events to read, so the
     /// caller reads them all.
     pub fn next_event(&self) -> Option<Event> {
-        let event = self.read_event().or_else(|| {
-            // None are waiting. But one may have come since, with a wakeup that this would clear, so look again.
-            self.gate.events_pending.store(false, Ordering::Release);
-            let late = self.read_event();
-            if late.is_some() {
-                self.gate.events_pending.store(true, Ordering::Release);
+        let event = self.read_event();
+        match event {
+            Some(event) => Some(event),
+            None => {
+                // None are waiting. A wakeup may bring one in before the gate is opened, so snapshot its
+                // generation before looking again, and only open the gate (by catching `events_drained` up to
+                // the snapshot) once that second look also finds none. A wakeup landing after the snapshot
+                // bumps the generation past the snapshot, so the gate stays shut — never open with a
+                // reconfiguration still unread, whose frame the rotation guard exists to hold back — and the
+                // wakeup's own drain catches the gate up. A wakeup landing before the second look leaves its
+                // event for that look to find, and nothing is caught up.
+                let generation = self.gate.events_generation.load(Ordering::Acquire);
+                match self.read_event() {
+                    Some(event) => Some(event),
+                    None => {
+                        self.gate.events_drained.store(generation, Ordering::Release);
+                        None
+                    }
+                }
             }
-            late
-        })?;
-        Some(event)
+        }
     }
 
     /// Asks, without waiting, whether the output is rotated; the reply is `rotation_replied`.
@@ -870,8 +960,8 @@ impl Player {
     pub fn set_wakeup(&mut self, callback: impl Fn() + Send + Sync + 'static) {
         let gate = self.gate.clone();
         let callback = move || {
-            // Before the callback, so what it wakes finds the events marked.
-            gate.events_pending.store(true, Ordering::Release);
+            // Before the callback, so the drain it wakes cannot catch up past this wakeup (see `next_event`).
+            gate.events_generation.fetch_add(1, Ordering::AcqRel);
             callback();
         };
         let data = Box::into_raw(Box::new(Box::new(callback) as Wakeup));
@@ -886,6 +976,11 @@ impl Player {
     /// Starts rendering frames on a thread of its own, calling `deliver`, from that thread, with each. It renders at the size
     /// given to `render_at`.
     pub fn start_renderer(&mut self, deliver: impl Fn(RenderedFrame) + Send + 'static) {
+        // A renderer from before goes first: joined while its thread may still be rendering with the context
+        // the new one will use, or at once if that thread has already died (see `run` in `render`).
+        if let Some(mut previous) = self.renderer.take() {
+            previous.stop();
+        }
         self.renderer = Some(RenderThread::start(self.render, self.gate.clone(), self.gl.clone().map(gl::SendContext), deliver));
     }
 

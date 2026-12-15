@@ -163,27 +163,49 @@ pub fn plugins(directory: &Path) -> Result<Plugins, String> {
 
 /// The open-svpflow plugins, written out to the script directory the first time they are needed.
 fn embedded_plugins() -> Result<&'static Plugins, String> {
-    static PLUGINS: OnceLock<Result<Plugins, String>> = OnceLock::new();
-    PLUGINS
-        .get_or_init(|| {
-            let directory = script_directory();
-            create_private_directory(&directory).map_err(|err| err.to_string())?;
-            let write = |name: &str, bytes: &[u8]| -> std::io::Result<PathBuf> {
-                let temporary = directory.join(format!("{name}.{}", std::process::id()));
-                let path = directory.join(name);
-                std::fs::write(&temporary, bytes)?;
-                std::fs::rename(&temporary, &path)?;
-                keep_loaded(&path);
-                Ok(path)
-            };
-            Ok(Plugins {
-                svp1: write("libsvpflow1_vs.so", SVPFLOW1).map_err(|err| err.to_string())?,
-                svp2: write("libsvpflow2_vs.so", SVPFLOW2).map_err(|err| err.to_string())?,
-            })
-        })
-        .as_ref()
-        .map_err(Clone::clone)
+    // Only a successful write is cached. The write can fail transiently (a full or briefly unwritable
+    // runtime directory), and caching that failure would strand SVP for the life of the process; the
+    // lock, with the check repeated under it, keeps the write itself once-only, as the cache did.
+    static PLUGINS: OnceLock<Plugins> = OnceLock::new();
+    static PLUGINS_INIT: Mutex<()> = Mutex::new(());
+    if let Some(plugins) = PLUGINS.get() {
+        return Ok(plugins);
+    }
+    let _guard = PLUGINS_INIT.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(plugins) = PLUGINS.get() {
+        return Ok(plugins);
+    }
+    let plugins = write_embedded_plugins()?;
+    let _ = PLUGINS.set(plugins);
+    match PLUGINS.get() {
+        Some(plugins) => Ok(plugins),
+        None => Err("the embedded SVP plugins could not be stored".to_owned()),
+    }
 }
+
+/// Writes the embedded plugins to the script directory, keeping each loaded once written.
+fn write_embedded_plugins() -> Result<Plugins, String> {
+    let directory = script_directory();
+    create_private_directory(&directory).map_err(|err| err.to_string())?;
+    let write = |name: &str, bytes: &[u8]| -> std::io::Result<PathBuf> {
+        let temporary = directory.join(format!("{name}.{}", std::process::id()));
+        let path = directory.join(name);
+        std::fs::write(&temporary, bytes)?;
+        std::fs::rename(&temporary, &path)?;
+        keep_loaded(&path);
+        Ok(path)
+    };
+    Ok(Plugins {
+        svp1: write("libsvpflow1_vs.so", SVPFLOW1).map_err(|err| err.to_string())?,
+        svp2: write("libsvpflow2_vs.so", SVPFLOW2).map_err(|err| err.to_string())?,
+    })
+}
+
+/// The environment variables the generated script reads its plugin paths from. Setting them per process
+/// (see `script`) keeps a path containing a quote — from a hand-set plugin directory, say — from breaking
+/// out of the Python string it would otherwise be interpolated into.
+const SVP1_ENV: &str = "RSIMGV_SVP1_PLUGIN";
+const SVP2_ENV: &str = "RSIMGV_SVP2_PLUGIN";
 
 /// SVP's parameter string: compact JSON, with no quotes or spaces, as SVP reads it.
 fn serialize(params: &Value) -> String {
@@ -209,11 +231,22 @@ pub fn script(plugins: &Plugins, source: f64, target: f64, nvof: bool) -> String
     let supers = serialize(&json!({"scale": {"up": 0}, "gpu": 1, "rc": true}));
     let threads = std::thread::available_parallelism().map_or(4, |count| count.get());
 
+    // The plugin paths travel as environment variables, which the script reads back (see `_plugin_path`
+    // in it), and are never interpolated into its Python. `script` is called on the main thread, before
+    // the filter holding the script is installed or reloaded; mpv reloads the script after every seek,
+    // and reads the same variables each time. The script text carries a hash of the paths (below) so a
+    // different plugin set still gives the script a different name, which is what makes mpv reload it.
+    std::env::set_var(SVP1_ENV, plugins.svp1.as_os_str());
+    std::env::set_var(SVP2_ENV, plugins.svp2.as_os_str());
+    let mut plugin_set = DefaultHasher::new();
+    plugins.svp1.hash(&mut plugin_set);
+    plugins.svp2.hash(&mut plugin_set);
+    let plugin_set = plugin_set.finish();
+
     let mut loads = String::new();
-    for (name, path) in [("svp1", &plugins.svp1), ("svp2", &plugins.svp2)] {
+    for (name, variable) in [("svp1", SVP1_ENV), ("svp2", SVP2_ENV)] {
         loads.push_str(&format!(
-            "if not hasattr(core, '{name}'):\n    core.std.LoadPlugin('{}')\n",
-            path.display()
+            "if not hasattr(core, '{name}'):\n    core.std.LoadPlugin(_plugin_path('{variable}'))\n"
         ));
     }
     let interpolate = if nvof {
@@ -227,10 +260,31 @@ pub fn script(plugins: &Plugins, source: f64, target: f64, nvof: bool) -> String
     };
     format!(
         "import math\n\
+         import os\n\
          import vapoursynth as vs\n\
          \n\
          core = vs.core\n\
          core.num_threads = {threads}\n\
+         \n\
+         # The plugin set for this script, hashed from the plugin paths rsimgv passes in its environment\n\
+         # (RSIMGV_SVP1_PLUGIN and RSIMGV_SVP2_PLUGIN), so a different set reloads the script under a new name.\n\
+         # Plugin set {plugin_set:016x}.\n\
+         def _plugin_path(variable):\n\
+         \x20   path = os.environ.get(variable)\n\
+         \x20   if path is None:\n\
+         \x20       # os.environ is a snapshot from when this interpreter started, which may predate rsimgv\n\
+         \x20       # setting the variable in this process; ask libc, which sees the current value.\n\
+         \x20       try:\n\
+         \x20           import ctypes\n\
+         \x20           libc = ctypes.CDLL(None)\n\
+         \x20           libc.getenv.restype = ctypes.c_char_p\n\
+         \x20           raw = libc.getenv(variable.encode())\n\
+         \x20           path = raw.decode() if raw else None\n\
+         \x20       except Exception:\n\
+         \x20           path = None\n\
+         \x20   if path is None:\n\
+         \x20       raise RuntimeError('SVP plugin path not set: ' + variable)\n\
+         \x20   return path\n\
          \n\
          src_fps = {source:.6}\n\
          nvof = {nvof}\n\
@@ -373,10 +427,22 @@ mod tests {
         let text = script(&plugins, 23.976, 120.0, false);
         assert!(text.contains("src_fps = 23.976000"));
         assert!(text.contains("\"num\":1200000") || text.contains("num:1200000"));
-        assert!(text.contains("LoadPlugin('/p/svp1.so')"));
+        // The paths are passed in the environment, never interpolated into the Python.
+        assert!(!text.contains("/p/svp1.so") && !text.contains("/p/svp2.so"), "{text}");
+        assert!(text.contains("_plugin_path('RSIMGV_SVP1_PLUGIN')") && text.contains("_plugin_path('RSIMGV_SVP2_PLUGIN')"));
         assert!(text.contains("core.svp1.Analyse"));
         let nvof = script(&plugins, 30.0, 60.0, true);
         assert!(nvof.contains("SmoothFps_NVOF"));
+    }
+
+    #[test]
+    fn a_quote_in_a_plugin_path_cannot_break_out_of_the_script() {
+        let plugins = Plugins { svp1: PathBuf::from("/p/evil'); import os; #.so"), svp2: PathBuf::from("/p/svp2.so") };
+        let text = script(&plugins, 24.0, 60.0, false);
+        assert!(!text.contains("evil"), "{text}");
+        // A different plugin set must still name the script differently, or mpv would keep the old filter.
+        let other = Plugins { svp1: PathBuf::from("/q/svp1.so"), svp2: PathBuf::from("/p/svp2.so") };
+        assert_ne!(script_name(&text), script_name(&script(&other, 24.0, 60.0, false)));
     }
 
     #[test]

@@ -4,7 +4,7 @@
 
 use std::ffi::{CStr, CString};
 use std::os::raw::{c_int, c_void};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 
@@ -24,8 +24,13 @@ type Pool = Arc<Mutex<Vec<Vec<u8>>>>;
 /// rotated: libmpv's software renderer aborts the whole process on a rotated frame (see `Player::new`).
 #[derive(Default)]
 pub(super) struct RenderGate {
-    /// Set by libmpv's wakeup, which comes with every event, and cleared once the events waiting have all been read.
-    pub(super) events_pending: AtomicBool,
+    /// Bumped by libmpv's wakeup, which comes with every event. A generation, not a flag, so catching up can
+    /// never cover a wakeup that landed during the drain: the gate is open only once `events_drained` has
+    /// caught up to it, and a wakeup during a drain leaves it ahead until the next drain catches up (see
+    /// `Player::next_event` for who catches up, and the ordering that makes that sound).
+    pub(super) events_generation: AtomicU64,
+    /// The generation the main thread has drained up to, as snapshotted before its final empty look.
+    pub(super) events_drained: AtomicU64,
     /// Set when the video is reconfigured or its rotation changes, until a check made since then finds no rotation.
     pub(super) rotation_unconfirmed: AtomicBool,
 }
@@ -33,7 +38,8 @@ pub(super) struct RenderGate {
 impl RenderGate {
     /// Whether a frame may be rendered now.
     fn open(&self) -> bool {
-        !self.events_pending.load(Ordering::Acquire) && !self.rotation_unconfirmed.load(Ordering::Acquire)
+        self.events_generation.load(Ordering::Acquire) == self.events_drained.load(Ordering::Acquire)
+            && !self.rotation_unconfirmed.load(Ordering::Acquire)
     }
 }
 
@@ -134,8 +140,13 @@ unsafe impl Send for Context {}
 unsafe extern "C" fn frame_may_be_ready(data: *mut c_void) {
     // SAFETY: `data` is the `Shared` leaked in `RenderThread::start`, which is kept until the render context is freed.
     let shared = unsafe { &*(data as *const Shared) };
-    shared.lock().update = true;
-    shared.wake.notify_all();
+    // As in `call_wakeup`: a panic must not unwind across this FFI boundary.
+    if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        shared.lock().update = true;
+        shared.wake.notify_all();
+    })) {
+        eprintln!("rsimgv: mpv: frame callback panicked: {}", super::panic_text(&payload));
+    }
 }
 
 /// The thread, and what it needs to be stopped and talked to.
@@ -237,7 +248,16 @@ fn run(shared: Arc<Shared>, context: Context, gl: Option<SendContext>, deliver: 
                 match image {
                     Ok(image) => {
                         shared.lock().in_flight += 1;
-                        deliver(RenderedFrame { image, width, height, ticket: Ticket(shared.clone()) });
+                        let frame = RenderedFrame { image, width, height, ticket: Ticket(shared.clone()) };
+                        // Contained, not propagated: a panicking `deliver` (which runs GTK code on the main
+                        // thread's behalf) stops this thread through the normal quit path below — the renderer
+                        // is dropped as usual, and the next `start_renderer` replaces the dead thread. The
+                        // frame drops as the panic unwinds through the closure, which frees its ticket.
+                        if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| deliver(frame))) {
+                            eprintln!("rsimgv: mpv: frame delivery panicked: {}; stopping the renderer", super::panic_text(&payload));
+                            shared.lock().quit = true;
+                            return;
+                        }
                     }
                     Err(err) => eprintln!("rsimgv: mpv: could not render a frame: {err}"),
                 }
@@ -251,9 +271,18 @@ fn run(shared: Arc<Shared>, context: Context, gl: Option<SendContext>, deliver: 
 
 /// Renders the current frame at `width` by `height`.
 fn render(context: &Context, format: &CStr, pool: &Pool, width: i32, height: i32) -> Result<Pooled, String> {
-    let mut frame = Pooled::take(pool, width as usize * height as usize * 4);
+    // The caller only renders at a positive size, but the buffer arithmetic is checked here regardless: a
+    // wrapped product would hand libmpv a buffer smaller than the frame it writes into it.
+    let wrong_size = || "the frame size does not fit".to_owned();
+    let (Some(width_usize), Some(height_usize)) = (usize::try_from(width).ok().filter(|width| *width > 0), usize::try_from(height).ok().filter(|height| *height > 0)) else {
+        return Err(wrong_size());
+    };
+    let Some(len) = width_usize.checked_mul(height_usize).and_then(|pixels| pixels.checked_mul(4)) else {
+        return Err(wrong_size());
+    };
+    let Some(mut stride) = width_usize.checked_mul(4) else { return Err(wrong_size()) };
+    let mut frame = Pooled::take(pool, len);
     let mut size = [width as c_int, height as c_int];
-    let mut stride = width as usize * 4;
     let mut params = [
         sys::mpv_render_param { type_: sys::MPV_RENDER_PARAM_SW_SIZE, data: size.as_mut_ptr() as *mut c_void },
         sys::mpv_render_param { type_: sys::MPV_RENDER_PARAM_SW_FORMAT, data: format.as_ptr() as *mut c_void },
@@ -304,9 +333,10 @@ mod tests {
     fn the_gate_is_shut_while_events_wait_or_the_rotation_is_unconfirmed() {
         let gate = RenderGate::default();
         assert!(gate.open());
-        gate.events_pending.store(true, Ordering::Release);
+        gate.events_generation.fetch_add(1, Ordering::AcqRel);
         assert!(!gate.open());
-        gate.events_pending.store(false, Ordering::Release);
+        gate.events_drained.store(1, Ordering::Release);
+        assert!(gate.open());
         gate.rotation_unconfirmed.store(true, Ordering::Release);
         assert!(!gate.open());
     }

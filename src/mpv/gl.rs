@@ -3,7 +3,7 @@
 
 use std::ffi::CString;
 use std::os::raw::{c_char, c_int, c_void};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, Weak};
 
 use gtk::gdk;
 use gtk::gdk::prelude::*;
@@ -60,12 +60,34 @@ fn find_loader() -> Option<GetProcAddress> {
 
 /// The address of the GL function `name`, in the current context. libmpv calls this with it current too.
 unsafe extern "C" fn get_proc_address(_data: *mut c_void, name: *const c_char) -> *mut c_void {
-    static LOADER: OnceLock<Option<GetProcAddress>> = OnceLock::new();
-    match LOADER.get_or_init(find_loader) {
-        // SAFETY: `name` is the valid string libmpv or `Functions::load` gave.
+    // Only a loader actually found is cached: a miss usually means no context was current yet (this is
+    // called before one is made current, among other times), so a cached `None` would fail every later,
+    // properly-current call for the life of the process. A miss is retried on the next call instead.
+    static LOADER: Mutex<Option<GetProcAddress>> = Mutex::new(None);
+    let mut loader = LOADER.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if loader.is_none() {
+        *loader = find_loader();
+    }
+    match *loader {
+        // SAFETY: `name` is the valid string libmpv or `Functions::load` gave. The loader does not call
+        // back into this function, so holding the lock across it cannot deadlock.
         Some(loader) => unsafe { loader(name) },
         None => std::ptr::null_mut(),
     }
+}
+
+/// Whether `context` is current on this thread. GDK's `make_current` returns nothing, so being current
+/// afterwards is the only way to tell whether it worked; raw FFI, because the safe `current()` getter
+/// asserts it is called on the main thread.
+fn is_current(context: &gdk::GLContext) -> bool {
+    // SAFETY: a plain getter, compared by identity with the context just made current.
+    unsafe { gdk::ffi::gdk_gl_context_get_current() == context.to_glib_none().0 }
+}
+
+/// A context's identity, for matching finished lists to the context that must delete their GL objects.
+fn context_key(context: &gdk::GLContext) -> usize {
+    use glib::translate::ToGlibPtr;
+    <gdk::GLContext as ToGlibPtr<'_, *mut gdk::ffi::GdkGLContext>>::to_glib_none(context).0 as usize
 }
 
 /// A new context to render with, made while the display has no need of a surface for it.
@@ -93,6 +115,11 @@ pub(super) fn create_render_context(render: &mut *mut sys::mpv_render_context, h
     }
     params.push(sys::mpv_render_param { type_: sys::MPV_RENDER_PARAM_INVALID, data: std::ptr::null_mut() });
     context.make_current();
+    if !is_current(context) {
+        // Nothing was made current, so there is nothing to clear either; creating the render context
+        // without one would fail inside libmpv instead of here.
+        return Err("could not make the GL context current".to_owned());
+    }
     // SAFETY: the context is current, and the parameters outlive the call.
     let result = check(unsafe { sys::mpv_render_context_create(render, handle, params.as_mut_ptr()) });
     gdk::GLContext::clear_current();
@@ -102,9 +129,25 @@ pub(super) fn create_render_context(render: &mut *mut sys::mpv_render_context, h
 /// Frees the render context, which needs `context` current as it holds GL objects. Nothing may be rendering with either.
 pub(super) fn free_render_context(render: *mut sys::mpv_render_context, context: &gdk::GLContext) {
     context.make_current();
+    let current = is_current(context);
+    if current {
+        // Frames GTK finished with after the render thread (and its renderer) stopped left their textures
+        // and fences in lists this context still owns; delete them now, while it is current and before the
+        // render context that uses the same objects goes.
+        match Functions::load() {
+            Ok(functions) => drain_finished_lists(context, &functions),
+            Err(err) => eprintln!("rsimgv: mpv: could not load GL functions to free finished frames: {err}"),
+        }
+    } else {
+        // The render context must still be freed before the handle goes, so freeing proceeds as it always
+        // has; this only says the GL objects could not be dealt with under a current context.
+        eprintln!("rsimgv: mpv: could not make the GL context current to free the render context");
+    }
     // SAFETY: as above.
     unsafe { sys::mpv_render_context_free(render) };
-    gdk::GLContext::clear_current();
+    if current {
+        gdk::GLContext::clear_current();
+    }
 }
 
 /// Declares the GL functions used and loads them by name.
@@ -162,6 +205,41 @@ struct Texture {
 struct Finished {
     texture: Texture,
     sync: usize,
+}
+
+/// Weak handles to the finished lists of every renderer, by the GL context owning their objects. A list
+/// outlives its renderer: frames still with GTK push into it after the renderer is gone, and without this
+/// handle nobody would ever delete those textures and fences. Entries are pruned once a list is gone.
+static FINISHED_LISTS: Mutex<Vec<(usize, Weak<Mutex<Vec<Finished>>>)>> = Mutex::new(Vec::new());
+
+fn track_finished_list(context: &gdk::GLContext, list: &Arc<Mutex<Vec<Finished>>>) {
+    let mut lists = FINISHED_LISTS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    lists.retain(|(_, list)| list.upgrade().is_some());
+    lists.push((context_key(context), Arc::downgrade(list)));
+}
+
+/// Deletes every finished texture and fence `context`'s lists hold. `context` must be current.
+fn drain_finished_lists(context: &gdk::GLContext, functions: &Functions) {
+    let key = context_key(context);
+    let lists: Vec<Arc<Mutex<Vec<Finished>>>> = {
+        let lists = FINISHED_LISTS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        lists.iter().filter(|(owner, _)| *owner == key).filter_map(|(_, list)| list.upgrade()).collect()
+    };
+    FINISHED_LISTS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .retain(|(_, list)| list.upgrade().is_some());
+    let &Functions { delete_sync, delete_textures, .. } = functions;
+    for list in lists {
+        let finished = std::mem::take(&mut *list.lock().unwrap_or_else(|poisoned| poisoned.into_inner()));
+        // SAFETY: the context is current, and GTK has finished with the fences and textures.
+        unsafe {
+            for Finished { texture, sync } in finished {
+                (delete_sync)(sync as *mut c_void);
+                (delete_textures)(1, &texture.id);
+            }
+        }
+    }
 }
 
 /// A frame rendered into a texture, which goes back to the render thread once GTK is done with what `into_texture` makes.
@@ -223,11 +301,28 @@ impl GlRenderer {
     pub(super) fn new(context: SendContext) -> Result<Self, String> {
         let context = context.0;
         context.make_current();
-        let functions = Functions::load()?;
+        if !is_current(&context) {
+            return Err("could not make the GL context current".to_owned());
+        }
+        let functions = match Functions::load() {
+            Ok(functions) => functions,
+            Err(err) => {
+                // As in `create_render_context`: this thread made the context current, so it clears it
+                // before the error propagates, rather than leaving one current on a thread that is exiting.
+                gdk::GLContext::clear_current();
+                return Err(err);
+            }
+        };
         let mut framebuffer = 0;
         // SAFETY: the context is current, and the function is from it.
         unsafe { (functions.gen_framebuffers)(1, &mut framebuffer) };
-        Ok(Self { functions, context, framebuffer, free: Vec::new(), finished: Arc::default() })
+        if framebuffer == 0 {
+            gdk::GLContext::clear_current();
+            return Err("glGenFramebuffers returned no framebuffer".to_owned());
+        }
+        let finished = Arc::default();
+        track_finished_list(&context, &finished);
+        Ok(Self { functions, context, framebuffer, free: Vec::new(), finished })
     }
 
     /// A texture of this size: one GTK is done with, or a new one. Fences of finished textures are deleted, and textures of another
@@ -272,6 +367,9 @@ impl GlRenderer {
 
     /// Renders the current frame at `width` by `height`.
     pub(super) fn render(&mut self, render: *mut sys::mpv_render_context, width: i32, height: i32) -> Result<GlFrame, String> {
+        if width <= 0 || height <= 0 {
+            return Err("cannot render a frame with no size".to_owned());
+        }
         let texture = self.take_texture(width, height);
         let f = &self.functions;
         // SAFETY: the context is current, and the texture and framebuffer are from it.
@@ -300,10 +398,18 @@ impl GlRenderer {
             sync
         };
         if let Err(err) = result {
-            // SAFETY: as above.
-            unsafe { (f.delete_sync)(sync) };
+            if !sync.is_null() {
+                // SAFETY: as above.
+                unsafe { (f.delete_sync)(sync) };
+            }
             self.free.push(texture);
             return Err(err);
+        }
+        if sync.is_null() {
+            // GTK waits on this fence to know the texture is drawn; without one there is nothing safe to
+            // hand over, so the frame is dropped and the texture reused instead.
+            self.free.push(texture);
+            return Err("glFenceSync returned no fence".to_owned());
         }
         Ok(GlFrame { texture, sync, context: self.context.clone(), finished: Some(self.finished.clone()) })
     }
