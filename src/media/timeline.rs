@@ -154,24 +154,22 @@ fn keyframe_value(keyframe: &Keyframe) -> Value {
 
 fn parse_keyframe(value: &Value) -> Option<Keyframe> {
     let at_ms = value.get("at")?.as_i64()?;
+    // A hand-edited or corrupt timeline can hold anything: crop sides are clamped non-negative and
+    // non-finite numbers fall back to defaults, so a bad file degrades instead of misbehaving.
+    let finite = |key: &str, default: f64| value.get(key).and_then(Value::as_f64).filter(|number| number.is_finite()).unwrap_or(default);
     let crop = match value.get("crop") {
         Some(Value::Mapping(crop)) => {
-            let side = |key: &str| crop.get(key).and_then(Value::as_i64).and_then(|side| i32::try_from(side).ok());
+            let side = |key: &str| crop.get(key).and_then(Value::as_i64).and_then(|side| i32::try_from(side).ok()).map(|side| side.max(0));
             Crop::Rect(CropRect { width: side("width")?, height: side("height")?, left: side("left")?, top: side("top")? })
         }
         Some(Value::String(name)) if name == "whole" => Crop::Whole,
         _ => Crop::Auto,
     };
     let look = Look {
-        orientation: Orientation::from_parts(value.get("mirrored").and_then(Value::as_bool).unwrap_or(false), value.get("rotation").and_then(Value::as_f64).unwrap_or(0.0)),
-        zoom: Zoom {
-            level: value.get("zoom").and_then(Value::as_f64).unwrap_or(1.0),
-            x: value.get("pan-x").and_then(Value::as_f64).unwrap_or(0.0),
-            y: value.get("pan-y").and_then(Value::as_f64).unwrap_or(0.0),
-        }
-        .clamped(),
+        orientation: Orientation::from_parts(value.get("mirrored").and_then(Value::as_bool).unwrap_or(false), finite("rotation", 0.0)),
+        zoom: Zoom { level: finite("zoom", 1.0), x: finite("pan-x", 0.0), y: finite("pan-y", 0.0) }.clamped(),
         crop,
-        speed: value.get("speed").and_then(Value::as_f64).unwrap_or(1.0).clamp(MIN_SPEED, MAX_SPEED),
+        speed: finite("speed", 1.0).clamp(MIN_SPEED, MAX_SPEED),
     };
     Some(Keyframe { at_ms, look })
 }

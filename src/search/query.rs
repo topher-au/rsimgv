@@ -313,7 +313,8 @@ fn compare(key: Key, op: Op, operand: &Operand, facts: &Facts) -> bool {
     match (key, operand) {
         (Key::Name, Operand::Text(text)) => facts.name.to_lowercase() == *text,
         (Key::Type, Operand::Text(text)) => facts.content_type.to_lowercase() == *text,
-        (Key::Size, Operand::Number(value)) => order(op, facts.size as f64, *value),
+        // Sizes compare as integers: through f64, sizes above 2^53 would lose the low bits.
+        (Key::Size, Operand::Number(value)) => order_i128(op, i128::from(facts.size), *value as i128),
         (Key::Width, Operand::Number(value)) => facts.width.is_some_and(|width| order(op, f64::from(width), *value)),
         (Key::Height, Operand::Number(value)) => facts.height.is_some_and(|height| order(op, f64::from(height), *value)),
         // Frame rates are compared to two decimal places, as they are shown, so that 29.97 matches 30000/1001.
@@ -333,6 +334,16 @@ fn compare(key: Key, op: Op, operand: &Operand, facts: &Facts) -> bool {
             }
         }
         _ => false,
+    }
+}
+
+fn order_i128(op: Op, actual: i128, expected: i128) -> bool {
+    match op {
+        Op::Less => actual < expected,
+        Op::LessEq => actual <= expected,
+        Op::Greater => actual > expected,
+        Op::GreaterEq => actual >= expected,
+        Op::Equal => actual == expected,
     }
 }
 

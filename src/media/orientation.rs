@@ -88,6 +88,15 @@ impl Orientation {
     /// `pixels`, 4 bytes each with no padding between rows, `width` by `height`, oriented. The result has the size
     /// `oriented_size` gives.
     pub fn apply(self, pixels: &[u8], width: i32, height: i32) -> Vec<u8> {
+        // The mapping below indexes `pixels` by coordinates derived from `width`/`height`, so a
+        // buffer that is not exactly that size (corrupt state upstream) would panic mid-loop.
+        // Hand it back unchanged instead: wrong-looking beats crashed, and the assert names the bug.
+        let expected = usize::try_from(width).ok().zip(usize::try_from(height).ok()).and_then(|(w, h)| w.checked_mul(h).and_then(|n| n.checked_mul(4)));
+        if expected != Some(pixels.len()) {
+            debug_assert!(false, "orientation applied to a {}-byte buffer for {width}x{height}", pixels.len());
+            eprintln!("rsimgv: orientation buffer of {} bytes does not match {width}x{height}, leaving it unchanged", pixels.len());
+            return pixels.to_vec();
+        }
         let (out_width, out_height) = self.oriented_size(width, height);
         let (width, height) = (width as usize, height as usize);
         let mut out = vec![0u8; pixels.len()];

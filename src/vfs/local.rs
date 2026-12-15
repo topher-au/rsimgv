@@ -78,7 +78,9 @@ impl Provider for LocalProvider {
             };
             match entry.file_type() {
                 Ok(kind) => {
-                    let size = if kind.is_dir() { 0 } else { entry.metadata().map_or(0, |metadata| metadata.len()) };
+                    // A link counts as itself (nothing), as in the default provider's usage: following
+                    // it would charge the target's size to every link to it.
+                    let size = if kind.is_dir() || kind.is_symlink() { 0 } else { entry.metadata().map_or(0, |metadata| metadata.len()) };
                     usage.push(Usage { name: entry.file_name(), is_dir: kind.is_dir(), size });
                 }
                 Err(_) => complete = false,
@@ -89,11 +91,25 @@ impl Provider for LocalProvider {
 
     fn open(&self, location: &Location) -> Result<Box<dyn ReadSeek>, VfsError> {
         let path = path_of(location)?;
-        // Opening a pipe or a device could wait for ever.
-        if !std::fs::metadata(path)?.is_file() {
+        // Open first, then check what was opened: a metadata check before the open races a swap of
+        // the path (a regular file replaced by a pipe, say). O_NONBLOCK keeps the open itself from
+        // waiting on a pipe or device, and is cleared again once the file is known regular.
+        use std::fs::OpenOptions;
+        use std::os::fd::AsRawFd;
+        use std::os::unix::fs::OpenOptionsExt;
+        let file = OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK).open(path)?;
+        if !file.metadata()?.is_file() {
             return Err(VfsError::Other("Not a regular file".to_owned()));
         }
-        Ok(Box::new(std::fs::File::open(path)?))
+        let fd = file.as_raw_fd();
+        // SAFETY: plain fcntl on an fd this call owns.
+        unsafe {
+            let flags = libc::fcntl(fd, libc::F_GETFL);
+            if flags >= 0 {
+                libc::fcntl(fd, libc::F_SETFL, flags & !libc::O_NONBLOCK);
+            }
+        }
+        Ok(Box::new(file))
     }
 
     fn local_path(&self, location: &Location) -> Option<PathBuf> {
@@ -105,7 +121,19 @@ impl Provider for LocalProvider {
     }
 
     fn set_mode(&self, location: &Location, mode: u32) -> Result<(), VfsError> {
-        gio_info::set_mode(&gio::File::for_path(path_of(location)?), mode)
+        // As in `open`: open (without waiting on pipes/devices), check the opened file, then chmod
+        // the descriptor itself, so the mode lands on the file that was checked, never on a path
+        // swapped in between. Links are followed by the open, as before.
+        use std::fs::Permissions;
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let path = path_of(location)?;
+        let file = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK).open(path)?;
+        let metadata = file.metadata()?;
+        if !metadata.is_file() && !metadata.is_dir() {
+            return Err(VfsError::Other("Not a regular file or directory".to_owned()));
+        }
+        file.set_permissions(Permissions::from_mode(mode & 0o7777))?;
+        Ok(())
     }
 
     fn free_space(&self, location: &Location) -> Option<u64> {

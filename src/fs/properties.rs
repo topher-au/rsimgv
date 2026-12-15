@@ -134,16 +134,30 @@ pub struct Counts {
 }
 
 /// The locations in `locations` that are not inside another of them, since the contents of a folder in the selection
-/// are counted with it.
+/// are counted with it. Exact duplicates count once. One sorted pass: in stored order a folder always precedes
+/// everything inside it, and anything between a kept folder and a contained location would itself be inside
+/// that folder (so skipped, never kept) — so only the last kept folder can cover the next location. Each
+/// candidate is stat'ed at most once, where the pairwise version stat'ed it once per pair.
 fn outermost(locations: &[Location]) -> Vec<&Location> {
-    locations
-        .iter()
-        .filter(|location| {
-            !locations.iter().any(|other| {
-                other != *location && location.starts_with(other) && blocking::stat(other).is_ok_and(|file| file.is_dir())
-            })
-        })
-        .collect()
+    let mut sorted: Vec<&Location> = locations.iter().collect();
+    sorted.sort_by_key(|location| location.to_stored());
+    let mut outermost: Vec<&Location> = Vec::new();
+    let mut previous: Option<&Location> = None;
+    let mut folder: Option<&Location> = None;
+    for location in sorted {
+        if previous == Some(location) {
+            continue;
+        }
+        previous = Some(location);
+        if folder.is_some_and(|folder| location.starts_with(folder)) {
+            continue;
+        }
+        outermost.push(location);
+        if blocking::stat(location).is_ok_and(|file| file.is_dir()) {
+            folder = Some(location);
+        }
+    }
+    outermost
 }
 
 /// Counts what `locations` hold: a file counts for itself, a folder for everything under it. Links are counted and not

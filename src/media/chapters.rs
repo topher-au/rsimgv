@@ -36,16 +36,22 @@ pub fn previous_start(chapters: &[Chapter], position: i64) -> Option<i64> {
 
 /// Where the next chapter starts, from `position`. `None` in the last chapter.
 pub fn next_start(chapters: &[Chapter], position: i64) -> Option<i64> {
-    chapters.iter().map(|chapter| chapter.start).find(|start| *start > position + AHEAD_BY)
+    chapters.iter().map(|chapter| chapter.start).find(|start| *start > position.saturating_add(AHEAD_BY))
 }
 
 /// The start of the chapter within `tolerance` of `position`, nearest first, or `position` when none is.
 pub fn snap(chapters: &[Chapter], position: i64, tolerance: i64) -> i64 {
+    if tolerance < 0 {
+        return position;
+    }
+    // Distances in i128: `start - position` in i64 overflows (and `abs` panics on MIN) for chapter
+    // times at the extremes a corrupt file could hold.
+    let distance = |start: i64| (i128::from(start) - i128::from(position)).unsigned_abs();
     chapters
         .iter()
         .map(|chapter| chapter.start)
-        .filter(|start| (start - position).abs() <= tolerance)
-        .min_by_key(|start| (start - position).abs())
+        .filter(|start| distance(*start) <= u128::try_from(tolerance).unwrap_or(0))
+        .min_by_key(|start| distance(*start))
         .unwrap_or(position)
 }
 
