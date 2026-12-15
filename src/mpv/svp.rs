@@ -75,7 +75,17 @@ pub fn target_fps(rate: &Rate, source: f64, speed: f64, display: Option<f64>) ->
         Mode::Variable => base / speed,
         Mode::Display => display.map_or(source, |display| display / speed),
     };
-    ((target / ROUND_TO + 0.5).floor() * ROUND_TO).clamp(rate.minimum, rate.maximum)
+    let rounded = (target / ROUND_TO + 0.5).floor() * ROUND_TO;
+    // Settings can name the bounds in either order (or as non-finite values a hand-edited file could
+    // hold); `clamp` panics on inverted or NaN bounds, so normalise first and treat NaN as no bound.
+    let minimum = if rate.minimum.is_finite() { rate.minimum } else { 0.0 };
+    let maximum = if rate.maximum.is_finite() { rate.maximum } else { f64::MAX };
+    let (lo, hi) = (minimum.min(maximum), minimum.max(maximum));
+    if rounded.is_nan() {
+        lo
+    } else {
+        rounded.clamp(lo, hi)
+    }
 }
 
 /// The plugin libraries of open-svpflow, which are built beside rsimgv and embedded in it, so the plugins used are always
@@ -344,6 +354,17 @@ mod tests {
     fn the_output_stays_in_range_and_whole() {
         assert_eq!(target_fps(&rate(Mode::Default), 300.0, 1.0, None), 240.0);
         assert_eq!(target_fps(&rate(Mode::Display), 24.0, 0.7, Some(60.0)), 86.0);
+    }
+
+    #[test]
+    fn inverted_or_nonfinite_bounds_do_not_panic() {
+        // minimum > maximum (a settings edit can do this): the bounds swap instead of panicking.
+        let inverted = Rate { mode: Mode::Default, target: 0.0, minimum: 240.0, maximum: 60.0 };
+        assert_eq!(target_fps(&inverted, 24.0, 1.0, None), 60.0);
+        assert_eq!(target_fps(&inverted, 300.0, 1.0, None), 240.0);
+        // NaN bounds are no bound, not a panic.
+        let nan = Rate { mode: Mode::Default, target: 0.0, minimum: f64::NAN, maximum: f64::NAN };
+        assert_eq!(target_fps(&nan, 24.0, 1.0, None), 24.0);
     }
 
     #[test]
