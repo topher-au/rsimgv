@@ -776,11 +776,19 @@ pub fn plugin_settings(id: &str) -> Vec<manifest::SettingContribution> {
     })
 }
 
-/// The current values of a plugin's settings: its declared defaults, overlaid with its `config.json`.
+/// The full action name of plugin `id`'s action `action`, as the keybindings use it.
+pub fn action_name(id: &str, action: &str) -> String {
+    format!("plugin.{id}.{action}")
+}
+
+/// The current values of a plugin's settings: its declared defaults, overlaid with its `config.json`. A button
+/// setting has no value, so it is left out.
 pub fn plugin_config(id: &str) -> Value {
     let mut values = serde_json::Map::new();
     for setting in plugin_settings(id) {
-        values.insert(setting.key.clone(), setting.default.clone());
+        if setting.kind != "button" {
+            values.insert(setting.key.clone(), setting.default.clone());
+        }
     }
     if let Ok(text) = std::fs::read_to_string(config_json_path(id)) {
         if let Ok(Value::Object(saved)) = serde_json::from_str::<Value>(&text) {

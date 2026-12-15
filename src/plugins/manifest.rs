@@ -138,7 +138,8 @@ pub struct PanelContribution {
 }
 
 /// A setting a plugin exposes in the Plugins preferences page. The value is kept in the plugin's own
-/// `config.json`, so a plugin can read it with the same format it would use on its own.
+/// `config.json`, so a plugin can read it with the same format it would use on its own. A `button` setting has no
+/// value: its row carries a button that runs the plugin action `action` names, labelled `button_label` (or "Run").
 #[derive(Clone, Debug, Deserialize)]
 pub struct SettingContribution {
     pub key: String,
@@ -155,6 +156,12 @@ pub struct SettingContribution {
     pub min: Option<i64>,
     #[serde(default)]
     pub max: Option<i64>,
+    /// For a `button` setting: the id of one of this plugin's actions, which the button runs.
+    #[serde(default)]
+    pub action: Option<String>,
+    /// For a `button` setting: what its button says.
+    #[serde(default)]
+    pub button_label: Option<String>,
 }
 
 fn default_setting_kind() -> String {
@@ -219,8 +226,19 @@ impl Manifest {
             if setting.key.trim().is_empty() || !keys.insert(setting.key.clone()) {
                 return Err(format!("the setting key {:?} is empty or repeated", setting.key));
             }
-            if !matches!(setting.kind.as_str(), "string" | "text" | "int" | "bool" | "choice") {
+            if !matches!(setting.kind.as_str(), "string" | "text" | "int" | "bool" | "choice" | "button") {
                 return Err(format!("the setting {:?} has an unknown kind {:?}", setting.key, setting.kind));
+            }
+            if setting.kind == "button" {
+                let action = setting.action.as_deref().filter(|action| !action.is_empty());
+                if !action.is_some_and(|action| self.contributes.actions.iter().any(|candidate| candidate.id == action)) {
+                    return Err(format!(
+                        "the button setting {:?} must name an action of this plugin",
+                        setting.key
+                    ));
+                }
+            } else if setting.action.is_some() {
+                return Err(format!("the setting {:?} names an action but is not a button", setting.key));
             }
             if setting.kind == "choice" {
                 if setting.choices.is_empty() {

@@ -1978,6 +1978,7 @@ impl Window {
             self.notify_error(&format!("Could not save the favourite: {err}"));
             return;
         }
+        crate::services::remote::favourite_changed(&path, favourite);
         self.notify(if favourite { "Added to favourites" } else { "Removed from favourites" });
         self.refresh_favourites();
     }

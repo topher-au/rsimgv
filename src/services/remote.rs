@@ -110,6 +110,9 @@
 //!   history.set     {"path", "rating"?, "views"?, "watched_seconds"?, "plays"?} -> the same as history.get
 //!                   Sets what is given and leaves the rest. A null rating takes the rating away. Setting views,
 //!                   watched_seconds or plays replaces the file's whole history, the one not given keeping its value.
+//!   history.list    {}                       -> {"history": [{"path", "hash", "rating", "views", "watched_seconds", "plays"}, ...]}
+//!                   The history of every file that has been watched, at the path it was last seen at, newest first.
+//!                   A file that was rated but never watched is not in it, as it has no path on record.
 //!   settings.list   {}                       -> {"settings": {key: value, ...}}
 //!                   Every application setting, by its dotted name, at its current value.
 //!   settings.get    {"key"}                  -> {"key", "value"}
@@ -370,6 +373,7 @@ pub fn handle(window: &Window, method: &str, params: &Value) -> Result<Value, Er
                 store
                     .set(&file, favourite)
                     .map_err(|err| Error::new("file_error", format!("could not save the favourite {path}: {err}")))?;
+                favourite_changed(&file, favourite);
                 result.push(json!({"path": path, "favourite": favourite}));
             }
             window.refresh_favourites();
@@ -418,6 +422,7 @@ pub fn handle(window: &Window, method: &str, params: &Value) -> Result<Value, Er
             Ok(state_json(path, &state))
         }
         "history.get" => history_json(text_param(params, "path")?),
+        "history.list" => history_list_json(),
         "history.set" => {
             let path = text_param(params, "path")?;
             set_history(path, params)?;
@@ -742,6 +747,8 @@ pub fn handle(window: &Window, method: &str, params: &Value) -> Result<Value, Er
                         "choices": setting.choices,
                         "min": setting.min,
                         "max": setting.max,
+                        "action": setting.action,
+                        "button_label": setting.button_label,
                     })
                 })
                 .collect();
@@ -862,6 +869,36 @@ pub fn history_value(path: &str, hash: &str) -> Value {
         "heat": heat.1,
         "heat_part_seconds": heat.0,
     })
+}
+
+/// Tells plugins a file became a favourite or stopped being one. The file is named by `path` alone, in the stored form
+/// `favourites.get` takes, as `history.changed` names it.
+pub fn favourite_changed(path: &Location, favourite: bool) {
+    let file = crate::vfs::favourite_target(path);
+    crate::plugins::queue_event("favourites.changed", json!({"path": file.to_stored(), "favourite": favourite}));
+}
+
+/// The history of every watched file, as `history.list` answers: like `history.get`, minus the heat, since a list of
+/// all of them would be unwieldy with it.
+fn history_list_json() -> Result<Value, Error> {
+    let history = WatchHistory::shared().ok_or_else(|| Error::new("unavailable", "the viewing history is off"))?;
+    let entries = history
+        .all()
+        .map_err(|err| Error::new("file_error", format!("could not read the viewing history: {err}")))?;
+    let items: Vec<Value> = entries
+        .iter()
+        .map(|entry| {
+            json!({
+                "path": entry.path.to_stored(),
+                "hash": entry.hash,
+                "rating": history.rating(&entry.hash).ok().flatten(),
+                "views": entry.views,
+                "watched_seconds": entry.watched_seconds,
+                "plays": history.plays(&entry.hash).unwrap_or_default(),
+            })
+        })
+        .collect();
+    Ok(json!({"history": items}))
 }
 
 /// Applies what `history.set` is given.

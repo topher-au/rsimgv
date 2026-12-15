@@ -799,6 +799,29 @@ impl PreferencesDialog {
                     });
                     widget.upcast()
                 }
+                "button" => {
+                    // A button setting has no value to save: its button runs one of the plugin's actions, for this
+                    // window, when clicked.
+                    let widget = adw::ActionRow::builder().title(&setting.label).subtitle(&setting.description).build();
+                    let button = gtk::Button::builder()
+                        .label(setting.button_label.as_deref().filter(|label| !label.is_empty()).unwrap_or("Run"))
+                        .valign(gtk::Align::Center)
+                        .sensitive(enabled)
+                        .build();
+                    button.add_css_class("flat");
+                    if !enabled {
+                        button.set_tooltip_text(Some("Turn the plugin on to use this"));
+                    }
+                    let action = crate::plugins::action_name(&id, setting.action.as_deref().unwrap_or_default());
+                    let dialog = parent.downgrade();
+                    button.connect_clicked(move |_| {
+                        let Some(dialog) = dialog.upgrade() else { return };
+                        let Some(window) = dialog.root().and_downcast::<super::Window>() else { return };
+                        crate::plugins::invoke_action(&action, &window);
+                    });
+                    widget.add_suffix(&button);
+                    widget.upcast()
+                }
                 _ => {
                     let widget = adw::EntryRow::builder()
                         .title(&setting.label)

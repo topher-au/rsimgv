@@ -22,7 +22,8 @@ use super::film_strip::FilmStrip;
 use super::media_viewer::is_video;
 use super::rotated_label::RotatedLabel;
 use crate::fs::thumbnail::{self, Media as ThumbnailMedia, Size as ThumbnailSize, Thumbnails};
-use crate::vfs::Location;
+use crate::storage::favourites::is_favourite;
+use crate::vfs::{Location, FAVOURITES_SCHEME};
 
 /// The size of a thumbnail in the bar to start with, and the range it is kept within, in pixels.
 const THUMBNAIL_PIXELS: i32 = 80;
@@ -35,6 +36,20 @@ const HEADER_BUTTON: i32 = 34;
 const HEADER_COUNTER: i32 = 72;
 const HEADER_TOGGLES: i32 = 2 * HEADER_BUTTON + 4;
 const HEADER_PADDING: i32 = 8;
+
+/// The largest and smallest the heart on a thumbnail is, in pixels, as in the browse view.
+const BADGE_MAX: i32 = 32;
+const BADGE_MIN: i32 = 12;
+
+/// The size of the heart on a thumbnail `thumbnail` pixels across: a quarter of it, so a small thumbnail is not covered.
+fn badge_size(thumbnail: i32) -> i32 {
+    (thumbnail / 4).clamp(BADGE_MIN, BADGE_MAX)
+}
+
+/// Whether `path` carries the heart: a favourite, where everything in the favourites folder is one.
+fn has_heart(path: &Location) -> bool {
+    path.scheme() == FAVOURITES_SCHEME || is_favourite(path)
+}
 
 /// How deep, in pixels, the band along the bar's inner edge is where a drag resizes the bar.
 const RESIZE_EDGE: f64 = 8.0;
@@ -435,9 +450,13 @@ impl ThumbnailBar {
         let start = self.scroll_position();
         imp.size.set(size);
         imp.rows.borrow_mut().retain(|row| {
-            let Some(image) = row.upgrade().and_then(|row| image_of(&row)) else { return false };
+            let Some(row) = row.upgrade() else { return false };
+            let Some(image) = image_of(&row) else { return false };
             image.set_pixel_size(size);
             image.set_size_request(size, size);
+            if let Some(heart) = heart_of(&row) {
+                heart.set_pixel_size(badge_size(size));
+            }
             true
         });
         if imp.resizing.get().is_none() {
@@ -564,6 +583,22 @@ impl ThumbnailBar {
     /// Asks again for the thumbnails shown, at the size they are now.
     pub fn refresh(&self) {
         self.refresh_thumbnails();
+    }
+
+    /// Shows the heart again on each thumbnail shown, as a favourite may have been made or taken back.
+    pub fn refresh_favourites(&self) {
+        let imp = self.imp();
+        imp.rows.borrow_mut().retain(|row| {
+            let Some(row) = row.upgrade() else { return false };
+            let Some(heart) = heart_of(&row) else { return false };
+            let favourite = row
+                .item()
+                .and_downcast::<gtk::StringObject>()
+                .and_then(|object| path_of(&object))
+                .is_some_and(|path| has_heart(&path));
+            heart.set_visible(favourite);
+            true
+        });
     }
 
     /// Asks again for the thumbnails shown, at the size they are now.
@@ -827,9 +862,14 @@ impl ThumbnailBar {
     }
 }
 
-/// The thumbnail image of `item`'s row, the first thing in it.
+/// The thumbnail image of `item`'s row: the picture under the overlay in the first thing in it.
 fn image_of(item: &gtk::ListItem) -> Option<gtk::Image> {
-    item.child().and_downcast::<gtk::Box>()?.first_child().and_downcast()
+    item.child().and_downcast::<gtk::Box>()?.first_child()?.first_child().and_downcast()
+}
+
+/// The heart of `item`'s row, overlaid on the thumbnail's upper right corner, just after its image.
+fn heart_of(item: &gtk::ListItem) -> Option<gtk::Image> {
+    image_of(item)?.next_sibling().and_downcast()
 }
 
 /// The label of `item`'s row that holds its file name, under the thumbnail.
@@ -888,8 +928,21 @@ fn factory(
             .visible(setup_names.get())
             .css_classes(["caption", "thumbnail-name"])
             .build();
+        // A favourite has a heart in the thumbnail's upper right corner, overlaid on its picture.
+        let heart = gtk::Image::builder()
+            .icon_name("emblem-favorite-symbolic")
+            .pixel_size(badge_size(pixels))
+            .halign(gtk::Align::End)
+            .valign(gtk::Align::Start)
+            .can_target(false)
+            .visible(false)
+            .css_classes(["favourite-badge"])
+            .build();
+        let visual = gtk::Overlay::new();
+        visual.set_child(Some(&image));
+        visual.add_overlay(&heart);
         let cell = gtk::Box::new(gtk::Orientation::Vertical, 2);
-        cell.append(&image);
+        cell.append(&visual);
         cell.append(&name);
         rows.borrow_mut().push(item.downgrade());
         item.set_child(Some(&cell));
@@ -903,6 +956,10 @@ fn factory(
             return;
         };
         mark_shown_image(&image, shown.get() == Some(item.position()));
+        if let Some(heart) = heart_of(item) {
+            heart.set_pixel_size(badge_size(size.get()));
+            heart.set_visible(has_heart(&path));
+        }
         let video = is_video(&path);
         image.set_icon_name(Some(if video { "video-x-generic-symbolic" } else { "image-x-generic-symbolic" }));
         let file_name = path.file_name().map(|name| name.to_string_lossy().into_owned());
@@ -948,8 +1005,13 @@ fn factory(
         );
     });
     factory.connect_unbind(|_, item| {
-        if let Some(image) = item.downcast_ref::<gtk::ListItem>().and_then(image_of) {
-            image.set_icon_name(Some("image-x-generic-symbolic"));
+        if let Some(item) = item.downcast_ref::<gtk::ListItem>() {
+            if let Some(image) = image_of(item) {
+                image.set_icon_name(Some("image-x-generic-symbolic"));
+            }
+            if let Some(heart) = heart_of(item) {
+                heart.set_visible(false);
+            }
         }
         Thumbnails::shared().unload_soon();
     });

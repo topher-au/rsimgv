@@ -1470,6 +1470,7 @@ impl MediaViewer {
         }
         self.imp().controls.set_favourite(favourite);
         self.refresh_overlay();
+        crate::services::remote::favourite_changed(&path, favourite);
         self.announce(if favourite { "Added to favourites" } else { "Removed from favourites" }, false);
         self.emit_by_name::<()>("favourite-changed", &[]);
     }
@@ -1478,6 +1479,7 @@ impl MediaViewer {
     pub fn refresh_favourite(&self) {
         let favourite = self.shown_path().is_some_and(|path| is_favourite(&path));
         self.imp().controls.set_favourite(favourite);
+        self.imp().thumbnail_bar.refresh_favourites();
     }
 
     /// Calls `callback` when the viewer makes its item a favourite or takes it back.

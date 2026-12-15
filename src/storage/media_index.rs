@@ -564,6 +564,16 @@ impl MediaIndex {
             .map(|value| value.map(|value| value.clamp(1, 100) as u8))
     }
 
+    /// The history of every watched file, at the path each was last seen at, newest first.
+    pub fn all_watch(&self) -> rusqlite::Result<Vec<WatchEntry>> {
+        let mut statement = self.connection.prepare(
+            "SELECT hash, path, views, watched_seconds, first_viewed, last_viewed
+             FROM watch ORDER BY last_viewed DESC, hash",
+        )?;
+        let entries = statement.query_map([], watch_entry_row)?.collect();
+        entries
+    }
+
     /// The most recently watched files, newest first, at most `limit`.
     pub fn recent_watch(&self, limit: usize) -> rusqlite::Result<Vec<WatchEntry>> {
         let mut statement = self.connection.prepare(

@@ -75,6 +75,11 @@ impl WatchHistory {
         self.lock().rating_at(path)
     }
 
+    /// The history of every watched file, at the path each was last seen at, newest first.
+    pub fn all(&self) -> rusqlite::Result<Vec<WatchEntry>> {
+        self.lock().all_watch()
+    }
+
     /// The most recently watched files, newest first, at most `limit`.
     pub fn recent(&self, limit: usize) -> rusqlite::Result<Vec<WatchEntry>> {
         self.lock().recent_watch(limit)
