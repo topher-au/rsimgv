@@ -226,17 +226,26 @@ impl PlaylistPanel {
         let entry = gtk::SearchEntry::new();
         entry.set_placeholder_text(Some("Filter the playlist"));
         entry.set_hexpand(true);
-        // The favourite filter is a button in the search bar's row, before the entry in the middle: the search bar
-        // puts its close button after the row, on the opposite side from the toggle. The button never takes the
-        // focus the entry's text should keep.
+        // The favourite filter is a button at the start of the search bar's centre box, opposite its close button at
+        // the end, with the entry as the centre widget between them. The button never takes the focus the entry's
+        // text should keep.
         let favourites = gtk::ToggleButton::new();
         favourites.add_css_class("flat");
         favourites.set_focus_on_click(false);
         show_favourite_filter(&favourites, FavouriteFilter::Any);
-        let row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
-        row.append(&favourites);
-        row.append(&entry);
-        search.set_child(Some(&row));
+        match centre_box(search.upcast_ref()) {
+            Some(centre) => {
+                search.set_child(Some(&entry));
+                centre.set_start_widget(Some(&favourites));
+            }
+            None => {
+                // No centre box to put the button in: fall back to a row of the button and the entry.
+                let row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+                row.append(&favourites);
+                row.append(&entry);
+                search.set_child(Some(&row));
+            }
+        }
         search.connect_entry(&entry);
         favourites.connect_clicked({
             let (favourite_filter, filter) = (favourite_filter.clone(), filter.clone());
@@ -617,6 +626,22 @@ enum FavouriteFilter {
     Any,
     Favourites,
     NotFavourites,
+}
+
+/// The centre box inside a search bar, which holds its entry as the centre widget and its close button at the end,
+/// if the search bar has one laid out yet.
+fn centre_box(widget: &gtk::Widget) -> Option<gtk::CenterBox> {
+    let mut child = widget.first_child();
+    while let Some(child_widget) = child {
+        if let Some(centre) = child_widget.downcast_ref::<gtk::CenterBox>() {
+            return Some(centre.clone());
+        }
+        if let Some(centre) = centre_box(&child_widget) {
+            return Some(centre);
+        }
+        child = child_widget.next_sibling();
+    }
+    None
 }
 
 /// Shows `filter` on the favourite filter's button in the search row: a greyed-out heart while it filters nothing, a red heart
