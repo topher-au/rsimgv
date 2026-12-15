@@ -196,6 +196,13 @@
             <style><class name="dim-label"/></style>
           </object>
         </child>
+        <child>
+          <object class="GtkLabel" id="status_performers">
+            <property name="ellipsize">middle</property>
+            <property name="max-width-chars">40</property>
+            <style><class name="dim-label"/></style>
+          </object>
+        </child>
       </object>
     </child>
       </object>

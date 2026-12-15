@@ -537,6 +537,9 @@ mod imp {
         /// The tags another system knows the item shown by, such as a Stash scene's.
         #[template_child]
         pub status_tags: TemplateChild<gtk::Label>,
+        /// The performers another system knows the item shown by, such as a Stash scene's.
+        #[template_child]
+        pub status_performers: TemplateChild<gtk::Label>,
         /// The thumbnails of the items, floating over an edge of the picture.
         pub(super) thumbnail_bar: ThumbnailBar,
         /// Slides the thumbnail bar in from its edge and out again.
@@ -2406,6 +2409,10 @@ impl MediaViewer {
             "tags",
             imp.status_tags.label().to_string().strip_prefix("Tags: ").unwrap_or_default().to_owned(),
         );
+        values.insert(
+            "performers",
+            imp.status_performers.label().to_string().strip_prefix("Performers: ").unwrap_or_default().to_owned(),
+        );
         let (views, watched) = self.watch_totals();
         values.insert("views", views.to_string());
         values.insert(
@@ -3224,14 +3231,16 @@ impl MediaViewer {
         imp.status_name.set_label(&path.file_name().map_or_else(String::new, |name| name.to_string_lossy().into_owned()));
         imp.status_tags.set_label("");
         imp.status_tags.set_visible(false);
+        imp.status_performers.set_label("");
+        imp.status_performers.set_visible(false);
         *imp.enrichment.borrow_mut() = None;
         // The file is read on a worker, so a slow or remote file does not hold up the viewer. What another
         // system knows of it is looked up there too, by what the file is: a local file Stash also has is found
-        // by its hash, and its tags, rating and watching there fill in what rsimgv does not hold.
+        // by its hash, and its tags, performers, rating and watching there fill in what rsimgv does not hold.
         let stat_path = path.clone();
         let weak = self.downgrade();
         glib::spawn_future_local(async move {
-            let stat = vfs::stat(&stat_path).await.map(|file| (file.size, file.modified.unwrap_or_default(), file.tags));
+            let stat = vfs::stat(&stat_path).await.map(|file| (file.size, file.modified.unwrap_or_default(), file.tags, file.performers));
             let enriched = vfs::enrich(&stat_path).await;
             let Some(viewer) = weak.upgrade() else { return };
             if viewer.shown_path().as_ref() != Some(&path) {
@@ -3239,13 +3248,18 @@ impl MediaViewer {
             }
             *viewer.imp().enrichment.borrow_mut() = enriched.clone();
             // The file is only shown if it is still the one shown when its stat returns.
-            if let Ok((size, mtime, tags)) = stat {
+            if let Ok((size, mtime, tags, performers)) = stat {
                 let tags = if tags.is_empty() {
                     enriched.as_ref().map_or_else(Vec::new, |enriched| enriched.tags.clone())
                 } else {
                     tags
                 };
-                viewer.show_file_status(&path, size, mtime, &tags);
+                let performers = if performers.is_empty() {
+                    enriched.as_ref().map_or_else(Vec::new, |enriched| enriched.performers.clone())
+                } else {
+                    performers
+                };
+                viewer.show_file_status(&path, size, mtime, &tags, &performers);
             }
             viewer.refresh_watch_stats();
             viewer.refresh_overlay();
@@ -3253,7 +3267,7 @@ impl MediaViewer {
     }
 
     /// Shows the size and metadata of the shown file at `path`, which has `size` bytes and was modified at `mtime`.
-    fn show_file_status(&self, path: &Location, size: u64, mtime: i64, tags: &[String]) {
+    fn show_file_status(&self, path: &Location, size: u64, mtime: i64, tags: &[String], performers: &[String]) {
         let imp = self.imp();
         if self.shown_path().as_ref() != Some(path) {
             return;
@@ -3266,6 +3280,13 @@ impl MediaViewer {
         };
         imp.status_tags.set_label(&tags_text);
         imp.status_tags.set_visible(!tags.is_empty());
+        let performers_text = if performers.is_empty() {
+            String::new()
+        } else {
+            format!("Performers: {}", performers.join(", "))
+        };
+        imp.status_performers.set_label(&performers_text);
+        imp.status_performers.set_visible(!performers.is_empty());
         let path = path.clone();
 
         let metadata = MediaInfo::shared().get(&path, mtime, size).or_else(|| {

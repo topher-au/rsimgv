@@ -250,6 +250,9 @@ fn tooltip_content(entry: &FileEntry, metadata: Option<&MediaMetadata>) -> gtk::
     if !entry.tags().is_empty() {
         details.push(("Tags", entry.tags().join(", ")));
     }
+    if !entry.performers().is_empty() {
+        details.push(("Performers", entry.performers().join(", ")));
+    }
     if details.is_empty() {
         return body;
     }
@@ -2489,6 +2492,18 @@ impl BrowseView {
         self.refresh_items();
     }
 
+    /// Gives the item at `location`, if shown, these performers, as they were changed elsewhere.
+    pub fn set_entry_performers(&self, location: &Location, performers: Vec<String>) {
+        let Some(model) = self.imp().grid.model() else { return };
+        for position in 0..model.n_items() {
+            if let Some(entry) = model.item(position).and_downcast::<FileEntry>() {
+                if entry.location() == location {
+                    entry.set_performers(performers.clone());
+                }
+            }
+        }
+    }
+
     /// Gives the item at `location`, if shown, these tags, as they were changed elsewhere.
     pub fn set_entry_tags(&self, location: &Location, tags: Vec<String>) {
         let Some(model) = self.imp().grid.model() else { return };
@@ -2633,7 +2648,7 @@ impl BrowseView {
     /// listing knew none. Off the main thread, and only once per entry until it has some.
     fn enrich_selected(&self) {
         let Some(entry) = self.selected_entry() else { return };
-        if entry.is_dir() || (!entry.tags().is_empty() && entry.rating().is_some()) {
+        if entry.is_dir() || (!entry.tags().is_empty() && !entry.performers().is_empty() && entry.rating().is_some()) {
             return;
         }
         let location = entry.location().clone();
@@ -2642,6 +2657,9 @@ impl BrowseView {
             let Some(enriched) = vfs::enrich(&location).await else { return };
             if entry.tags().is_empty() {
                 entry.set_tags(enriched.tags.clone());
+            }
+            if entry.performers().is_empty() {
+                entry.set_performers(enriched.performers.clone());
             }
             if entry.rating().is_none() {
                 entry.set_rating(enriched.rating);
