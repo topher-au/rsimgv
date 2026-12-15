@@ -2,19 +2,53 @@
 
 use std::process::Command;
 
+/// Splits `pkg-config --cflags` output into flags. pkg-config joins flags with spaces and
+/// backslash-escapes spaces inside paths (an include directory with a space in its name arrives as
+/// `-I/home/me/my\ projects/include`), so a naive whitespace split would cut such paths in half.
+fn split_cflags(text: &str) -> Vec<String> {
+    let mut flags = Vec::new();
+    let mut current = String::new();
+    let mut chars = text.chars();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\\' => {
+                if let Some(escaped) = chars.next() {
+                    current.push(escaped);
+                }
+            }
+            ch if ch.is_whitespace() => {
+                if !current.is_empty() {
+                    flags.push(std::mem::take(&mut current));
+                }
+            }
+            ch => current.push(ch),
+        }
+    }
+    if !current.is_empty() {
+        flags.push(current);
+    }
+    flags
+}
+
 /// Adds the compile flags from `pkg-config` for `package` to `build`: include paths, and other flags as they are.
 fn pkg_config_cflags(build: &mut cc::Build, package: &str) {
     let output = Command::new("pkg-config")
         .args(["--cflags", package])
         .output()
         .unwrap_or_else(|_| panic!("pkg-config is needed for {package}"));
-    for flag in String::from_utf8_lossy(&output.stdout).split_whitespace() {
+    if !output.status.success() {
+        panic!(
+            "pkg-config could not report the compile flags for {package}: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    for flag in split_cflags(&String::from_utf8_lossy(&output.stdout)) {
         match flag.strip_prefix("-I") {
             Some(include) => {
                 build.include(include);
             }
             None => {
-                build.flag(flag);
+                build.flag(&flag);
             }
         }
     }
