@@ -56,6 +56,11 @@ headerbar.playlist-header-compact {
     opacity: 0.6;
   }
 
+  // A favourite item has a red heart at the right of its name, as it does on its browse item.
+  image.playlist-favourite {
+    color: #e01b24;
+  }
+
   row {
     padding: 4px 0;
 

@@ -22,7 +22,8 @@ use super::playlist_toolbar::{Slot, Toolbar};
 use crate::fs::metadata::{anonymous, MediaInfo};
 use crate::playlist;
 use crate::services::scripts;
-use crate::vfs::Location;
+use crate::storage::favourites::is_favourite;
+use crate::vfs::{Location, FAVOURITES_SCHEME};
 
 /// The columns in order: the setting that shows each, the window action that toggles it, the menu label of that action,
 /// its title, and how wide it starts, in pixels. The position column is -1 wide, which is as wide as its marker, and cannot be resized.
@@ -85,6 +86,8 @@ pub struct PlaylistPanel {
     rows: Rc<RefCell<Vec<glib::WeakRef<gtk::ListItem>>>>,
     /// The length cells showing an item now, which are asked for again as the playlist scrolls. Weak, as `rows` is.
     lengths: Rc<RefCell<Vec<glib::WeakRef<gtk::Label>>>>,
+    /// The heart images in the name cells showing an item now, shown again as a favourite changes. Weak, as `lengths` is.
+    hearts: Rc<RefCell<Vec<glib::WeakRef<gtk::Image>>>>,
     /// The filter that keeps the items the search field matches, and the model it filters.
     filter: gtk::CustomFilter,
     filtered: gtk::FilterListModel,
@@ -109,6 +112,7 @@ impl PlaylistPanel {
         let current = Rc::new(Cell::new(None));
         let rows = Rc::new(RefCell::new(Vec::new()));
         let lengths = Rc::new(RefCell::new(Vec::new()));
+        let hearts = Rc::new(RefCell::new(Vec::new()));
         let paths = gtk::StringList::new(&[]);
         let query = Rc::new(RefCell::new(String::new()));
         let searchable: Rc<RefCell<HashMap<String, String>>> = Rc::new(RefCell::new(HashMap::new()));
@@ -140,7 +144,7 @@ impl PlaylistPanel {
         let mut sortable = Vec::new();
         let saved_widths: Vec<i32> = settings.value("playlist.columns.widths").get().unwrap_or_default();
         for (index, (key, _, _, title, width)) in COLUMNS.into_iter().enumerate() {
-            let factory = cell_factory(index, settings, &current, &rows, &lengths, &searchable, &filter);
+            let factory = cell_factory(index, settings, &current, &rows, &lengths, &hearts, &searchable, &filter);
             let column = gtk::ColumnViewColumn::new(Some(title), Some(factory));
             column.set_resizable(width >= 0);
             // The name fills the room between the position and the length, which are sized to their contents.
@@ -253,6 +257,7 @@ impl PlaylistPanel {
             current_path: RefCell::new(None),
             rows,
             lengths,
+            hearts,
             filter,
             filtered,
             searchable,
@@ -348,6 +353,15 @@ impl PlaylistPanel {
                 adjustment.set_value(target.clamp(adjustment.lower(), bottom));
             }
             if frames.get() < FRAMES { glib::ControlFlow::Continue } else { glib::ControlFlow::Break }
+        });
+    }
+
+    /// Shows the hearts in the name column again, as a favourite may have been made or taken back.
+    pub fn refresh_favourites(&self) {
+        self.hearts.borrow_mut().retain(|heart| {
+            let Some(heart) = heart.upgrade() else { return false };
+            heart.set_visible(has_heart(&Location::from_stored(heart.widget_name().as_str())));
+            true
         });
     }
 
@@ -551,6 +565,22 @@ fn mark_current_row(list_item: &gtk::ListItem, current: bool) {
     }
 }
 
+/// Whether `path` carries the heart at the right of its name: a favourite, where everything in the favourites
+/// folder is one.
+fn has_heart(path: &Location) -> bool {
+    path.scheme() == FAVOURITES_SCHEME || is_favourite(path)
+}
+
+/// The name label in a name cell, whose child is a box holding the label and the heart after it.
+fn name_label(cell: &gtk::Widget) -> Option<gtk::Label> {
+    cell.first_child().and_downcast::<gtk::Label>()
+}
+
+/// The heart image in a name cell.
+fn name_heart(cell: &gtk::Widget) -> Option<gtk::Image> {
+    cell.last_child().and_downcast::<gtk::Image>()
+}
+
 /// The number cell's text: the item's place, or the marker for the one shown.
 fn number_text(position: u32) -> String {
     (position + 1).to_string()
@@ -666,13 +696,16 @@ fn bring_visible_lengths_forward(lengths: &RefCell<Vec<glib::WeakRef<gtk::Label>
 }
 
 /// The factory of one column's cells. Each cell is a label, which can be dragged to move its item, takes items dropped on
-/// it, and opens the item's menu on a right click. The number column also keeps the rows it binds, to mark the current one.
+/// it, and opens the item's menu on a right click. The name column's label sits in a box with a heart at its right end,
+/// shown for a favourite. The number column also keeps the rows it binds, to mark the current one, and the name column
+/// keeps the hearts it binds, to show a favourite made or taken back.
 fn cell_factory(
     index: usize,
     settings: &Settings,
     current: &Rc<Cell<Option<u32>>>,
     rows: &Rc<RefCell<Vec<glib::WeakRef<gtk::ListItem>>>>,
     lengths: &Rc<RefCell<Vec<glib::WeakRef<gtk::Label>>>>,
+    hearts: &Rc<RefCell<Vec<glib::WeakRef<gtk::Image>>>>,
     searchable: &Rc<RefCell<HashMap<String, String>>>,
     filter: &gtk::CustomFilter,
 ) -> gtk::SignalListItemFactory {
@@ -683,8 +716,9 @@ fn cell_factory(
         let Some(item) = item.downcast_ref::<gtk::ListItem>() else { return };
         crate::debug_log!("playlist-debug: setup column={index}");
         let label = gtk::Label::new(None);
-        label.set_margin_start(3);
-        label.set_margin_end(3);
+        // The name column's label has no margins of its own: the box holding it and the heart carries them.
+        label.set_margin_start(if index == 1 { 0 } else { 3 });
+        label.set_margin_end(if index == 1 { 0 } else { 3 });
         label.set_xalign(match index {
             0 | 2 => 1.0,
             _ => 0.0,
@@ -695,7 +729,6 @@ fn cell_factory(
             _ => EllipsizeMode::End,
         });
         label.set_hexpand(index != 0);
-        attach_row_controls(&label, item);
         if index == 0 {
             let (weak, current) = (item.downgrade(), mapped_current.clone());
             label.connect_map(move |_| {
@@ -705,7 +738,27 @@ fn cell_factory(
                 }
             });
         }
-        item.set_child(Some(&label));
+        if index == 1 {
+            // The name expands to fill the column, and the heart sits at the column's right end, after it.
+            let cell = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+            cell.set_margin_start(3);
+            cell.set_margin_end(3);
+            cell.set_hexpand(true);
+            let heart = gtk::Image::from_icon_name("emblem-favorite-symbolic");
+            heart.set_pixel_size(16);
+            heart.set_halign(gtk::Align::End);
+            heart.set_valign(gtk::Align::Center);
+            heart.set_visible(false);
+            heart.set_can_target(false);
+            heart.add_css_class("playlist-favourite");
+            cell.append(&label);
+            cell.append(&heart);
+            attach_row_controls(cell.upcast_ref(), item);
+            item.set_child(Some(&cell));
+        } else {
+            attach_row_controls(label.upcast_ref(), item);
+            item.set_child(Some(&label));
+        }
         // The menu listens on the whole row, so a click anywhere on it, padding included, opens it.
         let (weak, menu_settings) = (item.downgrade(), setup_settings.clone());
         label.connect_realize(move |label| {
@@ -726,12 +779,17 @@ fn cell_factory(
     let unbound_rows = rows.clone();
     let bound_lengths = lengths.clone();
     let unbound_lengths = lengths.clone();
+    let bound_hearts = hearts.clone();
+    let unbound_hearts = hearts.clone();
     let bind_settings = settings.clone();
     let bind_searchable = searchable.clone();
     let bind_filter = filter.clone();
     factory.connect_bind(move |_, item| {
         let Some(item) = item.downcast_ref::<gtk::ListItem>() else { return };
-        let (Some(label), Some(string)) = (item.child().and_downcast::<gtk::Label>(), item.item().and_downcast::<gtk::StringObject>()) else {
+        let Some(cell) = item.child() else { return };
+        // The name column's child is the box holding its label, where every other column's is the label itself.
+        let label = if index == 1 { name_label(&cell) } else { cell.clone().downcast::<gtk::Label>().ok() };
+        let (Some(label), Some(string)) = (label, item.item().and_downcast::<gtk::StringObject>()) else {
             return;
         };
         let text = string.string();
@@ -790,11 +848,22 @@ fn cell_factory(
                     });
                 }
                 label.set_tooltip_text(Some(&path.to_stored()));
+                cell.set_tooltip_text(Some(&path.to_stored()));
                 // An item played from the playlist is marked as such, so the list shows where it has been.
                 if playlist::with(|list| list.is_played(path)) {
                     label.add_css_class("played-item");
                 } else {
                     label.remove_css_class("played-item");
+                }
+                if let Some(heart) = name_heart(&cell) {
+                    let mut bound = bound_hearts.borrow_mut();
+                    bound.retain(|bound| bound.upgrade().is_some());
+                    if !bound.iter().any(|bound| bound.upgrade().as_ref() == Some(&heart)) {
+                        bound.push(heart.downgrade());
+                    }
+                    drop(bound);
+                    heart.set_widget_name(&path.to_stored());
+                    heart.set_visible(has_heart(path));
                 }
             }
             2 => {
@@ -819,14 +888,21 @@ fn cell_factory(
                     unbound_lengths.borrow_mut().retain(|bound| bound.upgrade().is_some_and(|bound| bound != label));
                 }
             }
+            1 => {
+                if let Some(cell) = item.child() {
+                    if let Some(heart) = name_heart(&cell) {
+                        unbound_hearts.borrow_mut().retain(|bound| bound.upgrade().is_some_and(|bound| bound != heart));
+                    }
+                }
+            }
             _ => {}
         }
     });
     factory
 }
 
-/// Gives a cell's label the drag and drop behaviour of its item.
-fn attach_row_controls(label: &gtk::Label, item: &gtk::ListItem) {
+/// Gives a cell the drag and drop behaviour of its item.
+fn attach_row_controls(cell: &gtk::Widget, item: &gtk::ListItem) {
     let source = gtk::DragSource::new();
     source.set_actions(gdk::DragAction::MOVE);
     let weak = item.downgrade();
@@ -835,7 +911,7 @@ fn attach_row_controls(label: &gtk::Label, item: &gtk::ListItem) {
         crate::debug_log!("playlist-debug: drag start from={position}");
         Some(gdk::ContentProvider::for_value(&position.to_value()))
     });
-    label.add_controller(source);
+    cell.add_controller(source);
 
     let target = gtk::DropTarget::new(u32::static_type(), gdk::DragAction::MOVE);
     let weak = item.downgrade();
@@ -849,7 +925,7 @@ fn attach_row_controls(label: &gtk::Label, item: &gtk::ListItem) {
         }
         widget.activate_action("win.playlist-move", Some(&(from, to).to_variant())).is_ok()
     });
-    label.add_controller(target);
+    cell.add_controller(target);
 }
 
 /// Gives a row the menu of its item.
