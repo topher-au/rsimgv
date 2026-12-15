@@ -3485,7 +3485,11 @@ impl MediaViewer {
             let media: gtk::MediaStream = imp
                 .use_mpv
                 .get()
-                .then(|| crate::mpv::MpvStream::for_path(&source, &imp.mpv_options.borrow()))
+                .then(|| match self.root().map(|root| root.upcast::<glib::Object>()) {
+                    // The stream plays through its own window's slot, so windows play independently.
+                    Some(owner) => crate::mpv::MpvStream::for_path_in(&owner, &source, &imp.mpv_options.borrow()),
+                    None => crate::mpv::MpvStream::for_path(&source, &imp.mpv_options.borrow()),
+                })
                 .flatten()
                 .map(|stream| {
                     // Each video plays at the speed it was left at, or normal speed.
@@ -3549,7 +3553,7 @@ impl MediaViewer {
             });
             media.set_loop(imp.repeat.get());
             // Below the thumbnail generator's higher levels, nothing is made while a video plays.
-            media.connect_playing_notify(|media| Thumbnails::shared().set_media_playing(media.is_playing()));
+            media.connect_playing_notify(|media| Thumbnails::shared().set_media_playing(media, media.is_playing()));
             media.connect_error_notify(|media| {
                 if let Some(err) = media.error() {
                     eprintln!("rsimgv: {err}");
@@ -3798,7 +3802,10 @@ impl MediaViewer {
                 }
             });
         }
-        Thumbnails::shared().set_media_playing(false);
+        // Only this window's stream is unregistered; another window's playing stream keeps thumbnails paused.
+        if let Some(media) = &media {
+            Thumbnails::shared().set_media_playing(media, false);
+        }
         if let Some(media) = media {
             media.set_playing(false);
             // The video is stopped now, rather than when the stream is finally freed.

@@ -296,6 +296,8 @@ impl Window {
         // can never notify a group that is already gone. The window is passed by the signal, which holds it while
         // this runs.
         window.connect_destroy(move |window| {
+            // This window's mpv slots go with it, releasing its players; no other window's is touched.
+            crate::mpv::release_window_slots(window.upcast_ref::<glib::Object>());
             for guard in window.imp().action_guards.take() {
                 guard.disconnect();
             }
@@ -439,7 +441,9 @@ impl Window {
         handlers.borrow_mut().push(settings.connect_changed("video.mpv.opengl", |settings, _| {
             crate::mpv::set_render_with_opengl(settings.boolean("video.mpv.opengl"));
         }));
-        crate::mpv::watch_config({
+        // One mpv.conf subscription per window, fanned out to every live window; the watcher's guard is the viewer,
+        // which dies with the window, and the subscription also ends here on destroy.
+        let config_watch = crate::mpv::watch_config(window.imp().viewer.downgrade(), {
             let weak = window.imp().viewer.downgrade();
             move || {
                 if let Some(viewer) = weak.upgrade() {
@@ -447,6 +451,7 @@ impl Window {
                 }
             }
         });
+        window.connect_destroy(move |_| crate::mpv::unwatch_config(config_watch));
         handlers.borrow_mut().push(settings.connect_changed("video.mpv.args", {
             let weak = window.downgrade();
             move |settings, _| {
@@ -3201,9 +3206,15 @@ impl Window {
         let held = PENDING_CLICK.with(|pending| pending.take());
         let second_press = presses % 2 == 0 && double_click != "none";
         if let Some(held) = held {
-            held.source.remove();
-            if held.button != button || !second_press {
-                self.run_mouse_action(&held.action, held.x, held.y);
+            if held.window.upgrade().as_ref() == Some(self) {
+                held.source.remove();
+                if held.button != button || !second_press {
+                    self.run_mouse_action(&held.action, held.x, held.y);
+                }
+            } else {
+                // Another window's held click (its window may even be gone, its timer still to come): it is put
+                // back untouched, never run here with this press's window or coordinates.
+                PENDING_CLICK.with(|pending| pending.replace(Some(held)));
             }
         }
         if second_press {
@@ -3222,13 +3233,23 @@ impl Window {
         let wait = gtk::Settings::default().map_or(400, |settings| settings.gtk_double_click_time());
         let weak = self.downgrade();
         let source = glib::timeout_add_local_once(std::time::Duration::from_millis(wait.max(0) as u64), move || {
+            let window = weak.upgrade();
+            // Only this window's own held click is taken (a held click whose window is gone, upgraded to none,
+            // matches when this window is the gone one, and is simply dropped). Another window's held click in
+            // the slot is left for its own timer, never run here.
+            let ours = PENDING_CLICK.with(|pending| {
+                pending.borrow().as_ref().is_some_and(|held| held.window.upgrade().as_ref() == window.as_ref())
+            });
+            if !ours {
+                return;
+            }
             // Taken first, so a press that comes later finds nothing left to remove.
             let Some(held) = PENDING_CLICK.with(|pending| pending.take()) else { return };
-            if let Some(window) = weak.upgrade() {
+            if let Some(window) = window {
                 window.run_mouse_action(&held.action, held.x, held.y);
             }
         });
-        PENDING_CLICK.with(|pending| pending.replace(Some(HeldClick { button, action, x, y, source })));
+        PENDING_CLICK.with(|pending| pending.replace(Some(HeldClick { button, action, x, y, source, window: self.downgrade() })));
     }
 
     /// Runs the mouse action `action`, one of the ids the Mouse settings choose from, or nothing for `none`. The actions
@@ -5081,9 +5102,12 @@ fn modifier_mask(name: &str) -> gtk::gdk::ModifierType {
     }
 }
 
-/// A mouse click waiting out the time for a double-click: the button, what it does, where it landed, and the timer that
-/// runs it.
+/// A mouse click waiting out the time for a double-click: the window it was pressed in, the button, what it does,
+/// where it landed, and the timer that runs it. The window is held weakly, and a held click is only ever flushed by
+/// its own window (by a later press there, or by its timer), so a press in one window can never execute another's
+/// held action with this window's coordinates.
 struct HeldClick {
+    window: glib::WeakRef<Window>,
     button: u32,
     action: String,
     x: f64,

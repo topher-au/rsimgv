@@ -2,11 +2,14 @@
 //! `GtkMediaFile`. libmpv decodes each frame and renders it in software into memory on a render thread, and the frame becomes a
 //! texture here.
 //!
-//! One player serves every stream: it is made for the first video, and each later video is loaded into it. The
-//! stream made last is the current one; the player's events and frames go to it, and older streams let go of
-//! the player. A new player is made only when the mpv options change.
+//! One player serves every stream of a window: it is made for the first video, and each later video is loaded
+//! into it. The stream made last is the current one; the player's events and frames go to it, and older streams
+//! let go of the player. A new player is made only when the mpv options change. Each window has slots of its
+//! own (see `WindowKey`), so two windows play independently; a stream made without an owner (the legacy
+//! constructors) shares the fallback slot, as streams did before windows were keyed.
 
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::path::Path;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -203,6 +206,9 @@ mod imp {
         pub(super) player: RefCell<Option<Rc<Player>>>,
         /// Which shared player this stream plays through: the viewer's, or the browse view's previews'.
         pub(super) slot: Cell<super::Slot>,
+        /// The window whose slot this stream plays through, learned at construction; the fallback key (0) when
+        /// the stream was made without an owner.
+        pub(super) key: Cell<super::WindowKey>,
         /// The turn and mirror the user gave the video. The player is shared, so each load sets it again.
         pub(super) orientation: Cell<Orientation>,
         /// How far the video is zoomed in, and where. The player is shared, so each load sets it again.
@@ -408,16 +414,103 @@ glib::wrapper! {
         @implements gdk::Paintable;
 }
 
+/// Which window a slot belongs to, by the owning window object's identity (its `GObject` address). The default
+/// key, 0, is the fallback slot for streams made without an owner (the legacy constructors, and previews until
+/// their call sites pass an owner); it is never pruned, and holds at most one player of each kind, as the single
+/// global slots did for one window.
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct WindowKey(usize);
+
+impl WindowKey {
+    fn of(owner: &glib::Object) -> Self {
+        Self(<glib::Object as glib::object::ObjectType>::as_ptr(owner) as usize)
+    }
+}
+
+/// A shared player, with the mpv options, whether it renders with OpenGL and the config generation it was made with.
+type SharedPlayer = (String, bool, u64, Rc<Player>);
+
+/// One kind's slot within a window: its shared player, and the stream that player is playing for.
+#[derive(Default)]
+struct SlotEntry {
+    shared: Option<SharedPlayer>,
+    current: glib::WeakRef<MpvStream>,
+}
+
+/// Everything one window's streams play through: the viewer's slot and the browse view's preview slot (kept apart
+/// so a preview never takes the viewer's video away), and a weak reference to the owning window, kept so the entry
+/// can be pruned once the window is gone. The fallback key's owner is empty and its entry is never pruned.
+struct SlotState {
+    owner: glib::WeakRef<glib::Object>,
+    viewer: SlotEntry,
+    preview: SlotEntry,
+}
+
+impl SlotState {
+    fn new(owner: Option<&glib::Object>) -> Self {
+        Self {
+            owner: owner.map_or_else(glib::WeakRef::new, |owner| owner.downgrade()),
+            viewer: SlotEntry::default(),
+            preview: SlotEntry::default(),
+        }
+    }
+
+    fn entry(&mut self, slot: Slot) -> &mut SlotEntry {
+        match slot {
+            Slot::Viewer => &mut self.viewer,
+            Slot::Preview => &mut self.preview,
+        }
+    }
+
+    fn entry_ref(&self, slot: Slot) -> &SlotEntry {
+        match slot {
+            Slot::Viewer => &self.viewer,
+            Slot::Preview => &self.preview,
+        }
+    }
+}
+
+/// The players of a removed slot state, taken so they can be dropped after the slot map's borrow is released.
+fn slot_players(state: SlotState) -> Vec<Rc<Player>> {
+    let SlotState { viewer, preview, .. } = state;
+    [viewer, preview].into_iter().filter_map(|entry| entry.shared).map(|(_, _, _, player)| player).collect()
+}
+
+/// The state for `key`, made (recording `owner`, if given) when there is none yet.
+fn slot_state_mut<'a>(slots: &'a mut HashMap<WindowKey, SlotState>, key: WindowKey, owner: Option<&glib::Object>) -> &'a mut SlotState {
+    slots.entry(key).or_insert_with(|| SlotState::new(owner))
+}
+
+/// Removes the entries whose owner is gone (the fallback entry is kept), returning their players to drop once the
+/// caller has released its borrow of the map.
+fn prune_dead_slots(slots: &mut HashMap<WindowKey, SlotState>) -> Vec<Rc<Player>> {
+    let dead: Vec<WindowKey> =
+        slots.iter().filter(|(key, state)| **key != WindowKey::default() && state.owner.upgrade().is_none()).map(|(key, _)| *key).collect();
+    let mut players = Vec::new();
+    for key in dead {
+        if let Some(state) = slots.remove(&key) {
+            players.extend(slot_players(state));
+        }
+    }
+    players
+}
+
+/// Drops every slot entry whose owning window is gone, releasing its players.
+fn prune_dead_slot_entries() {
+    let players = SLOTS.with(|slots| prune_dead_slots(&mut slots.borrow_mut()));
+    drop(players);
+}
+
+/// Forgets the slots of the window (or other object) that owns streams, releasing its players. The window calls
+/// this from its destroy handler, so closing one window leaves every other window's player untouched.
+pub fn release_window_slots(owner: &glib::Object) {
+    let players = SLOTS.with(|slots| slots.borrow_mut().remove(&WindowKey::of(owner)).map(slot_players).unwrap_or_default());
+    drop(players);
+}
+
 thread_local! {
-    /// The viewer's shared player, with the mpv options, whether it renders with OpenGL and the config generation it was made with.
-    static SHARED: RefCell<Option<(String, bool, u64, Rc<Player>)>> = const { RefCell::new(None) };
-    /// The stream the viewer's shared player is playing for.
-    static CURRENT: RefCell<glib::WeakRef<MpvStream>> = RefCell::new(glib::WeakRef::new());
-    /// The shared player the browse view's video previews use, made apart from the viewer's so a preview never takes the
-    /// viewer's video away. It is reused for each video previewed.
-    static PREVIEW_SHARED: RefCell<Option<(String, bool, u64, Rc<Player>)>> = const { RefCell::new(None) };
-    /// The stream the preview player is playing for.
-    static PREVIEW_CURRENT: RefCell<glib::WeakRef<MpvStream>> = RefCell::new(glib::WeakRef::new());
+    /// The shared players and current streams, keyed by owning window and slot kind.
+    static SLOTS: RefCell<HashMap<WindowKey, SlotState>> = RefCell::new(HashMap::new());
     /// Whether the shared players render with OpenGL, as the preferences ask.
     static RENDER_WITH_OPENGL: Cell<bool> = const { Cell::new(false) };
 }
@@ -431,56 +524,57 @@ enum Slot {
 }
 
 impl Slot {
-    /// The shared player in this slot, made with `options` and the current mpv.conf, if it is still current.
-    fn shared(self, options: &str, opengl: bool, generation: u64) -> Option<Rc<Player>> {
-        let current = |shared: &Option<(String, bool, u64, Rc<Player>)>| {
-            shared
-                .as_ref()
+    /// The shared player in this window's slot, made with `options` and the current mpv.conf, if it is still current.
+    fn shared(self, key: WindowKey, options: &str, opengl: bool, generation: u64) -> Option<Rc<Player>> {
+        SLOTS.with(|slots| {
+            slots
+                .borrow()
+                .get(&key)
+                .and_then(|state| state.entry_ref(self).shared.as_ref())
                 .filter(|(made_with, made_opengl, made_at, _)| made_with == options && *made_opengl == opengl && *made_at == generation)
                 .map(|(_, _, _, player)| player.clone())
-        };
-        match self {
-            Slot::Viewer => SHARED.with(|shared| current(&shared.borrow())),
-            Slot::Preview => PREVIEW_SHARED.with(|shared| current(&shared.borrow())),
-        }
+        })
     }
 
-    fn take_shared(self) -> Option<(String, bool, u64, Rc<Player>)> {
-        match self {
-            Slot::Viewer => SHARED.with(|shared| shared.take()),
-            Slot::Preview => PREVIEW_SHARED.with(|shared| shared.take()),
-        }
+    fn take_shared(self, key: WindowKey) -> Option<SharedPlayer> {
+        SLOTS.with(|slots| {
+            let mut slots = slots.borrow_mut();
+            slots.get_mut(&key).and_then(|state| state.entry(self).shared.take())
+        })
     }
 
-    fn keep(self, player: (String, bool, u64, Rc<Player>)) {
-        match self {
-            Slot::Viewer => SHARED.with(|shared| shared.replace(Some(player))),
-            Slot::Preview => PREVIEW_SHARED.with(|shared| shared.replace(Some(player))),
-        };
+    fn keep(self, key: WindowKey, owner: Option<&glib::Object>, player: SharedPlayer) {
+        SLOTS.with(|slots| {
+            let mut slots = slots.borrow_mut();
+            slot_state_mut(&mut slots, key, owner).entry(self).shared.replace(player);
+        });
     }
 
-    /// The stream this slot's player plays for.
-    fn current(self) -> Option<MpvStream> {
-        match self {
-            Slot::Viewer => CURRENT.with(|current| current.borrow().upgrade()),
-            Slot::Preview => PREVIEW_CURRENT.with(|current| current.borrow().upgrade()),
-        }
+    /// The stream this window's slot player plays for.
+    fn current(self, key: WindowKey) -> Option<MpvStream> {
+        SLOTS.with(|slots| slots.borrow().get(&key).and_then(|state| state.entry_ref(self).current.upgrade()))
     }
 
-    /// Points this slot at `stream`, returning the stream it pointed at before.
-    fn replace_current(self, stream: glib::WeakRef<MpvStream>) -> glib::WeakRef<MpvStream> {
-        match self {
-            Slot::Viewer => CURRENT.with(|current| current.replace(stream)),
-            Slot::Preview => PREVIEW_CURRENT.with(|current| current.replace(stream)),
-        }
+    /// Points this window's slot at `stream`, returning the stream it pointed at before.
+    fn replace_current(self, key: WindowKey, owner: Option<&glib::Object>, stream: glib::WeakRef<MpvStream>) -> glib::WeakRef<MpvStream> {
+        SLOTS.with(|slots| {
+            let mut slots = slots.borrow_mut();
+            std::mem::replace(&mut slot_state_mut(&mut slots, key, owner).entry(self).current, stream)
+        })
     }
 
-    /// Forgets `stream` as this slot's stream, if it still is.
-    fn clear_current(self, stream: &MpvStream) {
-        let is_current = self.current().as_ref() == Some(stream);
-        if is_current {
-            self.replace_current(glib::WeakRef::new());
-        }
+    /// Forgets `stream` as this window's slot stream, if it still is: a stream stopped after another took its
+    /// place clears nothing.
+    fn clear_current(self, key: WindowKey, stream: &MpvStream) {
+        SLOTS.with(|slots| {
+            let mut slots = slots.borrow_mut();
+            if let Some(state) = slots.get_mut(&key) {
+                let entry = state.entry(self);
+                if entry.current.upgrade().as_ref() == Some(stream) {
+                    entry.current = glib::WeakRef::new();
+                }
+            }
+        });
     }
 }
 
@@ -489,8 +583,9 @@ pub fn set_render_with_opengl(on: bool) {
     RENDER_WITH_OPENGL.with(|flag| flag.set(on));
 }
 
-/// Calls `MpvStream::handle_events` on the main thread for the stream in `slot`, once for any number of calls made before it runs.
-fn main_thread_waker(slot: Slot) -> impl Fn() + Send + Sync + 'static {
+/// Calls `MpvStream::handle_events` on the main thread for the stream in `key`'s `slot`, once for any number of
+/// calls made before it runs.
+fn main_thread_waker(key: WindowKey, slot: Slot) -> impl Fn() + Send + Sync + 'static {
     let pending = Arc::new(AtomicBool::new(false));
     move || {
         if pending.swap(true, Ordering::AcqRel) {
@@ -499,7 +594,7 @@ fn main_thread_waker(slot: Slot) -> impl Fn() + Send + Sync + 'static {
         let pending = pending.clone();
         glib::MainContext::default().invoke(move || {
             pending.store(false, Ordering::Release);
-            if let Some(stream) = slot.current() {
+            if let Some(stream) = slot.current(key) {
                 MpvStream::handle_events(&stream);
             }
         });
@@ -518,17 +613,19 @@ fn gl_player(options: &str) -> Option<Player> {
     made.ok()
 }
 
-/// The shared player in `slot` made with `options` and the current mpv.conf, made now if there is none yet or it was made
-/// with other options or an older mpv.conf.
-fn shared_player(slot: Slot, options: &str) -> Option<Rc<Player>> {
+/// The shared player in `key`'s `slot` made with `options` and the current mpv.conf, made now if there is none yet or
+/// it was made with other options or an older mpv.conf. `owner` is recorded (weakly) with a new slot entry so it can
+/// be pruned when the window goes; it is `None` for the fallback slot.
+fn shared_player(key: WindowKey, owner: Option<&glib::Object>, slot: Slot, options: &str) -> Option<Rc<Player>> {
+    prune_dead_slot_entries();
     let generation = config_generation();
     let opengl = RENDER_WITH_OPENGL.with(Cell::get);
-    if let Some(player) = slot.shared(options, opengl, generation) {
+    if let Some(player) = slot.shared(key, options, opengl, generation) {
         return Some(player);
     }
     // The old player goes first, so its IPC socket is free for the new one.
-    let old = slot.take_shared();
-    if let Some(stream) = slot.current() {
+    let old = slot.take_shared(key);
+    if let Some(stream) = slot.current(key) {
         stream.imp().player.take();
     }
     drop(old);
@@ -544,12 +641,12 @@ fn shared_player(slot: Slot, options: &str) -> Option<Rc<Player>> {
             return None;
         }
     };
-    player.set_wakeup(main_thread_waker(slot));
+    player.set_wakeup(main_thread_waker(key, slot));
     // Frames are rendered on a thread of their own, and made into textures here.
     let id = player.id();
     player.start_renderer(move |frame| {
         glib::MainContext::default().invoke(move || {
-            if let Some(stream) = slot.current() {
+            if let Some(stream) = slot.current(key) {
                 stream.frame_rendered(id, frame);
             }
         });
@@ -560,7 +657,7 @@ fn shared_player(slot: Slot, options: &str) -> Option<Rc<Player>> {
     player.observe_double(SPEED, "speed");
     player.observe_double(ESTIMATED_FPS, "estimated-vf-fps");
     let player = Rc::new(player);
-    slot.keep((options.to_owned(), opengl, generation, player.clone()));
+    slot.keep(key, owner, (options.to_owned(), opengl, generation, player.clone()));
     Some(player)
 }
 
@@ -577,35 +674,63 @@ impl MpvStream {
         let Some(player) = self.imp().player.take() else { return };
         let _ = player.command(&["stop"]);
         // The player now plays for no stream, unless a later stream has already taken it over.
-        self.imp().slot.get().clear_current(self);
+        self.imp().slot.get().clear_current(self.imp().key.get(), self);
     }
 
     /// A stream of the video in `path`, paused until it is played, loaded into the shared player made with the mpv
     /// command line options in `options`. It becomes the current stream. `None` if libmpv could not start.
+    ///
+    /// The stream plays through the fallback slot, shared by every caller that passes no owner, as streams did
+    /// before slots were keyed by window. A window should use `for_path_in`, passing its own object, so its video
+    /// plays independently of every other window's.
     pub fn for_path(path: &Path, options: &str) -> Option<Self> {
-        Self::start_in(Slot::Viewer, path, options)
+        Self::start_in(Slot::Viewer, None, path, options)
+    }
+
+    /// A stream of the video in `path` for the viewer of the window `owner` (the window itself, or anything that
+    /// lives and dies with it, such as its media viewer), loaded into that window's own shared player, so two
+    /// windows' videos play independently and closing one leaves the other untouched. Otherwise as `for_path`.
+    pub fn for_path_in(owner: &glib::Object, path: &Path, options: &str) -> Option<Self> {
+        Self::start_in(Slot::Viewer, Some(owner), path, options)
     }
 
     /// Makes the player the browse view's previews use ahead of the first preview, so starting it does not hold up the
-    /// window. The player is kept for the previews that follow.
+    /// window. The player is kept for the previews that follow. Prefer `prewarm_preview_in` with the window, so
+    /// each window prewarms its own preview player; this makes the fallback slot's.
     pub fn prewarm_preview(options: &str) {
-        let _ = shared_player(Slot::Preview, options);
+        let _ = shared_player(WindowKey::default(), None, Slot::Preview, options);
+    }
+
+    /// Makes the preview player of the window `owner` ahead of its first preview, as `prewarm_preview` makes the
+    /// fallback slot's.
+    pub fn prewarm_preview_in(owner: &glib::Object, options: &str) {
+        let _ = shared_player(WindowKey::of(owner), Some(owner), Slot::Preview, options);
     }
 
     /// A stream of the video in `path` for a browse view's preview, paused until it is played. It uses a player of its
     /// own, which is kept for the next preview, so it never takes over the viewer's video. `None` if libmpv could not
-    /// start.
+    /// start. It plays through the fallback slot; `for_preview_in` gives it the owning window's own preview player.
     pub fn for_preview(path: &Path, options: &str) -> Option<Self> {
-        Self::start_in(Slot::Preview, path, options)
+        Self::start_in(Slot::Preview, None, path, options)
     }
 
-    /// A stream of the video in `path` loaded into the shared player of `slot`.
-    fn start_in(slot: Slot, path: &Path, options: &str) -> Option<Self> {
-        let player = shared_player(slot, options)?;
+    /// A preview stream for the window `owner`, using that window's own preview player, apart from every other
+    /// window's previews and from the viewer's video. Otherwise as `for_preview`.
+    pub fn for_preview_in(owner: &glib::Object, path: &Path, options: &str) -> Option<Self> {
+        Self::start_in(Slot::Preview, Some(owner), path, options)
+    }
+
+    /// A stream of the video in `path` loaded into the shared player of `slot` for `owner`'s window (the fallback
+    /// slot when `owner` is `None`). The stream learns its window key here, at construction, and every event and
+    /// frame routing for it resolves through that key.
+    fn start_in(slot: Slot, owner: Option<&glib::Object>, path: &Path, options: &str) -> Option<Self> {
+        let key = owner.map(WindowKey::of).unwrap_or_default();
+        let player = shared_player(key, owner, slot, options)?;
         let stream: Self = glib::Object::new();
         stream.imp().slot.set(slot);
+        stream.imp().key.set(key);
         // The stream before lets go of the player, which now plays for this one.
-        let previous = slot.replace_current(stream.downgrade());
+        let previous = slot.replace_current(key, owner, stream.downgrade());
         if let Some(previous) = previous.upgrade() {
             previous.imp().player.take();
         }
@@ -1384,5 +1509,32 @@ mod tests {
     fn the_wait_for_the_crop_doubles_up_to_a_longest() {
         let seconds: Vec<u64> = (0..7).map(|settled| crop_delay(settled).as_secs()).collect();
         assert_eq!(seconds, [1, 2, 4, 8, 8, 8, 8]);
+    }
+
+    #[test]
+    fn slot_entries_are_made_per_window_and_not_remade() {
+        let mut slots: HashMap<WindowKey, SlotState> = HashMap::new();
+        let first = slot_state_mut(&mut slots, WindowKey(7), None);
+        // The viewer and preview entries of one window are distinct slots.
+        first.viewer.current = glib::WeakRef::new();
+        let same = slot_state_mut(&mut slots, WindowKey(7), None);
+        assert!(same.viewer.current.upgrade().is_none() && same.preview.shared.is_none());
+        // A second window gets an entry of its own, and the first entry is untouched.
+        let other = slot_state_mut(&mut slots, WindowKey(9), None);
+        other.preview.current = glib::WeakRef::new();
+        assert_eq!(slots.len(), 2);
+        let first = &slots[&WindowKey(7)];
+        assert!(first.viewer.current.upgrade().is_none() && first.preview.current.upgrade().is_none());
+    }
+
+    #[test]
+    fn pruning_removes_only_the_entries_whose_owner_is_gone() {
+        // `SlotState::new(None)` records no owner, so its weak reference is already dead: an entry under a real
+        // key (a destroyed window that was never released) is pruned, while the fallback entry is always kept.
+        let mut slots: HashMap<WindowKey, SlotState> = HashMap::new();
+        slot_state_mut(&mut slots, WindowKey(7), None);
+        slot_state_mut(&mut slots, WindowKey::default(), None);
+        assert!(prune_dead_slots(&mut slots).is_empty());
+        assert!(slots.contains_key(&WindowKey::default()) && !slots.contains_key(&WindowKey(7)));
     }
 }

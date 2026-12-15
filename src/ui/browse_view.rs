@@ -2131,7 +2131,11 @@ impl BrowseView {
                 return;
             }
             let _ = VideoCrops::shared();
-            crate::mpv::MpvStream::prewarm_preview(&view.mpv_options());
+            // Prewarm this window's own preview player, so windows' previews stay independent.
+            match view.root().map(|root| root.upcast::<glib::Object>()) {
+                Some(owner) => crate::mpv::MpvStream::prewarm_preview_in(&owner, &view.mpv_options()),
+                None => crate::mpv::MpvStream::prewarm_preview(&view.mpv_options()),
+            }
         });
         self.imp().embedded_warmup.replace(Some(timer));
     }
@@ -3583,7 +3587,12 @@ impl BrowseView {
         let path = entry.location().clone();
         // Only a video with a path is previewed: copying one to the cache for a preview would cost too much.
         let Some(source) = vfs::blocking::provider_for(&path).ok().and_then(|provider| provider.local_path(&path)) else { return };
-        let Some(stream) = crate::mpv::MpvStream::for_preview(&source, &self.mpv_options()) else { return };
+        // The preview plays through its own window's slot, apart from other windows' previews and viewers.
+        let stream = match self.root().map(|root| root.upcast::<glib::Object>()) {
+            Some(owner) => crate::mpv::MpvStream::for_preview_in(&owner, &source, &self.mpv_options()),
+            None => crate::mpv::MpvStream::for_preview(&source, &self.mpv_options()),
+        };
+        let Some(stream) = stream else { return };
         stream.set_loop(true);
         stream.set_muted(true);
         let crop = VideoCrops::shared().and_then(|crops| crops.get(&path).ok().flatten());

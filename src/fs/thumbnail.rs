@@ -223,9 +223,11 @@ struct Inner {
     /// The largest size pictures' and videos' thumbnails are made at. A request for a larger size is made at this one.
     max_image: Cell<Size>,
     max_video: Cell<Size>,
-    /// How eagerly thumbnails are made for items off screen, and whether a video is playing.
+    /// How eagerly thumbnails are made for items off screen, and the streams reported playing (by object
+    /// identity): a video is playing, for pausing purposes, while any window's stream is in the set, so one
+    /// window stopping cannot clear another's playing state.
     aggression: Cell<Aggression>,
-    playing: Cell<bool>,
+    playing_streams: RefCell<HashSet<usize>>,
     /// Whether the timer that stops jobs nothing wants is running, and the timers themselves.
     watching: Cell<bool>,
     timers: Timers,
@@ -421,6 +423,17 @@ pub struct Thumbnails {
     inner: Rc<Inner>,
 }
 
+/// Registers `stream` in `playing` when it starts playing and unregisters it when it stops. Registering twice and
+/// unregistering a stream that is not registered are both harmless, as a stream reports its playing state again
+/// when it is released.
+fn apply_media_playing(playing: &mut HashSet<usize>, stream: usize, is_playing: bool) {
+    if is_playing {
+        playing.insert(stream);
+    } else {
+        playing.remove(&stream);
+    }
+}
+
 impl Thumbnails {
     /// The thumbnails of this app, in the user's thumbnail cache.
     pub fn shared() -> Self {
@@ -522,17 +535,20 @@ impl Thumbnails {
         self.inner.aggression.get()
     }
 
-    /// Notes whether a video is playing. Below `Increased`, nothing is made then, and what is running is stopped and put
-    /// back in the queue.
-    pub fn set_media_playing(&self, playing: bool) {
-        self.inner.playing.set(playing);
+    /// Notes whether the stream `stream` is playing, registering or unregistering it by identity. The thumbnails
+    /// are shared by every window, so the playing state is a set rather than a flag: media counts as playing
+    /// while any registered stream is playing, and one window's stream stopping leaves another's untouched. Below
+    /// `Increased`, nothing is made then, and what is running is stopped and put back in the queue.
+    pub fn set_media_playing<T: glib::object::ObjectType>(&self, stream: &T, playing: bool) {
+        let id = <T as glib::object::ObjectType>::as_ptr(stream) as usize;
+        apply_media_playing(&mut self.inner.playing_streams.borrow_mut(), id, playing);
         self.stop_unwanted();
         self.start_jobs();
     }
 
     /// Whether making thumbnails waits, because a video is playing.
     fn paused(&self) -> bool {
-        self.inner.playing.get() && !self.inner.aggression.get().works_during_playback()
+        !self.inner.playing_streams.borrow().is_empty() && !self.inner.aggression.get().works_during_playback()
     }
 
     /// Stops the running jobs that nothing wants any more, or all of them while making thumbnails is paused. A stopped job
@@ -2450,6 +2466,23 @@ mod tests {
         for frame in &frames {
             assert!(frame.width <= 128 && frame.height <= 128);
         }
+    }
+
+    #[test]
+    fn one_stream_stopping_does_not_clear_anothers_playing_state() {
+        // Two windows' streams, by identity: either playing keeps the set playing, and stopping one leaves the other.
+        let mut playing: HashSet<usize> = HashSet::new();
+        apply_media_playing(&mut playing, 11, true);
+        apply_media_playing(&mut playing, 22, true);
+        apply_media_playing(&mut playing, 11, true);
+        assert_eq!(playing.len(), 2);
+        apply_media_playing(&mut playing, 11, false);
+        assert!(playing.contains(&22) && !playing.contains(&11));
+        // Stopping a stream that never registered (already released, say) changes nothing.
+        apply_media_playing(&mut playing, 33, false);
+        assert!(playing.contains(&22));
+        apply_media_playing(&mut playing, 22, false);
+        assert!(playing.is_empty());
     }
 
     #[test]

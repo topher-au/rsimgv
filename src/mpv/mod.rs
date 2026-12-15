@@ -11,7 +11,7 @@ mod sys;
 
 pub use framing::{CropRect, Framing};
 pub use render::RenderedFrame;
-pub use stream::{set_render_with_opengl, MpvStream};
+pub use stream::{release_window_slots, set_render_with_opengl, MpvStream};
 
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
@@ -20,6 +20,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::os::raw::{c_char, c_int, c_void};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -94,13 +95,23 @@ fn check(code: c_int) -> Result<(), String> {
     if code < 0 { Err(error_text(code)) } else { Ok(()) }
 }
 
+/// One mpv.conf watcher subscription: an id, whether the watched-for object is still alive, and what to call when
+/// the config changes. No strong reference to the watched-for object is kept, so a watcher whose object is gone is
+/// pruned at the next change (and on the next registration); `unwatch_config` also ends a watch at once. This is
+/// the same shape as the thumbnail generator's aggression watchers.
+type ConfigSubscriber = (u64, Rc<dyn Fn() -> bool>, Rc<dyn Fn()>);
+
 thread_local! {
     /// Bumped when mpv.conf changes, so the next player is made with the new file.
     static CONFIG_GENERATION: Cell<u64> = const { Cell::new(0) };
-    /// Watches the config directory, for as long as the app runs.
+    /// Watches the config directory, made once by the first subscription and kept for as long as the app runs.
     static CONFIG_MONITOR: RefCell<Option<gio::FileMonitor>> = const { RefCell::new(None) };
     /// The options mpv.conf had when it was last read, to find what changed.
     static LAST_CONFIG: RefCell<BTreeMap<String, String>> = const { RefCell::new(BTreeMap::new()) };
+    /// Every live window's mpv.conf subscription, fanned out to on a change.
+    static CONFIG_SUBSCRIBERS: RefCell<Vec<ConfigSubscriber>> = const { RefCell::new(Vec::new()) };
+    /// The next config subscription id to hand out.
+    static CONFIG_SUBSCRIBE_NEXT: Cell<u64> = const { Cell::new(1) };
 }
 
 /// mpv's config and scripts live in `rsimgv/mpv` under the user's config directory, kept with rsimgv's settings.
@@ -113,9 +124,72 @@ pub fn config_generation() -> u64 {
     CONFIG_GENERATION.with(Cell::get)
 }
 
-/// Calls `on_change` on the main thread when mpv.conf in the config directory changes. Players made after that
-/// read the new file, so `on_change` should play the current video again.
-pub fn watch_config(on_change: impl Fn() + 'static) {
+/// Subscribes `on_change` to mpv.conf changes, for as long as `guard`'s object is alive, and returns the
+/// subscription id. Every window subscribes for its own viewer, and a change is fanned out to all of them.
+/// Subscribers whose object is gone are pruned at the next change and the next registration, but the owner can
+/// also end the watch at once with `unwatch_config` (a window does so on destroy). Subscribing starts the one
+/// directory monitor, shared by all subscribers.
+pub fn watch_config<T: gtk::glib::object::ObjectType>(guard: gtk::glib::WeakRef<T>, on_change: impl Fn() + 'static) -> u64 {
+    let id = CONFIG_SUBSCRIBE_NEXT.with(|next| next.replace(next.get() + 1));
+    CONFIG_SUBSCRIBERS.with(|subscribers| {
+        let mut subscribers = subscribers.borrow_mut();
+        let _ = prune_config_subscribers(&mut subscribers);
+        subscribers.push((id, Rc::new(move || guard.upgrade().is_some()), Rc::new(on_change)));
+    });
+    ensure_config_monitor();
+    id
+}
+
+/// Ends the mpv.conf subscription `id`: it is not called again, and its entry leaves the list at once.
+pub fn unwatch_config(id: u64) {
+    CONFIG_SUBSCRIBERS.with(|subscribers| subscribers.borrow_mut().retain(|(subscriber, _, _)| *subscriber != id));
+}
+
+/// Drops the subscribers whose watched-for object is gone from `subscribers`, returning the live callbacks to call.
+/// Whether each is alive is asked through the stored closures, which only upgrade a weak reference.
+fn prune_config_subscribers(subscribers: &mut Vec<ConfigSubscriber>) -> Vec<Rc<dyn Fn()>> {
+    let mut live = Vec::new();
+    let mut dead = Vec::new();
+    for (id, alive, callback) in subscribers.iter() {
+        if alive() {
+            live.push(callback.clone());
+        } else {
+            dead.push(*id);
+        }
+    }
+    if !dead.is_empty() {
+        subscribers.retain(|(id, _, _)| !dead.contains(id));
+    }
+    live
+}
+
+/// The live subscribers' callbacks, with the dead ones pruned from the list. The callbacks are returned rather
+/// than called under a borrow, so a callback that subscribes or unsubscribes cannot panic on the borrow.
+fn live_config_subscribers() -> Vec<Rc<dyn Fn()>> {
+    CONFIG_SUBSCRIBERS.with(|subscribers| prune_config_subscribers(&mut subscribers.borrow_mut()))
+}
+
+/// Announces a changed mpv.conf to every live subscriber. With a single live subscriber — one window, as the app
+/// has always run — a change that mpv accepts over IPC is applied to its player at once and nothing reloads, as
+/// before. With several windows the IPC socket reaches only the player that bound it last, so the generation is
+/// bumped instead and every live viewer's video is played again with the new file, as a removed option always was.
+fn notify_config_subscribers(changed: &[(String, String)], removed: bool) {
+    let subscribers = live_config_subscribers();
+    // Options that were removed have no value to set back, so only a new player can drop them.
+    if !removed && subscribers.len() <= 1 && set_properties(changed).is_ok() {
+        return;
+    }
+    CONFIG_GENERATION.with(|generation| generation.set(generation.get() + 1));
+    for subscriber in &subscribers {
+        subscriber();
+    }
+}
+
+/// Starts watching the config directory, once, the first time a subscriber arrives.
+fn ensure_config_monitor() {
+    if CONFIG_MONITOR.with(|monitor| monitor.borrow().is_some()) {
+        return;
+    }
     let dir = config_dir();
     if let Err(err) = std::fs::create_dir_all(&dir) {
         eprintln!("rsimgv: mpv: could not create {}: {err}", dir.display());
@@ -129,7 +203,7 @@ pub fn watch_config(on_change: impl Fn() + 'static) {
         }
     };
     LAST_CONFIG.with(|last| last.replace(read_config()));
-    monitor.connect_changed(move |_, file, _, event| {
+    monitor.connect_changed(|_, file, _, event| {
         // A save can arrive as several events; the hint that writing is done comes once, after the last of them.
         let done = matches!(
             event,
@@ -150,12 +224,7 @@ pub fn watch_config(on_change: impl Fn() + 'static) {
         if changed.is_empty() && !removed {
             return;
         }
-        // Options that were removed have no value to set back, so only a new player can drop them.
-        if !removed && set_properties(&changed).is_ok() {
-            return;
-        }
-        CONFIG_GENERATION.with(|generation| generation.set(generation.get() + 1));
-        on_change();
+        notify_config_subscribers(&changed, removed);
     });
     CONFIG_MONITOR.with(|slot| slot.replace(Some(monitor)));
 }
@@ -218,6 +287,21 @@ const SOCKET_PREFIX: &str = "rsimgv-mpv-";
 /// Where the player's mpv IPC socket is: `/tmp/rsimgv-mpv-<pid>`, with the process id in lowercase hex.
 pub fn ipc_socket_path() -> std::path::PathBuf {
     std::path::PathBuf::from(format!("/tmp/{SOCKET_PREFIX}{:x}", std::process::id()))
+}
+
+/// The `(device, inode)` of the file at `path`, or `None` when there is no file there to stat. Two players of one
+/// process bind the same per-process socket path, each bind replacing the path's file, so the inode is what tells
+/// a player's own socket from a later player's.
+fn socket_identity(path: &Path) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::metadata(path).ok().map(|metadata| (metadata.dev(), metadata.ino()))
+}
+
+/// Whether a player that bound the socket with identity `bound` may unlink the path now showing `current`: only
+/// when it is still its own socket. So with player A bound, then player B bound at the same path (a new file),
+/// dropping A leaves B's socket in place and connectable, where an unconditional unlink would take it away.
+fn should_unlink_socket(bound: Option<(u64, u64)>, current: Option<(u64, u64)>) -> bool {
+    matches!((bound, current), (Some(bound), Some(current)) if bound == current)
 }
 
 /// Sets the C locale's number format process-wide, once, before any worker thread spawns.
@@ -509,6 +593,9 @@ pub struct Player {
     rotation_checks: Cell<u32>,
     /// Whether this player listens on the window's IPC socket, which it removes when it goes.
     ipc: bool,
+    /// The `(device, inode)` of the IPC socket file this player bound, recorded when it started listening, so
+    /// dropping it unlinks the path only while the file there is still its own (see `should_unlink_socket`).
+    ipc_socket: Option<(u64, u64)>,
 }
 
 impl Player {
@@ -532,7 +619,7 @@ impl Player {
             if handle.is_null() {
                 return Err("could not create the mpv player".to_owned());
             }
-            let mut player = Self { id: NEXT_PLAYER_ID.fetch_add(1, Ordering::Relaxed), handle, render: std::ptr::null_mut(), gl, gl_backdrop: RefCell::default(), renderer: None, wakeup: None, rotation: Cell::new(0), orientation: Cell::new(Orientation::default()), zoom: Cell::new(Zoom::default()), interpolation: Default::default(), crop: Cell::new(None), detector: Cell::new(false), aspect: RefCell::default(), gate: Arc::default(), rotation_checks: Cell::new(0), ipc };
+            let mut player = Self { id: NEXT_PLAYER_ID.fetch_add(1, Ordering::Relaxed), handle, render: std::ptr::null_mut(), gl, gl_backdrop: RefCell::default(), renderer: None, wakeup: None, rotation: Cell::new(0), orientation: Cell::new(Orientation::default()), zoom: Cell::new(Zoom::default()), interpolation: Default::default(), crop: Cell::new(None), detector: Cell::new(false), aspect: RefCell::default(), gate: Arc::default(), rotation_checks: Cell::new(0), ipc, ipc_socket: None };
             for (name, value) in [
                 ("vo", "libmpv"),
                 // The software renderer has no way to share a hardware decoder's surfaces, and the turn, crop and interpolation
@@ -584,6 +671,11 @@ impl Player {
                 }
             }
             check(sys::mpv_initialize(handle))?;
+            // The IPC socket is bound by initializing, so record which file it made: a later player binds the same
+            // path with a new file, and this one must not unlink that player's socket when it goes.
+            if ipc {
+                player.ipc_socket = socket_identity(&ipc_socket_path());
+            }
             // libmpv's output claims it can rotate, so frames reach it still marked as rotated, but its software
             // renderer cannot: a quarter turn makes it crop past the frame, which aborts the whole process. Set
             // after initializing, so neither the user's options nor mpv.conf can undo it. `set_rotation` turns the
@@ -956,8 +1048,11 @@ impl Player {
         }
     }
 
-    /// Calls `callback`, from a libmpv thread, whenever events are waiting.
+    /// Calls `callback`, from a libmpv thread, whenever events are waiting. Set once per player: the only call site
+    /// (`stream::shared_player`) does so for each new player, and a second callback could not be freed safely while
+    /// a call to the first might still be in flight on a libmpv thread, so the invariant is asserted here.
     pub fn set_wakeup(&mut self, callback: impl Fn() + Send + Sync + 'static) {
+        debug_assert!(self.wakeup.is_none(), "the mpv wakeup callback is set once, when the player is made");
         let gate = self.gate.clone();
         let callback = move || {
             // Before the callback, so the drain it wakes cannot catch up past this wakeup (see `next_event`).
@@ -981,6 +1076,7 @@ impl Player {
         if let Some(mut previous) = self.renderer.take() {
             previous.stop();
         }
+        debug_assert!(self.renderer.is_none(), "the previous renderer was stopped and joined above");
         self.renderer = Some(RenderThread::start(self.render, self.gate.clone(), self.gl.clone().map(gl::SendContext), deliver));
     }
 
@@ -1062,7 +1158,9 @@ impl Drop for Player {
             self.renderer.take();
             sys::mpv_terminate_destroy(self.handle);
             // mpv removes its socket when it ends, unless it was stopped; the socket is not needed once it has ended.
-            if self.ipc {
+            // Another window's player may have bound the same path since (with a new file), so unlink only while
+            // the file there is still the one this player bound.
+            if self.ipc && should_unlink_socket(self.ipc_socket, socket_identity(&ipc_socket_path())) {
                 let _ = std::fs::remove_file(ipc_socket_path());
             }
             if let Some(callback) = self.wakeup.take() {
@@ -1094,6 +1192,36 @@ mod tests {
             (all.find("@rsimgv-upright:"), all.find("@rsimgv-cropdetect:"), all.find("@rsimgv-crop:"), all.find("@rsimgv-aspect:"));
         assert!(upright < detector && detector < crop && crop < aspect && upright.is_some());
         assert_eq!(all.matches(",@rsimgv-").count(), 3, "the filters are separated by commas, and the one in brackets keeps its own");
+    }
+
+    #[test]
+    fn a_player_unlinks_only_its_own_ipc_socket() {
+        // Player A bound (1, 10), then player B bound the same path as (1, 11): dropping A must leave B's socket.
+        assert!(!should_unlink_socket(Some((1, 10)), Some((1, 11))));
+        // Still its own socket: it goes.
+        assert!(should_unlink_socket(Some((1, 10)), Some((1, 10))));
+        // Nothing recorded, or nothing there any more: nothing to unlink.
+        assert!(!should_unlink_socket(None, Some((1, 10))));
+        assert!(!should_unlink_socket(Some((1, 10)), None));
+        assert!(!should_unlink_socket(None, None));
+    }
+
+    #[test]
+    fn dead_config_subscribers_are_pruned_and_live_ones_kept() {
+        let calls = Rc::new(Cell::new(0));
+        let counted = Rc::clone(&calls);
+        let mut subscribers: Vec<ConfigSubscriber> = vec![
+            (1, Rc::new(|| true), Rc::new(move || counted.set(counted.get() + 1))),
+            (2, Rc::new(|| false), Rc::new(|| {})),
+            (3, Rc::new(|| true), Rc::new(|| {})),
+        ];
+        let live = prune_config_subscribers(&mut subscribers);
+        assert_eq!(subscribers.iter().map(|(id, _, _)| *id).collect::<Vec<_>>(), [1, 3]);
+        assert_eq!(live.len(), 2);
+        for callback in &live {
+            callback();
+        }
+        assert_eq!(calls.get(), 1);
     }
 
     #[test]
