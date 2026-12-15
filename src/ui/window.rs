@@ -8,7 +8,7 @@ use gtk::prelude::*;
 use gtk::{gdk, gio, glib};
 
 use crate::settings::Settings;
-use crate::settings::GuardHandle;
+use crate::settings::{ChangedHandler, GuardHandle};
 use crate::keybindings::actions::{
     find as find_action, renamed_from, ActionInfo, Scope, VolumeTarget, ACTIONS, DEFAULT_NOTIFICATION_SECONDS, MAX_NOTIFICATION_SECONDS, NOTIFY_ACTION,
     SCRIPT_ACTION,
@@ -170,6 +170,11 @@ mod imp {
         /// The settings connections behind the window's toggle actions, ended when the window is destroyed, so no
         /// later change can reach the actions while they are being torn down.
         pub(super) action_guards: RefCell<Vec<GuardHandle>>,
+        /// Every other settings connection this window makes, ended when the window is destroyed.
+        /// `Settings` outlives windows, so an unstored handler would fire (and accumulate) forever.
+        pub(super) settings_handlers: RefCell<Vec<ChangedHandler>>,
+        /// The size handlers on the window's current surface, ended when it is replaced or the window dies.
+        pub(super) surface_handlers: RefCell<Vec<(gdk::Surface, glib::SignalHandlerId)>>,
         /// The search bar under the header, which filters the browse view of the tab shown.
         pub(super) browse_search: std::cell::OnceCell<BrowseSearch>,
     }
@@ -245,20 +250,26 @@ impl Window {
         });
         window.connect_realize(move |window| {
             let Some(surface) = window.surface() else { return };
+            // A re-realize (a new surface, e.g. moving displays) must not stack another pair of
+            // handlers on top of the previous surface's: end those first.
+            for (old_surface, id) in window.imp().surface_handlers.take() {
+                old_surface.disconnect(id);
+            }
             let weak = window.downgrade();
             let schedule_width = schedule.clone();
             let weak_width = weak.clone();
-            surface.connect_width_notify(move |_| {
+            let width_id = surface.connect_width_notify(move |_| {
                 if let Some(window) = weak_width.upgrade() {
                     schedule_width(&window);
                 }
             });
             let schedule_height = schedule.clone();
-            surface.connect_height_notify(move |_| {
+            let height_id = surface.connect_height_notify(move |_| {
                 if let Some(window) = weak.upgrade() {
                     schedule_height(&window);
                 }
             });
+            window.imp().surface_handlers.borrow_mut().extend([(surface.clone(), width_id), (surface, height_id)]);
         });
         let settings_on_close = settings.clone();
         window.connect_close_request(move |window| {
@@ -281,6 +292,14 @@ impl Window {
         window.connect_destroy(move |window| {
             for guard in window.imp().action_guards.take() {
                 guard.disconnect();
+            }
+            if let Some(settings) = window.imp().settings.get() {
+                for handler in window.imp().settings_handlers.take() {
+                    settings.disconnect(handler);
+                }
+            }
+            for (surface, id) in window.imp().surface_handlers.take() {
+                surface.disconnect(id);
             }
             window.remove_action("show-hidden");
             window.remove_action("show-directories");
@@ -321,8 +340,10 @@ impl Window {
         settings.bind("window.sidebar.bookmarks-expanded", &*imp.bookmarks_expander, "expanded").build();
         settings.bind("window.sidebar.filesystem-expanded", &*imp.filesystem_expander, "expanded").build();
         tree.set_show_hidden(settings.boolean("browse.show-hidden"));
-        let tree_for_settings = tree.clone();
-        settings.connect_changed("playlist.window.headerbar", {
+        // The settings connections below capture only weak references to this window's widgets, and
+        // their handles are kept in `imp.settings_handlers` so they end with the window (see destroy).
+        let handlers = &window.imp().settings_handlers;
+        handlers.borrow_mut().push(settings.connect_changed("playlist.window.headerbar", {
             let weak = window.downgrade();
             move |settings, _| {
                 if let Some(window) = weak.upgrade() {
@@ -331,10 +352,13 @@ impl Window {
                     }
                 }
             }
-        });
-        settings.connect_changed("browse.show-hidden", move |settings, _| {
-            tree_for_settings.set_show_hidden(settings.boolean("browse.show-hidden"));
-        });
+        }));
+        let tree_for_settings = tree.downgrade();
+        handlers.borrow_mut().push(settings.connect_changed("browse.show-hidden", move |settings, _| {
+            if let Some(tree) = tree_for_settings.upgrade() {
+                tree.set_show_hidden(settings.boolean("browse.show-hidden"));
+            }
+        }));
         window.add_action(&{
             let (show_hidden, guard) = settings.create_toggle_action("browse.show-hidden", "show-hidden");
             window.imp().action_guards.borrow_mut().push(guard);
@@ -342,14 +366,14 @@ impl Window {
         });
         add_sort_action(&window, settings, "sort-by", "browse.sort.by");
         add_sort_action(&window, settings, "sort-order", "browse.sort.order");
-        settings.connect_changed("browse.sort.remember-per-folder", {
+        handlers.borrow_mut().push(settings.connect_changed("browse.sort.remember-per-folder", {
             let weak = window.downgrade();
             move |_, _| {
                 if let Some(window) = weak.upgrade() {
                     window.apply_sort_settings();
                 }
             }
-        });
+        }));
         add_show_directories_action(&window, settings);
         settings.bind("browse.show-images", &*window.imp().images_button, "active").build();
         settings.bind("browse.show-videos", &*window.imp().videos_button, "active").build();
@@ -397,9 +421,9 @@ impl Window {
         window.imp().viewer.set_use_mpv(settings.string("video.backend") == "mpv");
         window.imp().viewer.set_mpv_options(&settings.string("video.mpv.args"));
         crate::mpv::set_render_with_opengl(settings.boolean("video.mpv.opengl"));
-        settings.connect_changed("video.mpv.opengl", |settings, _| {
+        handlers.borrow_mut().push(settings.connect_changed("video.mpv.opengl", |settings, _| {
             crate::mpv::set_render_with_opengl(settings.boolean("video.mpv.opengl"));
-        });
+        }));
         crate::mpv::watch_config({
             let weak = window.imp().viewer.downgrade();
             move || {
@@ -408,37 +432,37 @@ impl Window {
                 }
             }
         });
-        settings.connect_changed("video.mpv.args", {
+        handlers.borrow_mut().push(settings.connect_changed("video.mpv.args", {
             let weak = window.downgrade();
             move |settings, _| {
                 if let Some(window) = weak.upgrade() {
                     window.imp().viewer.set_mpv_options(&settings.string("video.mpv.args"));
                 }
             }
-        });
-        settings.connect_changed("video.backend", {
+        }));
+        handlers.borrow_mut().push(settings.connect_changed("video.backend", {
             let weak = window.downgrade();
             move |settings, _| {
                 if let Some(window) = weak.upgrade() {
                     window.imp().viewer.set_use_mpv(settings.string("video.backend") == "mpv");
                 }
             }
-        });
+        }));
         window.apply_viewer_settings(settings);
         for key in VIEWER_SETTINGS {
-            settings.connect_changed(key, {
+            handlers.borrow_mut().push(settings.connect_changed(key, {
                 let weak = window.downgrade();
                 move |settings, _| {
                     if let Some(window) = weak.upgrade() {
                         window.apply_viewer_settings(settings);
                     }
                 }
-            });
+            }));
         }
         // Turning SVP on or off, by its key or in the preferences, is said over the window. The setting is written on
         // other changes too, so only a change of its value counts.
         let svp_was_on = Cell::new(settings.boolean("video.svp.enabled"));
-        settings.connect_changed("video.svp.enabled", {
+        handlers.borrow_mut().push(settings.connect_changed("video.svp.enabled", {
             let weak = window.downgrade();
             move |settings, _| {
                 let on = settings.boolean("video.svp.enabled");
@@ -448,7 +472,7 @@ impl Window {
                     }
                 }
             }
-        });
+        }));
         imp.viewer.connect_item_changed({
             let weak = window.downgrade();
             move |_, path| {
@@ -490,12 +514,12 @@ impl Window {
             "viewer.thumbnail-bar.pinned",
             "viewer.thumbnail-bar.names",
         ] {
-            settings.connect_changed(key, apply_thumbnail_bar.clone());
+            handlers.borrow_mut().push(settings.connect_changed(key, apply_thumbnail_bar.clone()));
         }
         // Remote titles are shown in the browse view through its bound property, and here in the playlist
         // and the viewer's thumbnail bar, which have no such property.
         imp.viewer.set_remote_titles(settings.boolean("browse.remote-titles"));
-        settings.connect_changed("browse.remote-titles", {
+        handlers.borrow_mut().push(settings.connect_changed("browse.remote-titles", {
             let weak = window.downgrade();
             move |settings, _| {
                 let Some(window) = weak.upgrade() else { return };
@@ -507,16 +531,16 @@ impl Window {
                     }
                 }
             }
-        });
+        }));
         imp.viewer.set_preloading(settings.boolean("image.preloading"));
-        settings.connect_changed("image.preloading", {
+        handlers.borrow_mut().push(settings.connect_changed("image.preloading", {
             let weak = window.downgrade();
             move |settings, key| {
                 if let Some(window) = weak.upgrade() {
                     window.imp().viewer.set_preloading(settings.boolean(key));
                 }
             }
-        });
+        }));
         imp.viewer.connect_thumbnail_side_requested({
             let settings = settings.clone();
             move |_, side| {
@@ -4849,12 +4873,15 @@ impl Window {
             settings.bind("browse.show-directories", browse, "show-directories").build();
             settings.bind("browse.info.layout", browse, "info-layout").build();
             set_info_fields_from(settings, browse);
+            // Guarded by the browse view itself: a closed tab's handler disconnects itself instead of
+            // accumulating on the shared Settings for every tab ever opened.
             let weak = browse.downgrade();
-            settings.connect_changed("browse.info.fields", move |settings, _| {
+            let guard = browse.downgrade();
+            imp.action_guards.borrow_mut().push(settings.connect_guarded("browse.info.fields", guard, move |settings| {
                 if let Some(browse) = weak.upgrade() {
                     set_info_fields_from(settings, &browse);
                 }
-            });
+            }));
             settings.bind("browse.media-only", browse, "media-only").build();
             settings.bind("browse.show-images", browse, "show-images").build();
             settings.bind("browse.show-videos", browse, "show-videos").build();
@@ -5140,14 +5167,17 @@ fn add_sort_action(window: &Window, settings: &Settings, name: &str, key: &'stat
         move |_, parameter| choose(parameter)
     });
     action.connect_change_state(move |_, parameter| choose(parameter));
-    settings.connect_changed(key, {
+    // Guarded by the action itself (held by the window's action map): the handler ends on destroy
+    // like the show-directories action's, instead of outliving every window on the shared Settings.
+    let guard = action.downgrade();
+    window.imp().action_guards.borrow_mut().push(settings.connect_guarded(key, guard, {
         let weak = window.downgrade();
-        move |_, _| {
+        move |_| {
             if let Some(window) = weak.upgrade() {
                 window.apply_sort_settings();
             }
         }
-    });
+    }));
     window.add_action(&action);
 }
 
