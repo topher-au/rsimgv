@@ -830,6 +830,12 @@ pub const ACTIONS: &[ActionInfo] = &[
         "system-users-symbolic",
         "Change the performers of the item the viewer shows, or of the item under the cursor while browsing, where its filesystem has performers to change, such as a Stash scene.",
     ),
+    action(
+        "item.edit-properties",
+        "Edit Properties",
+        "document-properties-symbolic",
+        "Change the properties of the item the viewer shows, or of the item under the cursor while browsing, where its filesystem has properties to change, such as a Stash scene's or image's title, code, details, date and URLs.",
+    ),
     action("item.rate", "Rate Item", "starred-symbolic", "Give the item the viewer shows a rating of one to five stars, or take its rating away. It is kept with the item's viewing history, and shared with plugins such as Stash.")
         .within(VIEWER, Scope::View)
         .choosing(targets(
