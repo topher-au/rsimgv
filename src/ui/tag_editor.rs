@@ -178,11 +178,12 @@ pub(crate) fn show_string_editor(
         let render_chips = render_chips.clone();
         Rc::new(move |item: &str| {
             let name = item.strip_prefix(ADD_PREFIX).unwrap_or(item);
+            // Selected first: appending a new name binds its row at once, and the row binds from the selection.
+            selected.borrow_mut().insert(name.to_owned());
             if !names.borrow().iter().any(|offered| offered == name) {
                 names.borrow_mut().push(name.to_owned());
                 store.append(name);
             }
-            selected.borrow_mut().insert(name.to_owned());
             filter.changed(gtk::FilterChange::Different);
             render_chips();
         })
