@@ -241,6 +241,7 @@ pub fn show(
         let capturing = capturing.clone();
         let refresh = refresh.clone();
         keys.connect_key_pressed(move |_, key, _, state| {
+            crate::debug_log!("keybinding: capture key={key:?} name={:?} modifiers={state:?} capturing={}", key.name(), capturing.get());
             if !capturing.get() {
                 return glib::Propagation::Proceed;
             }

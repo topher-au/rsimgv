@@ -47,9 +47,13 @@ fn key_controller(window: &Window, phase: gtk::PropagationPhase, lane: Focus) ->
     let controller = gtk::EventControllerKey::new();
     controller.set_propagation_phase(phase);
     let weak = window.downgrade();
-    controller.connect_key_pressed(move |_, key, _, state| match weak.upgrade() {
-        Some(window) => handle(&window, key, state, lane),
-        None => glib::Propagation::Proceed,
+    controller.connect_key_pressed(move |_, key, _, state| {
+        // Every key press delivered to a bindings controller, before any lane filtering.
+        crate::debug_log!("keybinding: key={key:?} name={:?} modifiers={state:?} lane={lane:?}", key.name());
+        match weak.upgrade() {
+            Some(window) => handle(&window, key, state, lane),
+            None => glib::Propagation::Proceed,
+        }
     });
     window.add_controller(controller.clone());
     controller
@@ -109,9 +113,15 @@ fn handle(window: &Window, key: gdk::Key, state: gdk::ModifierType, lane: Focus)
         };
     }
     let scopes = window.active_scopes();
-    let Some((action, binding)) = keybindings::with_table(|table| {
+    let resolved = keybindings::with_table(|table| {
         table.resolve_binding(&chord.format(), &scopes).map(|(action, binding)| (action, binding.clone()))
-    }) else {
+    });
+    crate::debug_log!(
+        "keybinding: chord={} lane={lane:?} scopes={scopes:?} action={:?}",
+        chord.format(),
+        resolved.as_ref().map(|(action, _)| action.name)
+    );
+    let Some((action, binding)) = resolved else {
         return match lane {
             Focus::Window => glib::Propagation::Stop,
             _ => glib::Propagation::Proceed,
