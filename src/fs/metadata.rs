@@ -3,7 +3,7 @@
 //! file is unchanged. A picture's size still comes from its header when `ffprobe` is not there: that absence is then
 //! remembered for the life of the process, so it is not looked for again on every file.
 
-use std::cell::{Cell, OnceCell, RefCell};
+use std::cell::{OnceCell, RefCell};
 use std::collections::{HashMap, VecDeque};
 use std::hash::{Hash, Hasher};
 use std::io::Read;
@@ -12,6 +12,7 @@ use std::process::Command;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 
 use gtk::{gdk_pixbuf, gio, glib};
 use serde_json::Value;
@@ -25,6 +26,12 @@ use crate::vfs::{blocking, Location};
 
 /// Files probed at the same time.
 const MAX_JOBS: usize = 3;
+
+/// How long one read may run before its slot is freed for others and its copy stopped. `ffprobe` itself is
+/// stopped at 30 seconds by the tool timeout; this bounds the rest (copying a file to the cache, hashing),
+/// so a few reads stalled on a hung filesystem cannot hold every slot for the life of the process. The slot
+/// is freed at the deadline whether the read has ended or not, and the read's own end then frees nothing more.
+const JOB_DEADLINE: Duration = Duration::from_secs(120);
 
 /// What a picture or video says about itself, as far as the browse view shows it.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -140,6 +147,56 @@ struct Waiter {
     on_ready: Box<dyn FnOnce()>,
 }
 
+/// The slots of the reads running now, each stamped with the generation that took it and when. A slot is
+/// freed by its generation, so a read that ends twice, outlives its deadline, or is abandoned with its future
+/// cannot free another read's slot or hold its own past the deadline.
+#[derive(Default)]
+struct Slots {
+    starts: HashMap<u64, Instant>,
+    next: u64,
+}
+
+impl Slots {
+    /// Takes a slot, giving back the generation that owns it.
+    fn acquire(&mut self, now: Instant) -> u64 {
+        self.next += 1;
+        self.starts.insert(self.next, now);
+        self.next
+    }
+
+    /// Frees the slot `generation` owns. Whether it was still held.
+    fn release(&mut self, generation: u64) -> bool {
+        self.starts.remove(&generation).is_some()
+    }
+
+    /// Frees every slot held at least `deadline` ago. How many were freed.
+    fn reap(&mut self, now: Instant, deadline: Duration) -> usize {
+        let before = self.starts.len();
+        self.starts.retain(|_, started| now.duration_since(*started) < deadline);
+        before - self.starts.len()
+    }
+
+    fn len(&self) -> usize {
+        self.starts.len()
+    }
+}
+
+/// Frees its slot on drop — including a future abandoned or unwinding from a panic — so `running` can never
+/// be left counting a read that is not there any more. Releasing a slot `finish` or the deadline already
+/// freed is a no-op in the generations map, never a second freeing.
+struct SlotGuard {
+    info: MediaInfo,
+    generation: u64,
+}
+
+impl Drop for SlotGuard {
+    fn drop(&mut self) {
+        if let Ok(mut slots) = self.info.inner.slots.try_borrow_mut() {
+            slots.release(self.generation);
+        }
+    }
+}
+
 struct Inner {
     /// The shared database, taken the first time it opens successfully. A failed open is not kept here, so
     /// metadata is read but not kept between runs until the shared open succeeds on a later ask.
@@ -147,7 +204,7 @@ struct Inner {
     known: RefCell<HashMap<Location, Known>>,
     waiters: RefCell<HashMap<Key, Vec<Waiter>>>,
     queue: RefCell<VecDeque<Key>>,
-    running: Cell<usize>,
+    slots: RefCell<Slots>,
 }
 
 thread_local! {
@@ -173,7 +230,7 @@ impl MediaInfo {
                 known: RefCell::default(),
                 waiters: RefCell::default(),
                 queue: RefCell::default(),
-                running: Cell::default(),
+                slots: RefCell::default(),
             }),
         }
     }
@@ -228,7 +285,7 @@ impl MediaInfo {
             return Some(metadata);
         }
         let key: Key = (path.clone(), mtime, size);
-        crate::debug_log!("playlist-debug: metadata request {} queued={} running={}", anonymous(path), self.inner.queue.borrow().len(), self.inner.running.get());
+        crate::debug_log!("playlist-debug: metadata request {} queued={} running={}", anonymous(path), self.inner.queue.borrow().len(), self.inner.slots.borrow().len());
         let waiter = Waiter {
             wanted: Rc::new(wanted),
             on_ready: Box::new(on_ready),
@@ -281,13 +338,21 @@ impl MediaInfo {
         }
     }
 
-    /// Starts queued files while there is room for them.
+    /// Starts queued files while there is room for them. Slots whose reads have outlived the deadline are
+    /// freed first, so stalled reads cannot keep the slots from newer work.
     fn start_jobs(&self) {
-        while self.inner.running.get() < MAX_JOBS {
+        self.inner.slots.borrow_mut().reap(Instant::now(), JOB_DEADLINE);
+        while self.inner.slots.borrow().len() < MAX_JOBS {
             let Some(key) = self.next_wanted() else { return };
-            self.inner.running.set(self.inner.running.get() + 1);
-            glib::spawn_future_local(run(self.clone(), key));
+            let generation = self.inner.slots.borrow_mut().acquire(Instant::now());
+            let guard = SlotGuard { info: self.clone(), generation };
+            glib::spawn_future_local(run(self.clone(), key, guard));
         }
+    }
+
+    /// Frees the slot `generation` owns, where it still holds it.
+    fn release_slot(&self, generation: u64) {
+        self.inner.slots.borrow_mut().release(generation);
     }
 
     /// The newest queued file that something on screen still wants. A file nothing wants any more is dropped.
@@ -311,8 +376,8 @@ impl MediaInfo {
     }
 
     /// Keeps what was read and calls the requests that still want it.
-    fn finish(&self, key: Key, stored: Stored, persist: bool) {
-        self.inner.running.set(self.inner.running.get() - 1);
+    fn finish(&self, generation: u64, key: Key, stored: Stored, persist: bool) {
+        self.release_slot(generation);
         let (path, mtime, size) = key.clone();
         crate::debug_log!("playlist-debug: metadata finish {}", anonymous(&path));
         if persist {
@@ -342,26 +407,40 @@ pub fn anonymous(path: &Location) -> String {
 }
 
 /// Reads one file on a worker thread, then keeps the result on the main loop and saves it to the store. The caller has
-/// already looked the file up in the store and found nothing current, so it is read.
-async fn run(info: MediaInfo, key: Key) {
+/// already looked the file up in the store and found nothing current, so it is read. `guard` holds the read's
+/// slot until it ends, however it ends; the watchdog cancels the copy being made at the deadline where the slot
+/// is freed, so a stalled read is both stopped where it can be and disowned where it cannot.
+async fn run(info: MediaInfo, key: Key, guard: SlotGuard) {
+    use gtk::gio::prelude::CancellableExt as _;
+
+    let generation = guard.generation;
     let keeps_hash = info.store().keeps_hash();
+    let cancel = gio::Cancellable::new();
+    let watchdog = {
+        let cancel = cancel.clone();
+        glib::timeout_add_local_once(JOB_DEADLINE, move || cancel.cancel())
+    };
     let work = key.clone();
-    let probed = gio::spawn_blocking(move || read(&work, keeps_hash)).await.ok().flatten();
+    let probed = gio::spawn_blocking(move || read(&work, keeps_hash, &cancel)).await.ok().flatten();
+    watchdog.remove();
     match probed {
-        Some(stored) => info.finish(key, stored, true),
+        Some(stored) => info.finish(generation, key, stored, true),
         // `ffprobe` stalled on the file, so nothing is saved and the next run asks again. With no `ffprobe`
         // at all, `read` still gives back what the header says, and that is saved like any other answer.
-        None => info.finish(key, Stored::default(), false),
+        None => info.finish(generation, key, Stored::default(), false),
     }
+    // The slot was freed by `finish` (or by the deadline); the guard's own freeing is then a no-op.
+    drop(guard);
 }
 
 /// The metadata of the file in `key`, read with `ffprobe`, with its content hash if `keeps_hash`. `None` only when
 /// `ffprobe` stalls on the file; when there is no `ffprobe` to run, the probe is empty and a picture's size still
-/// comes from its header.
-fn read(key: &Key, keeps_hash: bool) -> Option<Stored> {
+/// comes from its header. The copy to the cache stops when `cancel` is cancelled; the hash that follows reads
+/// bounded samples, so it needs no token of its own.
+fn read(key: &Key, keeps_hash: bool, cancel: &gio::Cancellable) -> Option<Stored> {
     let location = &key.0;
     // `ffprobe` needs a path, so a file without one is copied to the cache.
-    let path = blocking::local_copy(location).ok()?;
+    let path = blocking::local_copy_cancellable(location, cancel).ok()?;
     let probe = run_ffprobe(&path).ok()?.unwrap_or(Value::Null);
     let mut metadata = MediaMetadata::from_probe(&probe);
     size_from_header(&mut metadata, &path);
@@ -588,6 +667,34 @@ mod tests {
         assert_eq!(metadata.bit_rate, Some(u64::MAX));
         assert_eq!(u64_saturating_from_f64(-5.0), 0);
         assert_eq!(u64_saturating_from_f64(f64::NAN), 0);
+    }
+
+    #[test]
+    fn a_slot_is_freed_once_by_its_generation_and_stalled_slots_are_reaped() {
+        let start = Instant::now();
+        let mut slots = Slots::default();
+        let first = slots.acquire(start);
+        let second = slots.acquire(start);
+        assert_eq!(slots.len(), 2);
+
+        // Freeing the same generation twice frees once, and never another read's slot.
+        assert!(slots.release(first));
+        assert!(!slots.release(first));
+        assert_eq!(slots.len(), 1);
+
+        // A slot held to the deadline is given up, so its read cannot hold the slot for good.
+        assert_eq!(slots.reap(start + JOB_DEADLINE, JOB_DEADLINE), 1);
+        assert_eq!(slots.len(), 0);
+        assert!(!slots.release(second), "already freed by the deadline");
+    }
+
+    #[test]
+    fn dropping_the_guard_frees_the_slot_it_holds() {
+        let info = MediaInfo::new();
+        let generation = info.inner.slots.borrow_mut().acquire(Instant::now());
+        assert_eq!(info.inner.slots.borrow().len(), 1);
+        drop(SlotGuard { info: info.clone(), generation });
+        assert_eq!(info.inner.slots.borrow().len(), 0);
     }
 
     #[test]

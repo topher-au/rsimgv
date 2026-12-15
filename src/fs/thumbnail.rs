@@ -56,6 +56,11 @@ pub const MAX_FRAMES: usize = 10;
 const MAX_FRAME_JOBS: usize = 1;
 /// How long `ffmpeg` or `ffprobe` may run on one file before it is stopped.
 const TOOL_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long one job may run before its slot is freed for others. The tools above stop at `TOOL_TIMEOUT`;
+/// this bounds the rest (copying a file to the cache, decoding it), so a few jobs stalled on a hung
+/// filesystem cannot hold every slot for the life of the process. A job that outlives the deadline ends
+/// whenever it ends, and frees nothing more then.
+const JOB_DEADLINE: Duration = Duration::from_secs(120);
 /// The most output a tool may write before it is stopped as runaway. A frame PNG is a few megabytes at most;
 /// `ffprobe`'s JSON is kilobytes.
 const MAX_OUTPUT_BYTES: usize = 16 * 1024 * 1024;
@@ -217,7 +222,10 @@ struct Inner {
     /// The same for jobs that are only being made ready for items that are not on screen, which wait for all the others.
     queue_low: RefCell<Vec<(Key, u64)>>,
     queued: RefCell<HashMap<Key, u64>>,
-    running: Cell<usize>,
+    /// The slots of the jobs running now, each by the generation that took it: freeing by generation means a
+    /// job that ends twice, outlives its deadline, or is abandoned with its future cannot free another job's
+    /// slot or hold its own past the deadline.
+    slots: RefCell<JobSlots>,
     /// The running jobs, each with the flag that stops it.
     cancels: RefCell<HashMap<Key, Arc<AtomicBool>>>,
     /// The largest size pictures' and videos' thumbnails are made at. A request for a larger size is made at this one.
@@ -241,8 +249,6 @@ struct Inner {
     max_jobs: Cell<usize>,
     /// The threads that make the jobs.
     pool: Option<glib::ThreadPool>,
-    /// How many of the running jobs are frame jobs.
-    running_frames: Cell<usize>,
     /// Whether the cache under `root` is used.
     disk_cache: Cell<bool>,
     /// Whether video stills follow the crop locked for the video.
@@ -255,6 +261,69 @@ struct Inner {
     unload_pending: Cell<bool>,
     /// The things that could not be made, so they are not tried again.
     failed: RefCell<FailedSet>,
+}
+
+/// The slots of the jobs running now, each stamped with the generation that took it and when, and which of
+/// them are frame jobs. `frames` holds only generations still in `starts`.
+#[derive(Default)]
+struct JobSlots {
+    starts: HashMap<u64, Instant>,
+    frames: HashSet<u64>,
+    next: u64,
+}
+
+impl JobSlots {
+    /// Takes a slot for a frame job where `frames` is set, giving back the generation that owns it.
+    fn acquire(&mut self, frames: bool, now: Instant) -> u64 {
+        self.next += 1;
+        self.starts.insert(self.next, now);
+        if frames {
+            self.frames.insert(self.next);
+        }
+        self.next
+    }
+
+    /// Frees the slot `generation` owns, frame marking included. Whether it was still held.
+    fn release(&mut self, generation: u64) -> bool {
+        self.frames.remove(&generation);
+        self.starts.remove(&generation).is_some()
+    }
+
+    /// Frees every slot held at least `deadline` ago. How many were freed.
+    fn reap(&mut self, now: Instant, deadline: Duration) -> usize {
+        let before = self.starts.len();
+        self.starts.retain(|_, started| now.duration_since(*started) < deadline);
+        let freed = before - self.starts.len();
+        if freed > 0 {
+            self.frames.retain(|generation| self.starts.contains_key(generation));
+        }
+        freed
+    }
+
+    fn len(&self) -> usize {
+        self.starts.len()
+    }
+
+    fn frames_len(&self) -> usize {
+        self.frames.len()
+    }
+}
+
+/// Frees its job's slot on drop — including a future abandoned or unwinding from a panic — so no slot is
+/// left counting a job that is not there any more. Freeing a slot `finish` or the deadline already freed is
+/// a no-op in the generations map, never a second freeing. The next job is started by the usual paths
+/// (a request, a finish, the watching timer), not from the drop, which may itself run while shutting down.
+struct JobSlotGuard {
+    thumbnails: Thumbnails,
+    generation: u64,
+}
+
+impl Drop for JobSlotGuard {
+    fn drop(&mut self) {
+        if let Ok(mut slots) = self.thumbnails.inner.slots.try_borrow_mut() {
+            slots.release(self.generation);
+        }
+    }
 }
 
 /// The things that could not be made, oldest first, remembered up to a bound so a folder of broken files cannot
@@ -584,12 +653,19 @@ impl Thumbnails {
         let inner = Rc::downgrade(&self.inner);
         let source = glib::timeout_add_local(Duration::from_millis(100), move || {
             let Some(inner) = inner.upgrade() else { return glib::ControlFlow::Break };
-            if inner.running.get() == 0 {
+            let thumbnails = Thumbnails { inner };
+            // Slots whose jobs have stalled past the deadline are freed here too, not only when something
+            // is next asked for, and the queued jobs take them at once.
+            if thumbnails.reap_slots() > 0 {
+                thumbnails.start_jobs();
+            }
+            if thumbnails.live_running() == 0 {
+                let inner = &thumbnails.inner;
                 inner.watching.set(false);
                 *inner.timers.watch.borrow_mut() = None;
                 return glib::ControlFlow::Break;
             }
-            Thumbnails { inner }.stop_unwanted();
+            thumbnails.stop_unwanted();
             glib::ControlFlow::Continue
         });
         *self.inner.timers.watch.borrow_mut() = Some(source);
@@ -964,7 +1040,7 @@ impl Thumbnails {
     /// When something on screen is waiting and every job slot is taken, stops a job that is only making something ready
     /// for an item off screen, so the one on screen starts at once. The stopped job goes back in the queue.
     fn make_room_for(&self, urgent: bool) {
-        if !urgent || self.inner.running.get() < self.inner.max_jobs.get() {
+        if !urgent || self.live_running() < self.inner.max_jobs.get() {
             return;
         }
         let victim = {
@@ -1066,18 +1142,38 @@ impl Thumbnails {
         }
     }
 
+    /// Frees the slots of jobs that have run past `JOB_DEADLINE`. How many were freed.
+    fn reap_slots(&self) -> usize {
+        self.inner.slots.borrow_mut().reap(Instant::now(), JOB_DEADLINE)
+    }
+
+    /// How many jobs hold a slot now, after freeing the stalled ones.
+    fn live_running(&self) -> usize {
+        self.reap_slots();
+        self.inner.slots.borrow().len()
+    }
+
+    /// How many of the running jobs are frame jobs, after freeing the stalled ones.
+    fn live_frames(&self) -> usize {
+        self.reap_slots();
+        self.inner.slots.borrow().frames_len()
+    }
+
+    /// Frees the slot `generation` owns, where it still holds it.
+    fn release_slot(&self, generation: u64) {
+        self.inner.slots.borrow_mut().release(generation);
+    }
+
     /// Starts queued jobs while there is room for them.
     fn start_jobs(&self) {
-        while self.inner.running.get() < self.inner.max_jobs.get() && !self.paused() {
+        while self.live_running() < self.inner.max_jobs.get() && !self.paused() {
             let Some(key) = self.next_wanted() else { return };
-            self.inner.running.set(self.inner.running.get() + 1);
-            if key.job == Job::Frames {
-                self.inner.running_frames.set(self.inner.running_frames.get() + 1);
-            }
+            let generation = self.inner.slots.borrow_mut().acquire(key.job == Job::Frames, Instant::now());
             let cancel = Arc::new(AtomicBool::new(false));
             self.inner.cancels.borrow_mut().insert(key.clone(), cancel.clone());
+            let guard = JobSlotGuard { thumbnails: self.clone(), generation };
             self.watch_running();
-            glib::spawn_future_local(run(self.clone(), key, cancel));
+            glib::spawn_future_local(run(self.clone(), key, cancel, guard));
         }
     }
 
@@ -1086,7 +1182,7 @@ impl Thumbnails {
     /// more, because its item has scrolled away, is dropped without being made. Frame jobs take at most
     /// `MAX_FRAME_JOBS` of the slots, so the stills of items on screen are not held up behind them.
     fn next_wanted(&self) -> Option<Key> {
-        let frames_full = self.inner.running_frames.get() >= MAX_FRAME_JOBS;
+        let frames_full = self.live_frames() >= MAX_FRAME_JOBS;
         let mut skipped_frames = Vec::new();
         let found = loop {
             let Some((key, stamp)) = self.pop_newest() else { break None };
@@ -1118,12 +1214,9 @@ impl Thumbnails {
 
     /// Hands what was made to the requests that still want it. A job that could not be made is remembered, so
     /// it is not tried again, and its requests are told there is nothing.
-    fn finish(&self, key: Key, made: Option<Vec<Pixels>>, stopped: bool) {
-        self.inner.running.set(self.inner.running.get() - 1);
+    fn finish(&self, generation: u64, key: Key, made: Option<Vec<Pixels>>, stopped: bool) {
+        self.release_slot(generation);
         self.inner.cancels.borrow_mut().remove(&key);
-        if key.job == Job::Frames {
-            self.inner.running_frames.set(self.inner.running_frames.get() - 1);
-        }
         if stopped {
             // A job that was stopped made nothing, which is no failure. If something still wants it, it waits its turn again.
             // Asked with no borrow held, so a `wanted` that asks for a thumbnail again cannot panic on it.
@@ -1381,7 +1474,8 @@ fn comment_jpeg(mut data: Vec<u8>, payload: &[u8]) -> Vec<u8> {
 
 /// Makes one job on a worker thread, then shows it on the main loop. `cancel` stops it: a program it runs is killed, and
 /// what was made, if anything, is let go.
-async fn run(thumbnails: Thumbnails, key: Key, cancel: Arc<AtomicBool>) {
+async fn run(thumbnails: Thumbnails, key: Key, cancel: Arc<AtomicBool>, guard: JobSlotGuard) {
+    let generation = guard.generation;
     let root = thumbnails.inner.disk_cache.get().then(|| thumbnails.inner.root.clone());
     let work = key.clone();
     let flag = cancel.clone();
@@ -1394,7 +1488,9 @@ async fn run(thumbnails: Thumbnails, key: Key, cancel: Arc<AtomicBool>) {
         None => None,
     };
     let stopped = cancel.load(Ordering::Relaxed);
-    thumbnails.finish(key, if stopped { None } else { made }, stopped);
+    thumbnails.finish(generation, key, if stopped { None } else { made }, stopped);
+    // The slot was freed by `finish` (or by the deadline); the guard's own freeing is then a no-op.
+    drop(guard);
 }
 
 thread_local! {
@@ -1447,11 +1543,19 @@ fn largest_on_disk(root: &Path, location: &Location, mtime: i64, above: i32, fra
 /// less, or whose thumbnails are not kept on the disk. Thumbnails are stored as JPEGs and given back as PNG, as they
 /// always have been.
 pub fn cached_still_png(location: &Location, max_size: i32) -> Option<(i32, Vec<u8>)> {
+    let crop_video = crate::settings::app_settings().boolean("thumbnails.crop-video");
+    cached_still_png_with(location, max_size, stamp(location), crop_video)
+}
+
+/// As `cached_still_png`, with the file's stamp and whether video stills follow the crop taken as given
+/// instead of read here. Reading them needs the main thread (the settings and the file store are per-thread
+/// there), so a caller on a worker thread snapshots them first and asks with the snapshot.
+pub fn cached_still_png_with(location: &Location, max_size: i32, stamp: i64, crop_video: bool) -> Option<(i32, Vec<u8>)> {
     let uri = thumbnail_uri(location)?;
     let digest = string_hash(uri.as_str());
-    let stamp = stamp(location).to_string();
+    let stamp = stamp.to_string();
     let frame = frame_tag(chosen_frame(location));
-    let crop = crop_tag(chosen_crop(location, crate::settings::app_settings().boolean("thumbnails.crop-video")));
+    let crop = crop_tag(chosen_crop(location, crop_video));
     let root = glib::user_cache_dir().join("rsimgv");
     let found: Vec<(i32, Vec<u8>)> = SIZES
         .iter()
@@ -2326,6 +2430,34 @@ mod tests {
     }
 
     #[test]
+    fn a_job_slot_is_freed_once_by_its_generation_and_stalled_slots_are_reaped() {
+        let start = Instant::now();
+        let mut slots = JobSlots::default();
+        let still = slots.acquire(false, start);
+        let frames = slots.acquire(true, start);
+        assert_eq!((slots.len(), slots.frames_len()), (2, 1));
+
+        // Freeing the same generation twice frees once, frame marking included.
+        assert!(slots.release(frames));
+        assert!(!slots.release(frames));
+        assert_eq!((slots.len(), slots.frames_len()), (1, 0));
+
+        // A slot held to the deadline is given up, and a later freeing of it is a no-op.
+        assert_eq!(slots.reap(start + JOB_DEADLINE, JOB_DEADLINE), 1);
+        assert_eq!(slots.len(), 0);
+        assert!(!slots.release(still));
+    }
+
+    #[test]
+    fn dropping_the_slot_guard_frees_the_slot_it_holds() {
+        let thumbnails = Thumbnails::with_root(PathBuf::new());
+        let generation = thumbnails.inner.slots.borrow_mut().acquire(false, Instant::now());
+        assert_eq!(thumbnails.live_running(), 1);
+        drop(JobSlotGuard { thumbnails: thumbnails.clone(), generation });
+        assert_eq!(thumbnails.live_running(), 0);
+    }
+
+    #[test]
     fn no_more_jobs_run_than_the_thread_count() {
         let (root, dir) = folder("thread-count");
         let context = glib::MainContext::new();
@@ -2340,12 +2472,12 @@ mod tests {
                         || true,
                         |_| {},
                     );
-                    assert_eq!(thumbnails.inner.running.get(), 1);
+                    assert_eq!(thumbnails.live_running(), 1);
                 }
                 let deadline = Instant::now() + Duration::from_secs(5);
                 while !thumbnails.inner.waiters.borrow().is_empty() {
                     assert!(Instant::now() < deadline, "the jobs finish");
-                    assert!(thumbnails.inner.running.get() <= 1);
+                    assert!(thumbnails.live_running() <= 1);
                     context.iteration(false);
                 }
             })

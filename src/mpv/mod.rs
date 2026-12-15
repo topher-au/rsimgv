@@ -255,6 +255,27 @@ pub fn parse_config(text: &str) -> BTreeMap<String, String> {
     options
 }
 
+/// The most bytes of one reply line from the player `set_properties` will read. mpv's replies here are a
+/// few dozen bytes of JSON; this bound only stops a wedged or replaced socket at that path from filling
+/// memory with a line that never ends, over the two seconds each read already waits.
+const MAX_REPLY_BYTES: u64 = 1024 * 1024;
+
+/// One line (without its end required) of at most `MAX_REPLY_BYTES` from the player's socket: the line, or
+/// an error where the socket closed or the line runs past the bound with no end in sight.
+fn read_reply_line<R: BufRead>(replies: &mut R) -> Result<String, String> {
+    use std::io::Read as _;
+
+    let mut line = String::new();
+    let read = replies.by_ref().take(MAX_REPLY_BYTES).read_line(&mut line).map_err(|err| err.to_string())?;
+    if read == 0 {
+        return Err("mpv closed the socket".to_owned());
+    }
+    if line.len() as u64 >= MAX_REPLY_BYTES && !line.ends_with('\n') {
+        return Err("mpv's reply is too large".to_owned());
+    }
+    Ok(line)
+}
+
 /// Sets each option on the running player through its JSON IPC socket, with mpv's `set_property` command. Fails
 /// if there is no player to set them on, or if mpv does not accept one of them.
 pub fn set_properties(changes: &[(String, String)]) -> Result<(), String> {
@@ -266,10 +287,7 @@ pub fn set_properties(changes: &[(String, String)]) -> Result<(), String> {
         writeln!(socket, "{request}").map_err(|err| err.to_string())?;
         // Replies come one per line; anything else on the socket is skipped.
         loop {
-            let mut line = String::new();
-            if replies.read_line(&mut line).map_err(|err| err.to_string())? == 0 {
-                return Err("mpv closed the socket".to_owned());
-            }
+            let line = read_reply_line(&mut replies)?;
             let Ok(reply) = serde_json::from_str::<serde_json::Value>(&line) else { continue };
             let Some(error) = reply.get("error").and_then(serde_json::Value::as_str) else { continue };
             if error != "success" {
@@ -1222,6 +1240,20 @@ mod tests {
             callback();
         }
         assert_eq!(calls.get(), 1);
+    }
+
+    #[test]
+    fn a_reply_line_past_the_bound_is_refused_and_a_closed_socket_is_an_error() {
+        use std::io::Cursor;
+
+        let mut reader = Cursor::new(b"{\"error\":\"success\"}\n".to_vec());
+        assert_eq!(read_reply_line(&mut reader).unwrap(), "{\"error\":\"success\"}\n");
+        // Nothing more on the socket: the player has gone.
+        assert_eq!(read_reply_line(&mut reader), Err("mpv closed the socket".to_owned()));
+
+        // A line with no end inside the bound is refused rather than read without limit.
+        let mut reader = Cursor::new(vec![b'x'; MAX_REPLY_BYTES as usize + 1]);
+        assert_eq!(read_reply_line(&mut reader), Err("mpv's reply is too large".to_owned()));
     }
 
     #[test]

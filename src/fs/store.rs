@@ -680,15 +680,66 @@ async fn read(store: FileStore, dir: Location, cancel: gio::Cancellable) {
     }
 }
 
+/// How many batches of a listing may be in flight between the worker listing a folder and the store taking
+/// them in. Bounded, so a folder of tens of thousands whose reader has gone cannot pile every batch up in
+/// memory behind a consumer that has stopped taking them: the worker waits for room instead.
+const LISTING_CHANNEL_CAP: usize = 8;
+
+/// Waits for `future` on this thread, parking until it is woken. For a blocking worker that must hand work to
+/// an async consumer: the send it waits on is woken when the consumer takes a batch or drops the receiver, and
+/// the short park timeout is only a backstop that re-polls.
+#[cfg(test)]
+fn block_on<F: std::future::Future>(future: F) -> F::Output {
+    struct ThreadWaker(std::thread::Thread);
+
+    impl std::task::Wake for ThreadWaker {
+        fn wake(self: std::sync::Arc<Self>) {
+            self.0.unpark();
+        }
+    }
+
+    let waker = std::task::Waker::from(std::sync::Arc::new(ThreadWaker(std::thread::current())));
+    let mut context = std::task::Context::from_waker(&waker);
+    let mut future = Box::pin(future);
+    loop {
+        match future.as_mut().poll(&mut context) {
+            std::task::Poll::Ready(done) => return done,
+            std::task::Poll::Pending => std::thread::park_timeout(std::time::Duration::from_millis(10)),
+        }
+    }
+}
+
+/// Sends `batch` on a bounded listing channel from the listing worker thread, waiting for room. A receiver
+/// that has gone (a cancelled read) leaves the batch unsent rather than blocking the worker for good.
+fn send_bounded<T>(sender: &mut futures_channel::mpsc::Sender<T>, batch: T) {
+    let mut pending = batch;
+    loop {
+        match sender.try_send(pending) {
+            Ok(()) => return,
+            Err(err) if err.is_disconnected() => return,
+            Err(err) => {
+                pending = err.into_inner();
+                if sender.is_closed() {
+                    return;
+                }
+                std::thread::park_timeout(std::time::Duration::from_millis(1));
+            }
+        }
+    }
+}
+
 /// Lists `dir` on a worker thread, and gives each batch to the store as it arrives. A cancelled read stops in the
 /// middle of the listing, not after it.
 async fn read_batches(store: &FileStore, dir: &Location, cancel: &gio::Cancellable) -> Result<(), VfsError> {
-    let (sender, mut batches) = futures_channel::mpsc::unbounded();
+    let (mut sender, mut batches) = futures_channel::mpsc::channel(LISTING_CHANNEL_CAP);
     let listing = {
         let cancel = cancel.clone();
         vfs::run(dir, move |provider, dir| {
             provider.list(dir, &cancel, &mut |batch| {
-                let _ = sender.unbounded_send(batch);
+                // Backpressure: wait until the store takes this batch in, rather than queueing it without
+                // bound. When the taking side has gone (a cancelled read), the send fails at once and the
+                // batch is dropped, so the worker is never left blocked on a receiver nobody will read from.
+                send_bounded(&mut sender, batch);
             })
         })
     };
@@ -766,6 +817,32 @@ mod tests {
                 std::thread::sleep(std::time::Duration::from_millis(1));
             }
         }
+    }
+
+    #[test]
+    fn a_blocked_send_completes_once_the_receiver_takes_the_batches() {
+        // The worker side of a listing: sends wait for room in the bounded channel, and all of them land,
+        // in order, once the receiving side starts taking. The receiver is dropped at the end, which is also
+        // what unblocks a worker whose reader has gone.
+        use futures_channel::mpsc;
+
+        let (mut sender, mut batches) = mpsc::channel(1);
+        let sending = std::thread::spawn(move || {
+            for batch in [vec![1], vec![2, 3], vec![4]] {
+                send_bounded(&mut sender, batch);
+            }
+            sender
+        });
+        let mut received = Vec::new();
+        while let Some(batch) = block_on(batches.recv()) {
+            received.extend(batch);
+            if received.len() >= 4 {
+                break;
+            }
+        }
+        drop(batches);
+        let _ = sending.join().unwrap();
+        assert_eq!(received, vec![1, 2, 3, 4]);
     }
 
     #[test]

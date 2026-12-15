@@ -141,7 +141,7 @@ use crate::storage::favourites::{is_favourite, Favourites};
 use crate::storage::file_settings::FileSettings;
 use crate::storage::watch_history::WatchHistory;
 use crate::services::image_encode::{self, Options};
-use crate::services::ipc::Error;
+use crate::services::ipc::{Call as IpcCall, Error};
 use crate::keybindings::actions::{
     all, find, renamed_from, target_info, value_info, Scope, DEFAULT_NOTIFICATION_SECONDS, NOTIFICATION_LEVELS,
 };
@@ -792,6 +792,397 @@ pub fn handle(window: &Window, method: &str, params: &Value) -> Result<Value, Er
     }
 }
 
+/// What a `files.list` asked for, taken on the GTK thread before the listing runs on a worker: the selected
+/// tab's items as they stand, or a folder to list from disk.
+enum ListPreparation {
+    Files(Vec<(String, Location)>),
+    Folder(Location),
+}
+
+/// What a `files.search` asked for, validated on the GTK thread before the walk runs on a worker.
+struct SearchPreparation {
+    root: Location,
+    tokens: Vec<query::Token>,
+    recursive: bool,
+    limit: usize,
+}
+
+/// One file of a `metadata.get`, as a worker read it: the facts the media lookup on the GTK thread needs.
+struct MetadataSnapshot {
+    path: String,
+    file: Location,
+    facts: Option<(bool, u64, Option<f64>)>,
+    mime: Option<String>,
+    favourite: bool,
+}
+
+/// Carries out one IPC `call` from the transports, here on the GTK thread this is called from. The read-heavy
+/// methods — `files.list`, `files.search`, `files.state`, `metadata.get`, `thumbnails.get`, `upscaled.path`,
+/// `history.get` — are prepared here (parameters validated, providers loaded, what only the window knows
+/// snapshot) and computed on a worker thread by `spawn_reply` and its siblings; everything else runs here
+/// through `handle`, as it does for a plugin's `host.call`. The call is answered exactly once, by whichever
+/// thread finishes it: a transport that timed out meanwhile has dropped its receiver, so a late answer goes
+/// nowhere, and a call found cancelled before its work starts is dropped without running at all — the
+/// deadline the transport stamps is the `cancelled` flag on the call, checked here and again in the worker.
+pub fn dispatch(window: Window, call: IpcCall) {
+    if call.is_cancelled() {
+        return;
+    }
+    let method = call.method.clone();
+    match method.as_str() {
+        "files.list" => {
+            let prepared = (|| {
+                match call.params.get("path") {
+                    None | Some(Value::Null) => {
+                        let id = tab_param(&window, &json!({"tab": "current"}))?;
+                        let listed = window.tab_files(id).ok_or_else(|| no_tab(id))?;
+                        Ok(ListPreparation::Files(listed.into_iter().map(|file| (file.name, file.path)).collect()))
+                    }
+                    Some(_) => Ok(ListPreparation::Folder(location_param(&call.params, "path")?)),
+                }
+            })();
+            match prepared {
+                Err(err) => call.respond(Err(err)),
+                Ok(prepared) => spawn_reply(call, move || {
+                    let files = match prepared {
+                        ListPreparation::Files(files) => files,
+                        ListPreparation::Folder(folder) => folder_entries_blocking(&folder)?,
+                    };
+                    let mut map = serde_json::Map::new();
+                    for (name, path) in files {
+                        map.insert(name, file_info_blocking(&path));
+                    }
+                    Ok(json!({"files": map}))
+                }),
+            }
+        }
+        "files.search" => {
+            let prepared = (|| {
+                let text = text_param(&call.params, "query")?;
+                let tokens = query::parse(text);
+                if tokens.is_empty() {
+                    return Err(Error::new("invalid_params", "the parameter query must not be empty"));
+                }
+                let recursive = optional_bool(&call.params, "recursive")?.unwrap_or(false);
+                let limit = match call.params.get("limit").filter(|limit| !limit.is_null()) {
+                    None => SEARCH_DEFAULT_LIMIT,
+                    Some(limit) => limit
+                        .as_u64()
+                        .filter(|limit| (1..=SEARCH_MAX_LIMIT as u64).contains(limit))
+                        .ok_or_else(|| {
+                            Error::new("invalid_params", format!("the parameter limit must be a whole number from 1 to {SEARCH_MAX_LIMIT}"))
+                        })? as usize,
+                };
+                let root = match optional_text(&call.params, "path")? {
+                    Some(path) => location(path),
+                    None => window.current_path().ok_or_else(|| Error::new("no_folder", "no folder is shown"))?,
+                };
+                if !file_facts(&root).is_some_and(|(is_dir, _, _)| is_dir) {
+                    return Err(Error::new("not_a_folder", format!("{} is not a folder", root.display())));
+                }
+                Ok(SearchPreparation { root, tokens, recursive, limit })
+            })();
+            match prepared {
+                Err(err) => call.respond(Err(err)),
+                Ok(prepared) => {
+                    // The walk runs on a worker; matching the walked items against the query runs here,
+                    // where the media metadata is, then the matched items' facts on a worker again.
+                    glib::spawn_future_local(async move {
+                        if call.is_cancelled() {
+                            return;
+                        }
+                        let SearchPreparation { root, tokens, recursive, limit } = prepared;
+                        let walked = gio::spawn_blocking(move || walk_search(root.clone(), recursive)).await.ok();
+                        let Some((root, scanned, truncated)) = walked else {
+                            call.respond(Err(worker_failed()));
+                            return;
+                        };
+                        let needs_metadata = tokens.iter().any(query::Token::needs_metadata);
+                        let media_info = MediaInfo::shared();
+                        let mut pending = 0usize;
+                        let mut matches: Vec<Location> = Vec::new();
+                        for entry in &scanned {
+                            let mut facts = Facts {
+                                name: entry.name.clone(),
+                                content_type: entry.mime.clone(),
+                                size: if entry.is_dir { 0 } else { entry.size },
+                                modified: entry.modified,
+                                ..Facts::default()
+                            };
+                            let picture_or_video = entry.mime.starts_with("image/") || entry.mime.starts_with("video/");
+                            if needs_metadata && !entry.is_dir && picture_or_video {
+                                match media_info.get(&entry.path, entry.modified, entry.size) {
+                                    Some(read) => {
+                                        facts.width = read.width;
+                                        facts.height = read.height;
+                                        facts.fps = read.frame_rate;
+                                        facts.duration = read.duration;
+                                    }
+                                    None => {
+                                        media_info.request(&entry.path, entry.modified, entry.size, || true, || {});
+                                        pending += 1;
+                                    }
+                                }
+                            }
+                            if query::matches_all(&tokens, &facts) {
+                                matches.push(entry.path.clone());
+                            }
+                        }
+                        matches.sort();
+                        let total = matches.len();
+                        let limited: Vec<Location> = matches.into_iter().take(limit).collect();
+                        let files = gio::spawn_blocking(move || {
+                            limited
+                                .iter()
+                                .map(|path| {
+                                    let mut info = file_info_blocking(path);
+                                    info["name"] = json!(path.file_name().map(|name| name.to_string_lossy().into_owned()));
+                                    info
+                                })
+                                .collect::<Vec<Value>>()
+                        })
+                        .await
+                        .ok();
+                        let Some(files) = files else {
+                            call.respond(Err(worker_failed()));
+                            return;
+                        };
+                        call.respond(Ok(json!({
+                            "path": root.to_stored(),
+                            "total": total,
+                            "files": files,
+                            "truncated": truncated,
+                            "metadata_pending": pending,
+                        })));
+                    });
+                }
+            }
+        }
+        "files.state" | "files.state.get" => {
+            let prepared = text_param(&call.params, "path").map(|path| (path.to_owned(), location(path)));
+            match prepared {
+                Err(err) => call.respond(Err(err)),
+                Ok((path, file)) => spawn_reply(call, move || {
+                    let state = file_state_at(&path, &file)?;
+                    Ok(state_json(&path, &state))
+                }),
+            }
+        }
+        "metadata.get" => {
+            let prepared = path_list_param(&call.params).map(|paths| paths.iter().map(|path| (*path).to_owned()).collect::<Vec<String>>());
+            match prepared {
+                Err(err) => call.respond(Err(err)),
+                Ok(paths) => {
+                    // Providers are loaded and the facts read on a worker; the media metadata, which only
+                    // the GTK thread's `MediaInfo` holds, is looked up here between them.
+                    let files: Vec<Location> = paths.iter().map(|path| location(path)).collect();
+                    glib::spawn_future_local(async move {
+                        if call.is_cancelled() {
+                            return;
+                        }
+                        let snapshots = gio::spawn_blocking(move || {
+                            paths
+                                .into_iter()
+                                .zip(files)
+                                .map(|(path, file)| MetadataSnapshot {
+                                    facts: file_facts_blocking(&file),
+                                    mime: mime_type(&file),
+                                    favourite: is_favourite(&file),
+                                    path,
+                                    file,
+                                })
+                                .collect::<Vec<MetadataSnapshot>>()
+                        })
+                        .await
+                        .ok();
+                        let Some(snapshots) = snapshots else {
+                            call.respond(Err(worker_failed()));
+                            return;
+                        };
+                        let media_info = MediaInfo::shared();
+                        let metadata: Vec<Value> = snapshots
+                            .iter()
+                            .map(|snap| match snap.facts {
+                                None => json!({"path": snap.path, "error": "no_such_file"}),
+                                Some((is_dir, size, modified)) => {
+                                    let picture_or_video = !is_dir
+                                        && snap
+                                            .mime
+                                            .as_deref()
+                                            .is_some_and(|mime| mime.starts_with("image/") || mime.starts_with("video/"));
+                                    let (media, media_pending) = if picture_or_video {
+                                        let mtime = modified.map_or(0, |seconds| seconds as i64);
+                                        match media_info.get(&snap.file, mtime, size) {
+                                            Some(read) => (Some(read), false),
+                                            None => {
+                                                media_info.request(&snap.file, mtime, size, || true, || {});
+                                                (None, true)
+                                            }
+                                        }
+                                    } else {
+                                        (None, false)
+                                    };
+                                    metadata_json(&snap.path, &snap.file, is_dir, size, modified, snap.mime.clone(), snap.favourite, media, media_pending)
+                                }
+                            })
+                            .collect();
+                        call.respond(Ok(json!({"metadata": metadata})));
+                    });
+                }
+            }
+        }
+        "thumbnails.get" => {
+            let prepared = (|| {
+                let size = match call.params.get("max_size").filter(|size| !size.is_null()) {
+                    None => 256,
+                    Some(size) => size
+                        .as_i64()
+                        .filter(|size| (1..=2048).contains(size))
+                        .ok_or_else(|| Error::new("invalid_params", "the parameter max_size must be a whole number from 1 to 2048"))?,
+                };
+                let options = Options::from_params(&json!({
+                    "format": call.params.get("format"),
+                    "quality": call.params.get("quality"),
+                }))?;
+                let paths = path_list_param(&call.params)?.iter().map(|path| (*path).to_owned()).collect::<Vec<String>>();
+                // The stamp and the crop setting are main-thread state (see `cached_still_png_with`): taken
+                // here, per file, so the worker only reads and encodes.
+                let crop_video = app_settings().boolean("thumbnails.crop-video");
+                let snapshots = paths
+                    .iter()
+                    .map(|path| {
+                        let file = location(path);
+                        (path.clone(), thumbnail::stamp(&file), file)
+                    })
+                    .collect::<Vec<(String, i64, Location)>>();
+                Ok((size as i32, options, crop_video, snapshots))
+            })();
+            match prepared {
+                Err(err) => call.respond(Err(err)),
+                Ok((size, options, crop_video, snapshots)) => spawn_reply(call, move || {
+                    let thumbnails = snapshots
+                        .into_iter()
+                        .map(|(path, stamp, file)| match thumbnail::cached_still_png_with(&file, size, stamp, crop_video) {
+                            Some((pixels, png)) => {
+                                let picture = image_encode::transcode(&png, &options)?;
+                                Ok(json!({
+                                    "path": path,
+                                    "size": pixels,
+                                    "format": picture.format.name(),
+                                    "mime_type": picture.format.mime_type(),
+                                    "width": picture.width,
+                                    "height": picture.height,
+                                    "data": glib::base64_encode(&picture.bytes).as_str(),
+                                }))
+                            }
+                            None => Ok(json!({"path": path, "data": null})),
+                        })
+                        .collect::<Result<Vec<Value>, Error>>()?;
+                    Ok(json!({"thumbnails": thumbnails}))
+                }),
+            }
+        }
+        "upscaled.path" => {
+            let prepared = match optional_text(&call.params, "path") {
+                Ok(Some(path)) => Ok(location(path)),
+                Ok(None) => window
+                    .viewer_item()
+                    .map(|item| item.path)
+                    .ok_or_else(|| Error::new("no_media", "the viewer is not open")),
+                Err(err) => Err(err),
+            };
+            match prepared {
+                Err(err) => call.respond(Err(err)),
+                Ok(original) => spawn_reply(call, move || {
+                    let copy = crate::storage::upscaled::path_for(&original)
+                        .map_err(|err| Error::new("unreadable", format!("cannot read {}: {err}", original.display())))?;
+                    Ok(json!({"path": copy.to_string_lossy(), "exists": copy.is_file()}))
+                }),
+            }
+        }
+        "history.get" => {
+            let prepared = text_param(&call.params, "path").map(|path| (path.to_owned(), location(path)));
+            match prepared {
+                Err(err) => call.respond(Err(err)),
+                Ok((path, file)) => spawn_reply(call, move || {
+                    let hash = history_hash_at(&path, &file)?;
+                    Ok(history_value(&path, &hash))
+                }),
+            }
+        }
+        _ => {
+            let answer = handle(&window, &call.method, &call.params);
+            call.respond(answer);
+        }
+    }
+}
+
+/// Runs `work` on a worker thread and answers `call` with what it gives, from the main loop. A call the
+/// transport has meanwhile given up on is dropped without running: running it now would land its (read-only)
+/// work long after the caller was told it timed out.
+fn spawn_reply<F>(call: IpcCall, work: F)
+where
+    F: FnOnce() -> Result<Value, Error> + Send + 'static,
+{
+    glib::spawn_future_local(async move {
+        if call.is_cancelled() {
+            return;
+        }
+        let answer = match gio::spawn_blocking(work).await {
+            Ok(answer) => answer,
+            Err(_) => Err(worker_failed()),
+        };
+        call.respond(answer);
+    });
+}
+
+/// The error a call whose worker failed to finish is answered with.
+fn worker_failed() -> Error {
+    Error::new("file_error", "the request failed on a worker thread")
+}
+
+/// One item of a `files.search` walk, as the worker found it, before the query is matched against it.
+struct Scanned {
+    name: String,
+    path: Location,
+    is_dir: bool,
+    size: u64,
+    modified: i64,
+    mime: String,
+}
+
+/// Walks `root` as `files.search` does — hidden items left out, subfolders where `recursive`, stopping after
+/// `SEARCH_SCAN_LIMIT` items — on the calling (worker) thread, giving back every item found and whether the
+/// walk was cut short.
+fn walk_search(root: Location, recursive: bool) -> (Location, Vec<Scanned>, bool) {
+    let mut scanned = Vec::new();
+    let mut counted = 0usize;
+    let mut truncated = false;
+    let mut folders = vec![root.clone()];
+    'walk: while let Some(folder) = folders.pop() {
+        let Ok(files) = listing_blocking(&folder) else { continue };
+        for file in files {
+            let name = file.name.to_string_lossy().into_owned();
+            if name.starts_with('.') {
+                continue;
+            }
+            counted += 1;
+            if counted > SEARCH_SCAN_LIMIT {
+                truncated = true;
+                break 'walk;
+            }
+            let path = folder.join(&file.name);
+            let is_dir = file.is_dir();
+            if is_dir && recursive {
+                folders.push(path.clone());
+            }
+            let mime = mime_type(&path).unwrap_or_default();
+            scanned.push(Scanned { name, path, is_dir, size: file.size, modified: file.modified.unwrap_or_default(), mime });
+        }
+    }
+    (root, scanned, truncated)
+}
+
 /// The MIME type of a file, guessed from its name.
 fn mime_type(location: &Location) -> Option<String> {
     let name = location.name();
@@ -818,31 +1209,50 @@ fn file_metadata(path: &str) -> Value {
         return json!({"path": path, "error": "no_such_file"});
     };
     let mime = mime_type(&file);
-    let mut info = json!({
+    let favourite = is_favourite(&file);
+    let picture_or_video = mime.as_deref().is_some_and(|mime| mime.starts_with("image/") || mime.starts_with("video/"));
+    let (media, media_pending) = if !is_dir && picture_or_video {
+        // The playlist keys its metadata by the modification time in whole seconds, and the size.
+        let mtime = modified.map_or(0, |seconds| seconds as i64);
+        let media_info = MediaInfo::shared();
+        match media_info.get(&file, mtime, size) {
+            Some(read) => (Some(read), false),
+            None => {
+                media_info.request(&file, mtime, size, || true, || {});
+                (None, true)
+            }
+        }
+    } else {
+        (None, false)
+    };
+    metadata_json(path, &file, is_dir, size, modified, mime, favourite, media, media_pending)
+}
+
+/// `file_metadata`'s answer from the facts a caller has already read, the media it already looked up (or
+/// queued and is still waiting for), and whether the file is a favourite.
+#[allow(clippy::too_many_arguments)]
+fn metadata_json(
+    path: &str,
+    file: &Location,
+    is_dir: bool,
+    size: u64,
+    modified: Option<f64>,
+    mime: Option<String>,
+    favourite: bool,
+    media: Option<MediaMetadata>,
+    media_pending: bool,
+) -> Value {
+    json!({
         "path": path,
         "name": file.file_name().map(|name| name.to_string_lossy().into_owned()),
         "is_dir": is_dir,
         "size": (!is_dir).then_some(size),
         "modified": modified,
         "mime_type": mime,
-        "media": null,
-        "media_pending": false,
-        "favourite": is_favourite(&file),
-    });
-    let picture_or_video = mime.as_deref().is_some_and(|mime| mime.starts_with("image/") || mime.starts_with("video/"));
-    if !is_dir && picture_or_video {
-        // The playlist keys its metadata by the modification time in whole seconds, and the size.
-        let mtime = modified.map_or(0, |seconds| seconds as i64);
-        let media_info = MediaInfo::shared();
-        match media_info.get(&file, mtime, size) {
-            Some(read) => info["media"] = media_json(&read),
-            None => {
-                media_info.request(&file, mtime, size, || true, || {});
-                info["media_pending"] = json!(true);
-            }
-        }
-    }
-    info
+        "media": media.as_ref().map(media_json),
+        "media_pending": media_pending,
+        "favourite": favourite,
+    })
 }
 
 fn media_json(media: &MediaMetadata) -> Value {
@@ -871,8 +1281,12 @@ pub fn history_json(path: &str) -> Result<Value, Error> {
 
 /// The content hash that keys the history of the file at `path`.
 fn history_hash(path: &str) -> Result<String, Error> {
-    crate::storage::file_settings::content_hash(&location(path))
-        .map_err(|err| Error::new("file_error", format!("could not read {path}: {err}")))
+    history_hash_at(path, &location(path))
+}
+
+/// As `history_hash`, for a location already made ready on the GTK thread, so the hashing can run on a worker.
+fn history_hash_at(path: &str, file: &Location) -> Result<String, Error> {
+    crate::storage::file_settings::content_hash(file).map_err(|err| Error::new("file_error", format!("could not read {path}: {err}")))
 }
 
 /// The history of the file with content hash `hash`, which is at `path`.
@@ -1000,8 +1414,13 @@ fn set_history(path: &str, params: &Value) -> Result<(), Error> {
 }
 
 fn file_state(path: &str) -> Result<FileSettings, Error> {
-    FileSettings::for_file(&location(path))
-        .map_err(|err| Error::new("file_error", format!("could not read the state of {path}: {err}")))
+    file_state_at(path, &location(path))
+}
+
+/// As `file_state`, for a location already made ready on the GTK thread, so the hashing and reading can run
+/// on a worker.
+fn file_state_at(path: &str, file: &Location) -> Result<FileSettings, Error> {
+    FileSettings::for_file(file).map_err(|err| Error::new("file_error", format!("could not read the state of {path}: {err}")))
 }
 
 /// What the IPC says about a file's state.
@@ -1297,6 +1716,46 @@ fn folder_entries(folder: &Location) -> Result<Vec<(String, Location)>, Error> {
     Ok(entries)
 }
 
+/// `listing`, for a worker thread: the provider is taken as registered (the GTK thread made it ready), since
+/// loading one needs the main thread's loader, which a worker does not have.
+fn listing_blocking(folder: &Location) -> Result<Vec<Metadata>, vfs::VfsError> {
+    let provider = vfs::blocking::provider_for(folder)?;
+    let mut files = Vec::new();
+    provider.list(folder, &vfs::Cancel::new(), &mut |batch| files.extend(batch))?;
+    Ok(files)
+}
+
+/// `folder_entries`, for a worker thread, with the same error `files.list` gives for a folder it cannot list.
+fn folder_entries_blocking(folder: &Location) -> Result<Vec<(String, Location)>, Error> {
+    let files =
+        listing_blocking(folder).map_err(|err| Error::new("not_a_folder", format!("cannot list {}: {err}", folder.display())))?;
+    let mut entries: Vec<(String, Location)> =
+        files.into_iter().map(|file| (file.name.to_string_lossy().into_owned(), folder.join(file.name))).collect();
+    entries.sort();
+    Ok(entries)
+}
+
+/// `file_facts`, for a worker thread: local files are statted as there; others go through the registered
+/// provider directly (see `listing_blocking`).
+fn file_facts_blocking(location: &Location) -> Option<(bool, u64, Option<f64>)> {
+    if let Some(path) = location.as_local_path() {
+        let metadata = std::fs::metadata(path).ok()?;
+        let modified = metadata.modified().ok().and_then(|time| time.duration_since(UNIX_EPOCH).ok());
+        return Some((metadata.is_dir(), metadata.len(), modified.map(|since| since.as_secs_f64())));
+    }
+    let file = vfs::blocking::stat(location).ok()?;
+    Some((file.is_dir(), file.size, file.modified.map(|seconds| seconds as f64)))
+}
+
+/// `file_info`, for a worker thread.
+fn file_info_blocking(location: &Location) -> Value {
+    let facts = file_facts_blocking(location);
+    let is_dir = facts.is_some_and(|(is_dir, _, _)| is_dir);
+    let size = facts.filter(|(is_dir, _, _)| !is_dir).map(|(_, size, _)| size);
+    let modified = facts.and_then(|(_, _, modified)| modified);
+    json!({"path": location.to_stored(), "is_dir": is_dir, "size": size, "modified": modified})
+}
+
 /// Whether a file is a folder, its size, and when it was last modified, in seconds since the Unix epoch.
 fn file_facts(location: &Location) -> Option<(bool, u64, Option<f64>)> {
     if let Some(path) = location.as_local_path() {
@@ -1318,7 +1777,7 @@ fn file_info(location: &Location) -> Value {
     json!({"path": location.to_stored(), "is_dir": is_dir, "size": size, "modified": modified})
 }
 
-/// The most items a search looks at, because it runs on the window's thread.
+/// The most items a search looks at, so one request cannot walk a whole tree without bound.
 const SEARCH_SCAN_LIMIT: usize = 20_000;
 const SEARCH_DEFAULT_LIMIT: usize = 100;
 const SEARCH_MAX_LIMIT: usize = 1000;
@@ -1471,5 +1930,63 @@ mod tests {
         let write = parse_history_write(&json!({"rating": 80})).unwrap();
         assert_eq!(write.rating, Some(Some(80)));
         assert_eq!((write.views, write.watched_seconds, write.plays.as_deref()), (None, None, None), "what was not given stays given-out");
+    }
+
+    #[test]
+    fn a_search_walk_skips_hidden_items_and_stays_in_its_folder_unless_recursive() {
+        let dir = std::env::temp_dir().join(format!("rsimgv-remote-walk-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        std::fs::write(dir.join("a.txt"), b"a").unwrap();
+        std::fs::write(dir.join(".hidden"), b"h").unwrap();
+        std::fs::write(dir.join("sub").join("b.txt"), b"b").unwrap();
+        let root = Location::local(&dir);
+
+        let (_, scanned, truncated) = walk_search(root.clone(), false);
+        let names: Vec<&str> = scanned.iter().map(|entry| entry.name.as_str()).collect();
+        assert!(!truncated);
+        assert!(names.contains(&"a.txt") && names.contains(&"sub"), "{names:?}");
+        assert!(!names.contains(&".hidden") && !names.contains(&"b.txt"), "{names:?}");
+
+        let (_, scanned, _) = walk_search(root, true);
+        assert!(scanned.iter().any(|entry| entry.name == "b.txt"), "recursive finds the subfolder's file");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn metadata_answers_from_read_facts_keep_their_shape() {
+        let file = Location::local("/somewhere/photo.jpg");
+        let media = MediaMetadata { width: Some(640), height: Some(480), ..MediaMetadata::default() };
+        let info = metadata_json("/somewhere/photo.jpg", &file, false, 123, Some(456.5), Some("image/jpeg".to_owned()), true, Some(media), false);
+        assert_eq!(info["path"], "/somewhere/photo.jpg");
+        assert_eq!(info["name"], "photo.jpg");
+        assert_eq!(info["size"], 123);
+        assert_eq!(info["modified"], 456.5);
+        assert_eq!(info["media"]["width"], 640);
+        assert_eq!(info["media_pending"], false);
+        assert_eq!(info["favourite"], true);
+
+        let pending = metadata_json("/somewhere/photo.jpg", &file, false, 123, None, None, false, None, true);
+        assert_eq!(pending["media"], Value::Null);
+        assert_eq!(pending["media_pending"], true);
+        assert_eq!(pending["mime_type"], Value::Null);
+    }
+
+    #[test]
+    fn a_local_files_facts_are_read_for_a_worker() {
+        let dir = std::env::temp_dir().join(format!("rsimgv-remote-facts-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("note.txt");
+        std::fs::write(&file, b"12345").unwrap();
+        let location = Location::local(&file);
+
+        let info = file_info_blocking(&location);
+        assert_eq!(info["is_dir"], false);
+        assert_eq!(info["size"], 5);
+        assert!(info["modified"].is_number());
+        assert_eq!(file_facts_blocking(&Location::local("/nonexistent/rsimgv-note.txt")), None);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

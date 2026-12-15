@@ -350,11 +350,12 @@ fn serve_ipc(app: &adw::Application, calls: mpsc::Receiver<ipc::Call>) {
                 eprintln!("rsimgv: dropping IPC call {} that timed out before it could run", call.method);
                 continue;
             }
-            let answer = match app.active_window().and_downcast::<ui::Window>() {
-                Some(window) => remote::handle(&window, &call.method, &call.params),
-                None => Err(ipc::Error::new("no_window", "no window is open")),
-            };
-            call.respond(answer);
+            // `dispatch` answers the call itself: at once, here, or from the worker thread a read-heavy
+            // method was handed to, so this loop never waits on one.
+            match app.active_window().and_downcast::<ui::Window>() {
+                Some(window) => remote::dispatch(window, call),
+                None => call.respond(Err(ipc::Error::new("no_window", "no window is open"))),
+            }
         }
         glib::ControlFlow::Continue
     });

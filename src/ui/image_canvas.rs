@@ -900,43 +900,56 @@ impl ImageCanvas {
         false
     }
 
-    /// The picture's pixels, read back from its texture the first time they are wanted.
-    fn source_picture(&self) -> Option<Arc<Picture>> {
-        let imp = self.imp();
-        if let Some(source) = imp.source.borrow().as_ref() {
-            return Some(source.clone());
-        }
-        let texture = imp.texture.borrow().clone()?;
-        let source = Arc::new(texture_picture(&texture));
-        imp.source.replace(Some(source.clone()));
-        Some(source)
-    }
-
     /// Resamples the part of the picture `request` asks for on a worker thread, then draws again with the result. If
-    /// OpenCV fails, the picture is drawn with GTK's own filters from then on.
+    /// OpenCV fails, the picture is drawn with GTK's own filters from then on. Reading the picture's pixels back
+    /// from its texture — the first time they are wanted — happens on that worker too, not here: the download is
+    /// the slow part, and doing it while drawing would hold up the frame. The download is kept for the next
+    /// request, unless a new picture has been set while it ran (the serial then no longer matches).
     fn start_resample(&self, request: Request) {
         let imp = self.imp();
-        let Some(source) = self.source_picture() else { return };
+        enum Source {
+            Downloaded(Arc<Picture>),
+            Texture(gdk::Texture),
+        }
+        let source = match imp.source.borrow().as_ref() {
+            Some(source) => Source::Downloaded(source.clone()),
+            None => match imp.texture.borrow().as_ref() {
+                Some(texture) => Source::Texture(texture.clone()),
+                None => return,
+            },
+        };
+        let serial = imp.serial.get();
         imp.resampling.set(true);
         let weak = self.downgrade();
         glib::spawn_future_local(async move {
             let (left, top, width, height) = request.area;
             let (out_width, out_height) = request.size;
             let made = gio::spawn_blocking(move || {
+                let source = match source {
+                    Source::Downloaded(source) => source,
+                    Source::Texture(texture) => Arc::new(texture_picture(&texture)),
+                };
                 let area = opencv::core::Rect::new(left, top, width, height);
-                resample::resample(&source, area, out_width, out_height, request.quality)
+                let made = resample::resample(&source, area, out_width, out_height, request.quality);
+                (source, made)
             })
             .await;
             let Some(canvas) = weak.upgrade() else { return };
             let imp = canvas.imp();
             imp.resampling.set(false);
             match made {
-                Ok(Ok(pixels)) => {
+                Ok((source, Ok(pixels))) => {
+                    if imp.serial.get() == serial && imp.source.borrow().is_none() {
+                        imp.source.replace(Some(source));
+                    }
                     let bytes = glib::Bytes::from_owned(pixels);
                     let texture = gdk::MemoryTexture::new(out_width, out_height, gdk::MemoryFormat::R8g8b8a8Premultiplied, &bytes, out_width as usize * 4);
                     imp.resampled.replace(Some(Resampled { request, texture: texture.upcast() }));
                 }
-                Ok(Err(err)) => {
+                Ok((source, Err(err))) => {
+                    if imp.serial.get() == serial && imp.source.borrow().is_none() {
+                        imp.source.replace(Some(source));
+                    }
                     eprintln!("rsimgv: could not resample the picture, drawing it without: {err}");
                     imp.resample_failed.set(true);
                 }

@@ -576,6 +576,11 @@ mod imp {
         pub(super) upscaled_shown: Cell<bool>,
         /// Whether an upscaled copy is shown beside its original, either side of a divider, for every picture that has one.
         pub(super) comparing: Cell<bool>,
+        /// Marks the latest switch to or from an upscaled copy asked for, so a hash still running for an
+        /// earlier one is dropped when it lands instead of switching the picture the user has moved on from.
+        pub(super) upscale_generation: Cell<u64>,
+        /// Stops the hash looking for the copy the latest switch asked for, where one is running.
+        pub(super) upscale_cancel: RefCell<Option<gio::Cancellable>>,
         /// The settings kept for the item shown: a picture's zoom and pan, a video's position and speed. They are
         /// saved when it is left.
         pub(super) file_settings: RefCell<Option<FileSettings>>,
@@ -1885,42 +1890,113 @@ impl MediaViewer {
 
     /// Switches between the picture and its upscaled copy, for this and every picture until it is switched back.
     /// Returns whether the upscaled copy is now the one shown, or `None` when the item shown has no copy to switch to.
+    /// Where the copy's hash is already remembered the switch is at once, as before. Otherwise the hash runs on
+    /// a worker and the switch follows it (see `ask_upscaled_copy`); the answer then says where the switch is
+    /// heading, and a picture with no copy ends up unswitched, as the message cannot wait for the hash.
     pub fn toggle_upscaled(&self) -> Option<bool> {
         let imp = self.imp();
         if imp.media.borrow().is_some() {
             return None;
         }
         let path = imp.paths.borrow().get(imp.index.get()).cloned()?;
-        crate::storage::upscaled::find(&path)?;
+        // Switching makes the picture now preferred the other one, so the copy is shown exactly where the
+        // original was preferred before the switch.
+        let shown_after = imp.prefer_original.get();
+        if crate::storage::upscaled::find_cached(&path).is_some() {
+            self.supersede_upscaled_ask();
+            self.apply_toggle_upscaled();
+        } else {
+            self.ask_upscaled_copy(path, |viewer| viewer.apply_toggle_upscaled());
+        }
+        Some(shown_after)
+    }
+
+    /// Switches the picture to whichever of it and its upscaled copy the other one is, ending any comparison.
+    fn apply_toggle_upscaled(&self) {
+        let imp = self.imp();
         imp.prefer_original.set(!imp.prefer_original.get());
         // Switching pictures is a choice of one of them, so it ends a comparison of the two.
         imp.comparing.set(false);
         self.reload();
-        Some(!imp.prefer_original.get())
     }
 
     /// Starts or ends showing an upscaled copy beside its original, with a divider to drag between them. It applies to
     /// each picture that has a copy until it is ended. Returns whether it is now on, or `None` when the item shown has no
-    /// copy to compare with.
+    /// copy to compare with. Ending a comparison loads nothing and needs no hash; starting one hashes on a
+    /// worker where the copy's hash is not already remembered, as `toggle_upscaled` does.
     pub fn toggle_compare(&self) -> Option<bool> {
         let imp = self.imp();
         if imp.media.borrow().is_some() {
             return None;
         }
         let path = imp.paths.borrow().get(imp.index.get()).cloned()?;
-        crate::storage::upscaled::find(&path)?;
-        let on = !imp.comparing.get();
-        imp.comparing.set(on);
-        if !on {
+        if imp.comparing.get() {
+            self.supersede_upscaled_ask();
+            imp.comparing.set(false);
             imp.canvas.set_compare(None);
-        } else if imp.upscaled_shown.get() {
+            return Some(false);
+        }
+        if crate::storage::upscaled::find_cached(&path).is_some() {
+            self.supersede_upscaled_ask();
+            self.apply_toggle_compare();
+        } else {
+            self.ask_upscaled_copy(path, |viewer| viewer.apply_toggle_compare());
+        }
+        Some(true)
+    }
+
+    /// Starts showing the upscaled copy beside its original, showing the copy first where it is not shown.
+    fn apply_toggle_compare(&self) {
+        let imp = self.imp();
+        imp.comparing.set(true);
+        if imp.upscaled_shown.get() {
             self.show_comparison();
         } else {
             // The copy is not the picture shown, so it is shown, and the comparison follows it.
             imp.prefer_original.set(false);
             self.reload();
         }
-        Some(on)
+    }
+
+    /// Drops a hash still running for an earlier switch to an upscaled copy, and stops it where it can.
+    fn supersede_upscaled_ask(&self) {
+        let imp = self.imp();
+        imp.upscale_generation.set(imp.upscale_generation.get() + 1);
+        if let Some(cancel) = imp.upscale_cancel.borrow_mut().take() {
+            cancel.cancel();
+        }
+    }
+
+    /// Hashes `path` on a worker thread looking for its upscaled copy, then calls `apply` on the main loop —
+    /// unless another switch superseded this one, the picture shown changed, or a video took its place while
+    /// the hash ran, in which case there is nothing to apply it to any more. The hash is the whole file, so
+    /// it must not run here.
+    fn ask_upscaled_copy(&self, path: Location, apply: impl FnOnce(&Self) + 'static) {
+        let imp = self.imp();
+        let generation = imp.upscale_generation.get() + 1;
+        imp.upscale_generation.set(generation);
+        let cancel = gio::Cancellable::new();
+        if let Some(previous) = imp.upscale_cancel.borrow_mut().replace(cancel.clone()) {
+            previous.cancel();
+        }
+        let wanted = path.clone();
+        let weak = self.downgrade();
+        glib::spawn_future_local(async move {
+            let found = gio::spawn_blocking(move || crate::storage::upscaled::find_cancellable(&path, &cancel))
+                .await
+                .ok()
+                .flatten()
+                .is_some();
+            let Some(viewer) = weak.upgrade() else { return };
+            let imp = viewer.imp();
+            if imp.upscale_generation.get() != generation || imp.media.borrow().is_some() || viewer.shown_path().as_ref() != Some(&wanted) {
+                return;
+            }
+            let _ = imp.upscale_cancel.borrow_mut().take();
+            if found {
+                apply(&viewer);
+            }
+        });
     }
 
     /// Whether the picture shown is an upscaled copy.

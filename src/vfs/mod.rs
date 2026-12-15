@@ -656,11 +656,49 @@ pub mod blocking {
         provider_for(location)?.open(location)
     }
 
-    /// All of the file's contents.
+    /// The most bytes `read` will return for one file. Its callers are a playlist text file (small by nature) and
+    /// a non-local picture being decoded for a thumbnail, which must be whole in memory anyway — and which, past
+    /// this size, would need well over a gigabyte decoded, so failing cleanly beats running out of memory trying.
+    /// A caller that legitimately needs more than this should stream the file in chunks instead of raising the cap.
+    pub const MAX_READ_BYTES: u64 = 256 * 1024 * 1024;
+
+    /// All of the file's contents, at most `MAX_READ_BYTES`, stopping between chunks when `cancel` is cancelled.
     pub fn read(location: &Location) -> Result<Vec<u8>, VfsError> {
+        read_cancellable_capped(location, &Cancel::new(), Some(MAX_READ_BYTES))
+    }
+
+    /// All of the file's contents, in chunks of at most 1 MiB, stopping between chunks when `cancel` is cancelled.
+    /// No size cap: the caller takes responsibility for how much it holds.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn read_cancellable(location: &Location, cancel: &Cancel) -> Result<Vec<u8>, VfsError> {
+        read_cancellable_capped(location, cancel, None)
+    }
+
+    fn read_cancellable_capped(location: &Location, cancel: &Cancel, cap: Option<u64>) -> Result<Vec<u8>, VfsError> {
+        use gtk::gio::prelude::CancellableExt as _;
+        use std::io::Read as _;
+
+        let mut from = open(location)?;
         let mut contents = Vec::new();
-        std::io::Read::read_to_end(&mut open(location)?, &mut contents)?;
-        Ok(contents)
+        let mut buffer = vec![0; 1024 * 1024];
+        loop {
+            if cancel.is_cancelled() {
+                return Err(VfsError::Cancelled);
+            }
+            match from.read(&mut buffer) {
+                Ok(0) => return Ok(contents),
+                Ok(read) => {
+                    if let Some(limit) = cap {
+                        if contents.len() as u64 + read as u64 > limit {
+                            return Err(VfsError::Other(format!("{} is larger than {limit} bytes", location.display())));
+                        }
+                    }
+                    contents.extend_from_slice(&buffer[..read]);
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(err) => return Err(err.into()),
+            }
+        }
     }
 
     pub fn set_mode(location: &Location, mode: u32) -> Result<(), VfsError> {
@@ -688,10 +726,15 @@ pub mod blocking {
     }
 
     pub fn local_copy(location: &Location) -> Result<PathBuf, VfsError> {
+        local_copy_cancellable(location, &Cancel::new())
+    }
+
+    /// As `local_copy`, stopping between chunks when `cancel` is cancelled (the copy checks it per chunk).
+    pub fn local_copy_cancellable(location: &Location, cancel: &Cancel) -> Result<PathBuf, VfsError> {
         if let Some(path) = location.as_local_path() {
             return Ok(path.to_path_buf());
         }
-        local_copy_with(provider_for(location)?.as_ref(), location, &Cancel::new())
+        local_copy_with(provider_for(location)?.as_ref(), location, cancel)
     }
 
     pub(super) fn local_copy_with(
@@ -728,5 +771,22 @@ mod tests {
         assert_eq!(container_for(&Location::local("/a/b.png"), Some("image/png")), None);
         offer("testzip", None, Vec::new());
         assert_eq!(container_for(&by_name, None), None);
+    }
+
+    #[test]
+    fn a_cancelled_read_stops_and_a_small_file_reads_whole() {
+        use gtk::gio::prelude::CancellableExt as _;
+
+        let dir = std::env::temp_dir().join(format!("rsimgv-vfs-read-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("data.bin");
+        std::fs::write(&file, b"contents").unwrap();
+        let location = Location::local(&file);
+
+        assert_eq!(blocking::read(&location).unwrap(), b"contents");
+        let cancel = Cancel::new();
+        cancel.cancel();
+        assert_eq!(blocking::read_cancellable(&location, &cancel), Err(VfsError::Cancelled));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
