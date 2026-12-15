@@ -134,19 +134,45 @@ struct Reader {
     active: Rc<Cell<bool>>,
 }
 
-/// A reader's hold on a folder's listing. Cancelling it stops its callbacks.
+/// A reader's hold on a folder's listing. Cancelling it stops its callbacks, and dropping it does too.
 pub struct Reading {
     store: FileStore,
     dir: Location,
     id: u64,
     active: Rc<Cell<bool>>,
+    /// Whether this reader sits in its listing's `readers`, which is only the case while the read is still
+    /// running. A reader of a listing that has already ended was never registered, so letting go of it must
+    /// not detach anything: the listing it names may since have been evicted and read afresh.
+    registered: bool,
 }
 
 impl Reading {
     /// Stops the callbacks. If this was the last reader of a read still in progress, the read is cancelled.
+    /// Cancelling again does nothing.
     pub fn cancel(&self) {
-        self.active.set(false);
-        self.store.detach(&self.dir, self.id);
+        if !self.active.replace(false) {
+            return;
+        }
+        if self.registered {
+            self.store.detach(&self.dir, self.id);
+        }
+    }
+}
+
+impl Drop for Reading {
+    fn drop(&mut self) {
+        // As `cancel`, so a handle that is simply let go of detaches its reader and, if it was the last of a
+        // read still in progress, cancels that read. Unlike `cancel` this must never panic: a handle can be
+        // dropped while its listing is borrowed (say, by a callback a listing change sets running), and
+        // panicking out of a drop would unwind through whoever dropped it. So the detach is only attempted
+        // when the listings can be borrowed right away; either way the reader is inactive from here on, so
+        // no callback reaches it.
+        if !self.active.replace(false) {
+            return;
+        }
+        if self.registered {
+            self.store.detach_try(&self.dir, self.id);
+        }
     }
 }
 
@@ -158,7 +184,8 @@ impl FileStore {
 
     /// Reads `dir`. `on_batch` gets each batch of entries as it arrives; `on_done` runs once the read
     /// ends, with the error if it failed. A folder already listed is not read again: its entries are
-    /// given to the reader straight away.
+    /// given to the reader straight away. A listing whose last read failed is not replayed forever,
+    /// though: the next read lists the folder afresh, unless the failed listing is being watched.
     pub fn read(
         &self,
         dir: &Location,
@@ -176,8 +203,21 @@ impl FileStore {
         };
         let used = self.next_tick();
 
-        let (fresh, cancel, entries, done) = {
+        let (fresh, cancel, entries, done, registered) = {
             let mut listings = self.inner.listings.borrow_mut();
+            // A failed listing nobody watches is forgotten, so this read lists the folder afresh
+            // instead of replaying the failure: a failure that was only a folder not being there yet
+            // (or not mounted) must not pin the folder for the life of the process. A watched failed
+            // listing is kept, with its monitor, and its failure is replayed below like a loaded
+            // listing's success. (`finish` drains `readers` when a read ends, so a failed listing has
+            // none; the check is kept so such a listing is still never evicted under a reader.)
+            let failed_idle = listings.get(dir).is_some_and(|listing| {
+                matches!(listing.state, State::Failed(_)) && listing.readers.is_empty() &&
+                    listing.watchers.is_empty()
+            });
+            if failed_idle {
+                listings.remove(dir);
+            }
             let fresh = !listings.contains_key(dir);
             let listing = listings.entry(dir.clone()).or_insert_with(|| Listing {
                 state: State::Loading,
@@ -190,7 +230,6 @@ impl FileStore {
                 stale: false,
             });
             listing.used = used;
-            listing.readers.push(reader.clone());
             // A reader that joins a finished listing is told it is done; one that joins a read in
             // progress is told when that read ends, so it is not told twice.
             let done = match &listing.state {
@@ -198,7 +237,16 @@ impl FileStore {
                 State::Loaded => Some(Ok(())),
                 State::Failed(err) => Some(Err(err.clone())),
             };
-            (fresh, listing.cancel.clone(), listing.entries.clone(), done)
+            // Only a reader of a read still in progress is registered. `finish` drains the readers of
+            // the read it ends, so a reader registered on a finished listing would never be taken out
+            // again, and the listing could never be evicted (`discard_idle` and `trim` both require
+            // `readers` to be empty). A reader of a finished listing is instead given its entries and
+            // its end below resp. on the main loop, with no registration to undo.
+            let registered = matches!(listing.state, State::Loading);
+            if registered {
+                listing.readers.push(reader.clone());
+            }
+            (fresh, listing.cancel.clone(), listing.entries.clone(), done, registered)
         };
 
         if fresh {
@@ -223,6 +271,7 @@ impl FileStore {
             dir: dir.clone(),
             id,
             active,
+            registered,
         }
     }
 
@@ -456,15 +505,26 @@ impl FileStore {
             let mut listings = self.inner.listings.borrow_mut();
             listings
                 .iter_mut()
-                .filter(|(dir, listing)| dir.starts_with(path) && !listing.entries.is_empty())
+                .filter(|(dir, listing)| {
+                    dir.starts_with(path) && (!listing.entries.is_empty() || matches!(listing.state, State::Loading))
+                })
                 .map(|(dir, listing)| {
+                    // A listing still being read may gain more entries before it ends, so emptying it
+                    // is not enough: like `settled`, mark it stale, so that when its read finishes the
+                    // watchers are told to list the (gone) folder again instead of the populated
+                    // listing being left standing as the folder's contents.
+                    if matches!(listing.state, State::Loading) {
+                        listing.stale = true;
+                    }
                     let gone = listing.entries.drain(..).map(|entry| entry.location().clone()).collect();
                     (dir.clone(), gone)
                 })
                 .collect()
         };
         for (dir, gone) in emptied {
-            self.emit(&dir, &ListingChange::Removed(gone));
+            if !gone.is_empty() {
+                self.emit(&dir, &ListingChange::Removed(gone));
+            }
         }
     }
 
@@ -513,19 +573,43 @@ impl FileStore {
 
     /// Drops the reader `id` from `dir`'s listing. The read is cancelled if that was its last reader.
     fn detach(&self, dir: &Location, id: u64) {
-        let cancel = {
-            let mut listings = self.inner.listings.borrow_mut();
-            let Some(listing) = listings.get_mut(dir) else { return };
-            listing.readers.retain(|reader| reader.id != id);
-            if listing.readers.is_empty() && matches!(listing.state, State::Loading) {
-                Some(listing.cancel.clone())
+        self.detach_inner(dir, id, false);
+    }
+
+    /// Like `detach`, but gives up instead of panicking when the listings are borrowed already. For
+    /// `Reading`'s `Drop`, which must not unwind through whatever dropped the handle; the reader has
+    /// been made inactive by then, so no callback reaches it even if its entry in `readers` is left
+    /// behind for `finish` to drain.
+    fn detach_try(&self, dir: &Location, id: u64) {
+        self.detach_inner(dir, id, true);
+    }
+
+    fn detach_inner(&self, dir: &Location, id: u64, try_only: bool) {
+        // The listing is taken out of the map here, while the listings are borrowed, and dropped
+        // after they are freed below: dropping it (its monitor, its readers' callbacks) must not run
+        // under the borrow, and taking it out first means a reader arriving in answer to the
+        // cancellation finds no half-cancelled listing to join.
+        let removed = {
+            let mut listings = if try_only {
+                match self.inner.listings.try_borrow_mut() {
+                    Ok(listings) => listings,
+                    Err(_) => return,
+                }
+            } else {
+                self.inner.listings.borrow_mut()
+            };
+            let last_reader_of_a_read_in_progress = listings.get_mut(dir).is_some_and(|listing| {
+                listing.readers.retain(|reader| reader.id != id);
+                listing.readers.is_empty() && matches!(listing.state, State::Loading)
+            });
+            if last_reader_of_a_read_in_progress {
+                listings.remove(dir)
             } else {
                 None
             }
         };
-        if let Some(cancel) = cancel {
-            cancel.cancel();
-            self.inner.listings.borrow_mut().remove(dir);
+        if let Some(listing) = removed {
+            listing.cancel.cancel();
         }
     }
 
@@ -810,10 +894,148 @@ mod tests {
         .unwrap();
     }
 
+    #[test]
+    fn reading_a_loaded_folder_again_registers_no_reader() {
+        let dir = folder("loaded-twice", 3);
+        let ctx = glib::MainContext::new();
+        ctx.with_thread_default(|| {
+            let store = FileStore::default();
+            list(&ctx, &store, &dir);
+
+            let seen = Rc::new(RefCell::new(0));
+            let done = Rc::new(RefCell::new(None));
+            let _second = store.read(
+                &at(&dir),
+                {
+                    let seen = seen.clone();
+                    move |batch: &[FileEntry]| *seen.borrow_mut() += batch.len()
+                },
+                {
+                    let done = done.clone();
+                    move |result| *done.borrow_mut() = Some(result)
+                },
+            );
+            run_until(&ctx, "the replayed read", || done.borrow().is_some());
+            assert!(matches!(done.borrow().as_ref(), Some(Ok(()))));
+            assert_eq!(*seen.borrow(), 3);
+            // The finished listing has no reader to drain, so a second read of it must not register
+            // one: a registered reader would keep `readers` non-empty forever, and with it the
+            // listing, which `discard_idle` (and so the next fresh listing) requires to be empty.
+            assert!(store.inner.listings.borrow()[&at(&dir)].readers.is_empty());
+            store.discard_idle(&at(&dir));
+            assert!(!store.inner.listings.borrow().contains_key(&at(&dir)));
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn a_failed_folder_is_read_afresh_by_the_next_read() {
+        let dir = folder("failed-retry", 0);
+        std::fs::remove_dir_all(&dir).unwrap();
+        let ctx = glib::MainContext::new();
+        ctx.with_thread_default(|| {
+            let store = FileStore::default();
+            let failed = Rc::new(RefCell::new(None));
+            let _first = store.read(&at(&dir), |_| {}, {
+                let failed = failed.clone();
+                move |result| *failed.borrow_mut() = Some(result)
+            });
+            run_until(&ctx, "the failing read", || failed.borrow().is_some());
+            assert!(matches!(failed.borrow().as_ref(), Some(Err(_))));
+            assert!(store.inner.listings.borrow()[&at(&dir)].readers.is_empty());
+
+            // The folder appears (or is mounted); reading it again lists it instead of replaying
+            // the failure.
+            folder("failed-retry", 2);
+            let seen = Rc::new(RefCell::new(0));
+            let retried = Rc::new(RefCell::new(None));
+            let _second = store.read(
+                &at(&dir),
+                {
+                    let seen = seen.clone();
+                    move |batch: &[FileEntry]| *seen.borrow_mut() += batch.len()
+                },
+                {
+                    let retried = retried.clone();
+                    move |result| *retried.borrow_mut() = Some(result)
+                },
+            );
+            run_until(&ctx, "the retried read", || retried.borrow().is_some());
+            assert!(matches!(retried.borrow().as_ref(), Some(Ok(()))));
+            assert_eq!(*seen.borrow(), 2);
+            let listings = store.inner.listings.borrow();
+            let listing = &listings[&at(&dir)];
+            assert!(matches!(listing.state, State::Loaded));
+            assert!(listing.readers.is_empty());
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn dropping_a_reading_detaches_it_and_cancels_a_read_in_progress() {
+        let dir = folder("drop-reading", 250);
+        let ctx = glib::MainContext::new();
+        ctx.with_thread_default(|| {
+            let store = FileStore::default();
+            let finished = Rc::new(Cell::new(false));
+            let reading = store.read(&at(&dir), |_| {}, {
+                let finished = finished.clone();
+                move |_| finished.set(true)
+            });
+            assert_eq!(store.inner.listings.borrow()[&at(&dir)].readers.len(), 1);
+            // Letting go of the handle is cancelling it: as the last reader, the read is cancelled
+            // and its listing forgotten, and the end is never reported.
+            drop(reading);
+            assert!(!store.inner.listings.borrow().contains_key(&at(&dir)));
+            for _ in 0..50 {
+                ctx.iteration(false);
+            }
+            assert!(!finished.get());
+            assert!(!store.inner.listings.borrow().contains_key(&at(&dir)));
+
+            // Cancelling twice, and dropping after cancelling, is a no-op rather than a panic.
+            let reading = store.read(&at(&dir), |_| {}, |_| {});
+            reading.cancel();
+            reading.cancel();
+            drop(reading);
+            assert!(!store.inner.listings.borrow().contains_key(&at(&dir)));
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn clearing_a_folder_being_read_marks_it_stale_so_its_watchers_are_told_to_reload() {
+        let dir = folder("clear-loading", 250);
+        let ctx = glib::MainContext::new();
+        ctx.with_thread_default(|| {
+            let store = FileStore::default();
+            let done = Rc::new(Cell::new(false));
+            let _reading = store.read(&at(&dir), |_| {}, {
+                let done = done.clone();
+                move |_| done.set(true)
+            });
+            let (_watching, seen) = record(&store, &dir);
+            // No turn of the main loop yet, so the read is still in progress and has listed nothing.
+            // Clearing the folder must still mark it: entries read afterwards would otherwise leave
+            // a populated listing of a gone folder standing as current when the read ends.
+            store.clear_under(&at(&dir));
+            assert!(store.inner.listings.borrow()[&at(&dir)].stale);
+            run_until(&ctx, "the read", || done.get());
+            assert!(
+                seen.borrow().iter().any(|told| told == "reload"),
+                "watchers are told: {:?}",
+                seen.borrow()
+            );
+            assert!(!store.inner.listings.borrow()[&at(&dir)].stale);
+        })
+        .unwrap();
+    }
+
     /// Reads `dir` to the end.
     fn list(ctx: &glib::MainContext, store: &FileStore, dir: &Path) {
         let done = Rc::new(Cell::new(false));
-        store.read(&at(dir), |_| {}, {
+        // The handle is kept until the read ends: dropping it would cancel the read.
+        let _reading = store.read(&at(dir), |_| {}, {
             let done = done.clone();
             move |_| done.set(true)
         });
@@ -1014,7 +1236,8 @@ mod tests {
         ctx.with_thread_default(|| {
             let store = FileStore::default();
             let done = Rc::new(Cell::new(false));
-            store.read(&at(&dir), |_| {}, {
+            // Kept until the read ends, as in `list`: dropping the handle would cancel the read.
+            let _reading = store.read(&at(&dir), |_| {}, {
                 let done = done.clone();
                 move |_| done.set(true)
             });

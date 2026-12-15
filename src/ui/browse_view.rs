@@ -1248,6 +1248,8 @@ mod imp {
         pub(super) prefetch_stamps: RefCell<HashMap<Location, i64>>,
         /// Watches the folder shown, while the view is active.
         pub(super) monitor: RefCell<Option<Watching>>,
+        /// The id of this view's thumbnail-aggression watch, ended in `dispose`.
+        pub(super) aggression_watch: Cell<Option<u64>>,
         /// The timer that lists the folder again after its changes have settled.
         pub(super) refresh_timer: RefCell<Option<glib::SourceId>>,
         /// How far each folder visited in this view was scrolled, so returning to one restores it.
@@ -1425,14 +1427,13 @@ mod imp {
                     }
                 }
             });
-            Thumbnails::shared().watch_aggression({
-                let view = obj.downgrade();
-                move || {
-                    if let Some(view) = view.upgrade() {
-                        view.restart_prefetch();
-                    }
+            let view = obj.downgrade();
+            let aggression_watch = Thumbnails::shared().watch_aggression(view.clone(), move || {
+                if let Some(view) = view.upgrade() {
+                    view.restart_prefetch();
                 }
             });
+            obj.imp().aggression_watch.set(Some(aggression_watch));
             selection.connect_selection_changed({
                 let view = obj.downgrade();
                 move |_, _, _| {
@@ -1680,6 +1681,33 @@ mod imp {
                 }
             });
             obj.add_controller(pointer);
+        }
+
+        fn dispose(&self) {
+            // A disposed view must not go on reading its folder, watching it, or firing timers that
+            // would bring it back to life: cancel the read (dropping the handle after cancelling is
+            // a no-op), let go of the watch, and disconnect every timer it keeps. `dispose` can run
+            // more than once, and `take` makes each of these happen only the first time.
+            if let Some(reading) = self.reading.take() {
+                reading.cancel();
+            }
+            self.monitor.take();
+            if let Some(id) = self.aggression_watch.take() {
+                Thumbnails::shared().unwatch_aggression(id);
+            }
+            for timer in [
+                &self.embedded_timer,
+                &self.embedded_warmup,
+                &self.cycle_timer,
+                &self.tooltip_timer,
+                &self.keyboard_timer,
+                &self.prefetch_timer,
+                &self.refresh_timer,
+            ] {
+                if let Some(timer) = timer.take() {
+                    timer.remove();
+                }
+            }
         }
     }
 

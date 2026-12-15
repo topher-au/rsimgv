@@ -9,7 +9,7 @@ use futures_channel::oneshot;
 use gio::prelude::*;
 use glib::subclass::prelude::*;
 
-use super::{natural_cmp, FileEntry, FileStore, ListingChange, Watching};
+use super::{natural_cmp, FileEntry, FileStore, ListingChange, Reading, Watching};
 use crate::vfs::Location;
 
 /// How long a node stays followed after it stops being watched, so that one shown again soon is not read again.
@@ -42,10 +42,15 @@ mod imp {
         pub(super) state: RefCell<LoadState>,
         pub(super) subdirs: Cell<Option<Subdirs>>,
         pub(super) checking: Cell<bool>,
+        /// Callbacks waiting for the check running now to find its answer, each told when it does.
+        pub(super) check_callbacks: RefCell<Vec<Box<dyn FnOnce()>>>,
         /// Whether the node is meant to follow changes to its folder.
         pub(super) watched: Cell<bool>,
         /// The hold on the folder's listing, while it is followed.
         pub(super) watching: RefCell<Option<Watching>>,
+        /// The read filling `children`, while one is running. Kept rather than let go of, so that the
+        /// read is cancelled if the node is dropped (or this is replaced by a re-load) while it runs.
+        pub(super) reading: RefCell<Option<Reading>>,
         /// Lets go of the listing once the node has stopped being watched for `UNWATCH_DELAY`.
         pub(super) unwatch_timer: RefCell<Option<glib::SourceId>>,
     }
@@ -97,18 +102,32 @@ impl FsNode {
             .map(|found| found.plain || (show_hidden && found.hidden))
     }
 
-    /// Checks for subdirectories in the background, once. `on_done` runs when the result is known.
+    /// Checks for subdirectories in the background, once. `on_done` runs when the result is known:
+    /// straight away if it is known already, and otherwise, if a check is already running, queued
+    /// with the others waiting on it. It is never dropped without running.
     pub fn start_check(&self, on_done: impl FnOnce() + 'static) {
         let imp = self.imp();
-        if imp.checking.get() || imp.subdirs.get().is_some() {
+        if imp.subdirs.get().is_some() {
+            on_done();
+            return;
+        }
+        imp.check_callbacks.borrow_mut().push(Box::new(on_done));
+        if imp.checking.get() {
             return;
         }
         imp.checking.set(true);
         let node = self.clone();
         glib::spawn_future_local(async move {
             let found = check_subdirs(node.location().clone()).await;
-            node.imp().subdirs.set(Some(found));
-            on_done();
+            let imp = node.imp();
+            imp.subdirs.set(Some(found));
+            imp.checking.set(false);
+            // Taken out before any of them runs, so a callback asking again finds the result known
+            // (and runs at once) rather than queueing on a check that is over.
+            let callbacks = std::mem::take(&mut *imp.check_callbacks.borrow_mut());
+            for callback in callbacks {
+                callback();
+            }
         });
     }
 
@@ -175,6 +194,10 @@ impl FsNode {
     }
 
     fn finish_loading(&self) {
+        // The read has ended (this runs from its `on_done`), so its handle is let go of: the store
+        // has already taken this reader off the finished listing, and keeping the handle would only
+        // risk detaching a later read of the same folder when it is eventually replaced.
+        self.imp().reading.take();
         let previous = std::mem::replace(&mut *self.imp().state.borrow_mut(), LoadState::Loaded);
         if let LoadState::Loading(waiters) = previous {
             for tx in waiters {
@@ -335,8 +358,12 @@ fn load(node: FsNode) {
             node.finish_loading();
         }
     };
-    // The reading is not cancelled: the tree keeps the children it asked for.
-    FileStore::shared().read(node.location(), on_batch, on_done);
+    // The handle is kept on the node while the read runs, replacing any before it, rather than let
+    // go of: letting go of it now would be dropping it, which cancels a read still in progress.
+    // (A read of a listing already in the store can call `on_batch` synchronously, before the
+    // handle exists to store; that only fills `found`, so nothing needs the handle yet.)
+    let reading = FileStore::shared().read(node.location(), on_batch, on_done);
+    node.imp().reading.replace(Some(reading));
 }
 
 /// Reads entries through the shared store until the first visible subdirectory turns up. Hidden
@@ -502,6 +529,37 @@ mod watch_tests {
             assert_eq!(node.expandable(true), Some(true));
             std::fs::create_dir(dir.join("shown")).unwrap();
             run_until(&ctx, "the folder", || node.expandable(false) == Some(true));
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn a_check_callback_is_never_dropped_without_running() {
+        let dir = folder("check-queue", &["sub"]);
+        let ctx = glib::MainContext::new();
+        ctx.with_thread_default(|| {
+            let node = FsNode::new(Location::local(&dir), true);
+            let (first, second) = (Rc::new(Cell::new(false)), Rc::new(Cell::new(false)));
+            node.start_check({
+                let first = first.clone();
+                move || first.set(true)
+            });
+            // Asked again while the check is running: queued, not dropped, and told with the first.
+            node.start_check({
+                let second = second.clone();
+                move || second.set(true)
+            });
+            assert!(!first.get() && !second.get(), "neither is told before the check finds its answer");
+            run_until(&ctx, "the check", || first.get() && second.get());
+            assert_eq!(node.expandable(false), Some(true));
+
+            // The result is known now, so a further callback runs straight away.
+            let third = Rc::new(Cell::new(false));
+            node.start_check({
+                let third = third.clone();
+                move || third.set(true)
+            });
+            assert!(third.get(), "a callback for a known result runs at once, without a turn of the loop");
         })
         .unwrap();
     }
