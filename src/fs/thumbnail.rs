@@ -1,7 +1,10 @@
 //! Thumbnails of pictures and videos, kept in the app's own cache (`~/.cache/rsimgv`). A thumbnail is made
-//! on a worker thread at the smallest size that covers the item, and written as a PNG. A picture whose
-//! thumbnail is current for its modification time is not decoded again. With the cache turned off, nothing
-//! is read from it or written to it, and thumbnails last only as long as they are in memory.
+//! on a worker thread at the smallest size that covers the item, and written as a JPEG at `JPEG_QUALITY`, with
+//! transparency flattened onto white, as JPEG has none. The modification time, frame and crop it was made from
+//! are in a comment segment a decoder passes over. A picture whose thumbnail is current for its modification
+//! time is not decoded again. With the cache turned off, nothing is read from it or written to it, and
+//! thumbnails last only as long as they are in memory. Thumbnails cached as PNGs by an older rsimgv are not
+//! read: each is remade as a JPEG when next wanted, and its PNG is taken away then.
 //!
 //! A video's still thumbnail is a frame a tenth of the way in. Hovering a video asks for a sequence of up
 //! to `MAX_FRAMES` frames spread through it, cached beside the thumbnails. Frames come from the `ffmpeg`
@@ -44,6 +47,8 @@ const DEFAULT_THREADS: usize = 4;
 const MAX_BYTES: usize = 256 * 1024 * 1024;
 /// The sizes thumbnails are made at, in pixels. An item is shown from the smallest one that covers it.
 pub const SIZES: [i32; 7] = [32, 64, 128, 256, 512, 1024, 2048];
+/// The quality a stored JPEG thumbnail is written at, from 1 to 100, as the IPC's JPEG encoding defaults to.
+const JPEG_QUALITY: &str = "85";
 /// Most frames in a video's hover sequence.
 pub const MAX_FRAMES: usize = 10;
 /// Frame jobs made at the same time, so that they leave room for stills.
@@ -652,8 +657,9 @@ impl Thumbnails {
             if let Some(uri) = thumbnail_uri(location) {
                 let digest = string_hash(uri.as_str());
                 for size in SIZES {
-                    let file = filed(&self.inner.root.join(size.to_string()), &format!("{digest}.png"));
-                    let _ = std::fs::remove_file(file);
+                    let file = filed(&self.inner.root.join(size.to_string()), &format!("{digest}.jpg"));
+                    let _ = std::fs::remove_file(&file);
+                    remove_png_sibling(&file);
                 }
             }
         }
@@ -980,8 +986,8 @@ impl Pixels {
         }
     }
 
-    /// The pixels of a PNG, decoded.
-    fn from_png(data: &[u8]) -> Option<Self> {
+    /// The pixels of an encoded picture, decoded.
+    fn decode(data: &[u8]) -> Option<Self> {
         let stream = gio::MemoryInputStream::from_bytes(&glib::Bytes::from(data));
         gdk_pixbuf::Pixbuf::from_stream(&stream, None::<&gio::Cancellable>).ok().map(|pixbuf| Self::from_pixbuf(&pixbuf))
     }
@@ -1014,21 +1020,62 @@ impl Pixels {
         Some(Self::from_pixbuf(&scaled))
     }
 
-    /// The pixels as PNG, with the metadata a cached thumbnail carries.
-    fn png(&self, uri: &str, mtime: i64, frame: Option<i64>, crop: Option<CropRect>) -> Option<Vec<u8>> {
-        let mtime = mtime.to_string();
-        self.pixbuf()?
-            .save_to_bufferv(
-                "png",
-                &[
-                    ("tEXt::Thumb::URI", uri),
-                    ("tEXt::rsimgv::MTime", mtime.as_str()),
-                    ("tEXt::rsimgv::Frame", &frame_tag(frame)),
-                    ("tEXt::rsimgv::Crop", &crop_tag(crop)),
-                ],
-            )
-            .ok()
+    /// The pixels as a stored JPEG thumbnail, with the metadata a cached thumbnail carries.
+    fn jpeg(&self, uri: &str, mtime: i64, frame: Option<i64>, crop: Option<CropRect>) -> Option<Vec<u8>> {
+        jpeg_bytes(&self.pixbuf()?, uri, mtime, frame, crop)
     }
+}
+
+/// `pixbuf` as JPEG bytes at `JPEG_QUALITY`, flattened onto white, with the metadata a cached thumbnail
+/// carries in a comment segment just after the header.
+fn jpeg_bytes(pixbuf: &gdk_pixbuf::Pixbuf, uri: &str, mtime: i64, frame: Option<i64>, crop: Option<CropRect>) -> Option<Vec<u8>> {
+    let encoded = flattened(pixbuf).save_to_bufferv("jpeg", &[("quality", JPEG_QUALITY)]).ok()?;
+    let payload = format!(
+        "rsimgv\nURI={uri}\nrsimgv::MTime={mtime}\nrsimgv::Frame={}\nrsimgv::Crop={}\nSoftware=rsimgv",
+        frame_tag(frame),
+        crop_tag(crop)
+    );
+    Some(comment_jpeg(encoded, payload.as_bytes()))
+}
+
+/// `pixbuf` on a white background, because JPEG has no transparency. An opaque picture is itself.
+fn flattened(pixbuf: &gdk_pixbuf::Pixbuf) -> gdk_pixbuf::Pixbuf {
+    if !pixbuf.has_alpha() {
+        return pixbuf.clone();
+    }
+    let (width, height) = (pixbuf.width(), pixbuf.height());
+    let Some(flat) = gdk_pixbuf::Pixbuf::new(gdk_pixbuf::Colorspace::Rgb, false, 8, width, height) else {
+        return pixbuf.clone();
+    };
+    flat.fill(0xffff_ffff);
+    pixbuf.composite(
+        &flat,
+        0,
+        0,
+        width,
+        height,
+        0.0,
+        0.0,
+        1.0,
+        1.0,
+        gdk_pixbuf::InterpType::Nearest,
+        255,
+    );
+    flat
+}
+
+/// `data` with a JPEG comment segment holding `payload` spliced in just after the header, which decoders pass
+/// over. A picture that does not start as a JPEG, or a payload too long for one segment, is left as it is: it
+/// then reads back with no metadata, so it is remade next time rather than mistaken for current.
+fn comment_jpeg(mut data: Vec<u8>, payload: &[u8]) -> Vec<u8> {
+    let length = payload.len() + 2;
+    if !data.starts_with(&[0xff, 0xd8]) || length > u16::MAX as usize {
+        return data;
+    }
+    let mut segment = vec![0xff, 0xfe, (length >> 8) as u8, length as u8];
+    segment.extend_from_slice(payload);
+    data.splice(2..2, segment);
+    data
 }
 
 /// Makes one job on a worker thread, then shows it on the main loop. `cancel` stops it: a program it runs is killed, and
@@ -1073,18 +1120,19 @@ fn largest_on_disk(root: &Path, location: &Location, mtime: i64, above: i32, fra
     let frame = frame_tag(frame);
     let crop = crop_tag(crop);
     SIZES.iter().rev().filter(|size| **size > above).find_map(|size| {
-        let data = std::fs::read(filed(&root.join(size.to_string()), &format!("{digest}.png"))).ok()?;
-        (png_text(&data, "rsimgv::MTime")?.parse::<i64>().ok()? == mtime
-            && png_text(&data, "rsimgv::Frame").unwrap_or("auto") == frame.as_str()
-            && png_text(&data, "rsimgv::Crop").unwrap_or("auto") == crop.as_str())
-        .then(|| Pixels::from_png(&data))
+        let data = std::fs::read(filed(&root.join(size.to_string()), &format!("{digest}.jpg"))).ok()?;
+        (thumb_text(&data, "rsimgv::MTime")?.parse::<i64>().ok()? == mtime
+            && thumb_text(&data, "rsimgv::Frame").unwrap_or("auto") == frame.as_str()
+            && thumb_text(&data, "rsimgv::Crop").unwrap_or("auto") == crop.as_str())
+        .then(|| Pixels::decode(&data))
         .flatten()
     })
 }
 
 /// The PNG bytes, and the size in pixels, of the largest cached still thumbnail of the file at `path`, as it is now, that is
 /// at most `max_size` pixels across. Nothing is made, so `None` for a file that has not been thumbnailed to that size or
-/// less, or whose thumbnails are not kept on the disk.
+/// less, or whose thumbnails are not kept on the disk. Thumbnails are stored as JPEGs and given back as PNG, as they
+/// always have been.
 pub fn cached_still_png(location: &Location, max_size: i32) -> Option<(i32, Vec<u8>)> {
     let uri = thumbnail_uri(location)?;
     let digest = string_hash(uri.as_str());
@@ -1095,11 +1143,14 @@ pub fn cached_still_png(location: &Location, max_size: i32) -> Option<(i32, Vec<
     let found: Vec<(i32, Vec<u8>)> = SIZES
         .iter()
         .filter_map(|&pixels| {
-            let data = std::fs::read(filed(&root.join(pixels.to_string()), &format!("{digest}.png"))).ok()?;
-            (png_text(&data, "rsimgv::MTime") == Some(stamp.as_str())
-                && png_text(&data, "rsimgv::Frame").unwrap_or("auto") == frame.as_str()
-                && png_text(&data, "rsimgv::Crop").unwrap_or("auto") == crop.as_str())
-            .then_some((pixels, data))
+            let data = std::fs::read(filed(&root.join(pixels.to_string()), &format!("{digest}.jpg"))).ok()?;
+            (thumb_text(&data, "rsimgv::MTime") == Some(stamp.as_str())
+                && thumb_text(&data, "rsimgv::Frame").unwrap_or("auto") == frame.as_str()
+                && thumb_text(&data, "rsimgv::Crop").unwrap_or("auto") == crop.as_str())
+            .then(|| Pixels::decode(&data))
+            .flatten()
+            .and_then(|decoded| decoded.pixbuf()?.save_to_bufferv("png", &[]).ok())
+            .map(|png| (pixels, png))
         })
         .collect();
     found.into_iter().rev().find(|(pixels, _)| *pixels <= max_size)
@@ -1114,7 +1165,7 @@ fn make(root: Option<&Path>, key: &Key) -> Option<Vec<Pixels>> {
         Job::Still(media) => {
             let frame = (media == Media::Video).then_some(key.frame).flatten();
             let crop = (media == Media::Video).then_some(key.crop).flatten();
-            let file = root.map(|root| filed(&root.join(key.size.dir_name()), &format!("{digest}.png")));
+            let file = root.map(|root| filed(&root.join(key.size.dir_name()), &format!("{digest}.jpg")));
             if let Some(file) = file.as_deref() {
                 // A thumbnail already made is used as it is.
                 if let Some(pixels) = cached_pixels(file, key.mtime, frame, crop) {
@@ -1123,8 +1174,9 @@ fn make(root: Option<&Path>, key: &Key) -> Option<Vec<Pixels>> {
                 // Otherwise the next size up is scaled down, so the source is not read again.
                 if let Some(bigger) = next_cached_still(root?, &digest, key.mtime, frame, crop, key.size) {
                     let scaled = bigger.scaled(key.size.pixels())?;
-                    if let Some(data) = scaled.png(&uri, key.mtime, frame, crop) {
+                    if let Some(data) = scaled.jpeg(&uri, key.mtime, frame, crop) {
                         let _ = write_atomically(file, &data);
+                        remove_png_sibling(file);
                     }
                     return Some(vec![scaled]);
                 }
@@ -1139,7 +1191,7 @@ fn make(root: Option<&Path>, key: &Key) -> Option<Vec<Pixels>> {
             // A frame that cannot be made is left out, and the others still play.
             let frames: Vec<Pixels> = (0..count)
                 .filter_map(|index| {
-                    let file = root.map(|root| filed(&root.join("frames").join(key.size.dir_name()), &format!("{digest}-{index}.png")));
+                    let file = root.map(|root| filed(&root.join("frames").join(key.size.dir_name()), &format!("{digest}-{index}.jpg")));
                     let at = duration * (index as f64 + 0.5) / count as f64;
                     cached_or_made(file.as_deref(), &uri, key.mtime, None, None, || {
                         frame_pixbuf(&blocking::local_copy(&key.location).ok()?, at, key.size, None)
@@ -1155,7 +1207,7 @@ fn make(root: Option<&Path>, key: &Key) -> Option<Vec<Pixels>> {
 fn next_cached_still(root: &Path, digest: &str, mtime: i64, frame: Option<i64>, crop: Option<CropRect>, size: Size) -> Option<Pixels> {
     let position = SIZES.iter().position(|candidate| *candidate == size.pixels())?;
     SIZES.iter().skip(position + 1).find_map(|&pixels| {
-        cached_pixels(&filed(&root.join(pixels.to_string()), &format!("{digest}.png")), mtime, frame, crop)
+        cached_pixels(&filed(&root.join(pixels.to_string()), &format!("{digest}.jpg")), mtime, frame, crop)
     })
 }
 
@@ -1163,10 +1215,10 @@ fn next_cached_still(root: &Path, digest: &str, mtime: i64, frame: Option<i64>, 
 /// crop `crop`.
 fn cached_pixels(file: &Path, mtime: i64, frame: Option<i64>, crop: Option<CropRect>) -> Option<Pixels> {
     let data = std::fs::read(file).ok()?;
-    (png_text(&data, "rsimgv::MTime")?.parse::<i64>().ok()? == mtime
-        && png_text(&data, "rsimgv::Frame").unwrap_or("auto") == frame_tag(frame)
-        && png_text(&data, "rsimgv::Crop").unwrap_or("auto") == crop_tag(crop))
-    .then(|| Pixels::from_png(&data))
+    (thumb_text(&data, "rsimgv::MTime")?.parse::<i64>().ok()? == mtime
+        && thumb_text(&data, "rsimgv::Frame").unwrap_or("auto") == frame_tag(frame)
+        && thumb_text(&data, "rsimgv::Crop").unwrap_or("auto") == crop_tag(crop))
+    .then(|| Pixels::decode(&data))
     .flatten()
 }
 
@@ -1348,12 +1400,12 @@ pub fn stamp(location: &Location) -> i64 {
     }
 }
 
-/// The tag a thumbnail's PNG holds for the frame it was made from: the frame number, or `auto` for the default frame.
+/// The tag a thumbnail's metadata holds for the frame it was made from: the frame number, or `auto` for the default frame.
 fn frame_tag(frame: Option<i64>) -> String {
     frame.map_or_else(|| "auto".to_owned(), |frame| frame.to_string())
 }
 
-/// The tag a thumbnail's PNG holds for the crop it was made from: its rectangle, or `auto` for the whole picture.
+/// The tag a thumbnail's metadata holds for the crop it was made from: its rectangle, or `auto` for the whole picture.
 fn crop_tag(crop: Option<CropRect>) -> String {
     crop.map_or_else(|| "auto".to_owned(), |crop| format!("{}:{}:{}:{}", crop.width, crop.height, crop.left, crop.top))
 }
@@ -1374,21 +1426,57 @@ fn cached_or_made(
     }
 
     let picture = produce()?;
-    let data = picture
-        .save_to_bufferv(
-            "png",
-            &[
-                ("tEXt::Thumb::URI", uri),
-                ("tEXt::rsimgv::MTime", &mtime.to_string()),
-                ("tEXt::rsimgv::Frame", &frame_tag(frame)),
-                ("tEXt::rsimgv::Crop", &crop_tag(crop)),
-                ("tEXt::Thumb::Software", "rsimgv"),
-            ],
-        )
-        .ok()?;
+    let data = jpeg_bytes(&picture, uri, mtime, frame, crop)?;
     // A cache that cannot be written only costs the next run its decode.
     let _ = write_atomically(file, &data);
+    remove_png_sibling(file);
     Some(Pixels::from_pixbuf(&picture))
+}
+
+/// The value of `keyword` in the metadata a cached thumbnail carries, read without decoding the picture:
+/// a `keyword=value` line in a JPEG's comment segment, or in a PNG's `keyword` tEXt chunk, as an older
+/// rsimgv stored them.
+fn thumb_text<'a>(data: &'a [u8], keyword: &str) -> Option<&'a str> {
+    if data.starts_with(&[0xff, 0xd8]) {
+        jpeg_text(data, keyword)
+    } else {
+        png_text(data, keyword)
+    }
+}
+
+/// The value of `keyword` in the comment segment of the JPEG `data`: its `keyword=value` lines. The segments
+/// before the picture data are walked, so the search stops at the start of the compressed data.
+fn jpeg_text<'a>(data: &'a [u8], keyword: &str) -> Option<&'a str> {
+    let wanted = format!("{keyword}=");
+    let mut rest = data.get(2..)?;
+    while rest.len() >= 4 {
+        if rest[0] != 0xff {
+            return None;
+        }
+        let marker = rest[1];
+        if marker == 0xda || marker == 0xd9 {
+            return None;
+        }
+        if marker == 0x01 || (0xd0..=0xd8).contains(&marker) {
+            // A marker with no length of its own, such as a restart marker.
+            rest = rest.get(2..)?;
+            continue;
+        }
+        let length = u16::from_be_bytes(rest[2..4].try_into().ok()?) as usize;
+        if length < 2 {
+            return None;
+        }
+        let body = rest.get(4..2 + length)?;
+        if marker == 0xfe {
+            for line in body.split(|&byte| byte == b'\n') {
+                if let Some(value) = line.strip_prefix(wanted.as_bytes()) {
+                    return std::str::from_utf8(value).ok();
+                }
+            }
+        }
+        rest = rest.get(2 + length..)?;
+    }
+    None
 }
 
 /// The text of the `keyword` tEXt chunk in the PNG `data`, read from the chunk headers without decoding the
@@ -1419,6 +1507,12 @@ fn png_text<'a>(data: &'a [u8], keyword: &str) -> Option<&'a str> {
 /// holds very many files: `folder/<first>/<second>/<name>`. Names start with a hex digest, so they are ASCII.
 fn filed(folder: &Path, name: &str) -> PathBuf {
     folder.join(&name[..1]).join(&name[1..2]).join(name)
+}
+
+/// Takes away the PNG thumbnail at `file`'s place, as an older rsimgv stored it there: a JPEG has replaced
+/// it, and the PNG's space is given back now rather than at the sweep.
+fn remove_png_sibling(file: &Path) {
+    let _ = std::fs::remove_file(file.with_extension("png"));
 }
 
 /// Writes `data` to `file` through a temporary file, so a reader never sees half of it.
@@ -1746,12 +1840,12 @@ mod tests {
         let root = std::env::temp_dir().join(format!("rsimgv-next-thumb-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let dir = root.join("256");
-        let file = filed(&dir, "abc.png");
+        let file = filed(&dir, "abc.jpg");
         std::fs::create_dir_all(file.parent().unwrap()).unwrap();
         let pixbuf = gdk_pixbuf::Pixbuf::new(gdk_pixbuf::Colorspace::Rgb, false, 8, 256, 128).unwrap();
         pixbuf.fill(0x80808080);
         let pixels = Pixels::from_pixbuf(&pixbuf);
-        let data = pixels.png("file:///clip.mp4", 100, Some(7), None).unwrap();
+        let data = pixels.jpeg("file:///clip.mp4", 100, Some(7), None).unwrap();
         write_atomically(&file, &data).unwrap();
         assert!(next_cached_still(&root, "abc", 100, Some(7), None, Size::for_pixels(128)).is_some(), "the larger still is found");
         assert!(next_cached_still(&root, "abc", 100, Some(7), None, Size::for_pixels(512)).is_none(), "nothing is larger");
@@ -1788,13 +1882,21 @@ mod tests {
     }
 
     #[test]
-    fn the_cache_time_is_read_from_the_png_text_chunks() {
+    fn the_cache_time_is_read_from_the_jpeg_comment() {
         let (_, dir) = folder("text-chunk");
         let path = picture(&dir, 16, 16);
         let pixbuf = gdk_pixbuf::Pixbuf::from_file(&path).unwrap();
-        let data = pixbuf.save_to_bufferv("png", &[("tEXt::rsimgv::MTime", "1234")]).unwrap();
-        assert_eq!(png_text(&data, "rsimgv::MTime"), Some("1234"));
-        assert_eq!(png_text(&data, "Thumb::Missing"), None);
-        assert_eq!(png_text(b"not a png", "rsimgv::MTime"), None);
+        let pixels = Pixels::from_pixbuf(&pixbuf);
+        let data = pixels.jpeg("file:///clip.mp4", 1234, Some(7), None).unwrap();
+        assert!(data.starts_with(&[0xff, 0xd8]), "a JPEG");
+        assert_eq!(thumb_text(&data, "rsimgv::MTime"), Some("1234"));
+        assert_eq!(thumb_text(&data, "rsimgv::Frame"), Some("7"));
+        assert_eq!(thumb_text(&data, "rsimgv::Crop"), Some("auto"));
+        assert_eq!(thumb_text(&data, "Missing"), None);
+        assert_eq!(thumb_text(b"not an image", "rsimgv::MTime"), None);
+        assert!(Pixels::decode(&data).is_some(), "the commented JPEG still decodes");
+        // A PNG cached by an older rsimgv still reads its tag the same way.
+        let png = pixbuf.save_to_bufferv("png", &[("tEXt::rsimgv::MTime", "1234")]).unwrap();
+        assert_eq!(thumb_text(&png, "rsimgv::MTime"), Some("1234"));
     }
 }
