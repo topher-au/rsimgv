@@ -322,12 +322,14 @@ fn should_unlink_socket(bound: Option<(u64, u64)>, current: Option<(u64, u64)>) 
     matches!((bound, current), (Some(bound), Some(current)) if bound == current)
 }
 
-/// Sets the C locale's number format process-wide, once, before any worker thread spawns.
+/// Sets the C locale's number format process-wide.
 ///
 /// libmpv refuses to start unless numbers are formatted the C way, and GTK sets the locale from the
-/// environment at startup. Only the number format changes; text and dates stay localised. This is
-/// process-global state, so it must not be done per-player (concurrently with parse/format work on
-/// other threads): `main` calls it before the application runs.
+/// environment at startup (`gtk_init` calls `setlocale(LC_ALL, "")`, which undoes a call made earlier).
+/// Only the number format changes; text and dates stay localised. This is process-global state, so it must
+/// not be done per-player (concurrently with parse/format work on other threads): `main` calls it before
+/// the application runs and again from the app's startup handler, after GTK init and before any worker
+/// thread or window exists. Calling it more than once at startup is harmless.
 pub fn use_c_numeric_locale() {
     // SAFETY: a plain libc call with static strings; called once at startup on the main thread.
     unsafe {

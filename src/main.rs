@@ -184,6 +184,10 @@ fn main() -> glib::ExitCode {
     let shutdown_server = ipc_server.clone();
     let startup_settings = settings.clone();
     app.connect_startup(move |app| {
+        // GTK init (inside `run`) calls setlocale(LC_ALL, ""), restoring LC_NUMERIC from the environment
+        // and undoing the call at the top of `main`; assert the C numeric locale again, before any window
+        // (and therefore any mpv player or worker) exists.
+        mpv::use_c_numeric_locale();
         load_css();
         register_icons();
         plugins::discover(&startup_settings);
