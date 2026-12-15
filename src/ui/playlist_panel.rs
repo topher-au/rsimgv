@@ -93,6 +93,8 @@ pub struct PlaylistPanel {
     length_column: Rc<RefCell<Option<gtk::ColumnViewColumn>>>,
     /// The filter that keeps the items the search field matches, and the model it filters.
     filter: gtk::CustomFilter,
+    /// How the search filters by favourite, re-applied when a favourite changes.
+    favourite_filter: Rc<Cell<FavouriteFilter>>,
     filtered: gtk::FilterListModel,
     /// Each item's path, with its title and file name in lower case, for the search to match against.
     searchable: Rc<RefCell<HashMap<String, String>>>,
@@ -119,16 +121,22 @@ impl PlaylistPanel {
         let length_column: Rc<RefCell<Option<gtk::ColumnViewColumn>>> = Rc::new(RefCell::new(None));
         let paths = gtk::StringList::new(&[]);
         let query = Rc::new(RefCell::new(String::new()));
+        let favourite_filter = Rc::new(Cell::new(FavouriteFilter::default()));
         let searchable: Rc<RefCell<HashMap<String, String>>> = Rc::new(RefCell::new(HashMap::new()));
         let filter = gtk::CustomFilter::new({
-            let (query, searchable) = (query.clone(), searchable.clone());
+            let (query, searchable, favourite_filter) =
+                (query.clone(), searchable.clone(), favourite_filter.clone());
             move |object| {
                 let query = query.borrow();
-                if query.is_empty() {
+                let wanted = favourite_filter.get();
+                if query.is_empty() && wanted == FavouriteFilter::Any {
                     return true;
                 }
                 let Some(path) = object.downcast_ref::<gtk::StringObject>() else { return false };
-                searchable.borrow().get(path.string().as_str()).is_some_and(|text| text.contains(query.as_str()))
+                let stored = path.string();
+                let text_matches = query.is_empty()
+                    || searchable.borrow().get(stored.as_str()).is_some_and(|text| text.contains(query.as_str()));
+                text_matches && wanted.matches(&Location::from_stored(stored.as_str()))
             }
         });
         let filtered = gtk::FilterListModel::new(Some(paths.clone()), Some(filter.clone()));
@@ -218,8 +226,20 @@ impl PlaylistPanel {
         let entry = gtk::SearchEntry::new();
         entry.set_placeholder_text(Some("Filter the playlist"));
         entry.set_hexpand(true);
-        search.set_child(Some(&entry));
+        let favourites = gtk::DropDown::from_strings(&["All", "Favourites", "Not favourites"]);
+        favourites.set_tooltip_text(Some("Filter by favourite: every item, only favourites, or everything but favourites"));
+        let row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        row.append(&favourites);
+        row.append(&entry);
+        search.set_child(Some(&row));
         search.connect_entry(&entry);
+        favourites.connect_selected_notify({
+            let (favourite_filter, filter) = (favourite_filter.clone(), filter.clone());
+            move |dropdown| {
+                favourite_filter.set(FavouriteFilter::from_index(dropdown.selected()));
+                filter.changed(gtk::FilterChange::Different);
+            }
+        });
         entry.connect_search_changed({
             let (query, filter) = (query.clone(), filter.clone());
             move |entry| {
@@ -229,10 +249,11 @@ impl PlaylistPanel {
         });
         // Closing the search shows every item again.
         search.connect_search_mode_enabled_notify({
-            let entry = entry.clone();
+            let (entry, favourites) = (entry.clone(), favourites.clone());
             move |search| {
                 if !search.is_search_mode() {
                     entry.set_text("");
+                    favourites.set_selected(0);
                 }
             }
         });
@@ -265,6 +286,7 @@ impl PlaylistPanel {
             rows,
             lengths,
             hearts,
+            favourite_filter,
             length_column,
             filter,
             filtered,
@@ -373,6 +395,10 @@ impl PlaylistPanel {
             heart.set_visible(has_heart(&Location::from_stored(heart.widget_name().as_str())));
             true
         });
+        // A favourite made or taken back joins or leaves what a favourite filter shows.
+        if self.favourite_filter.get() != FavouriteFilter::Any {
+            self.filter.changed(gtk::FilterChange::Different);
+        }
     }
 
     /// Whether the keyboard focus is in the panel.
@@ -572,6 +598,35 @@ fn mark_current_row(list_item: &gtk::ListItem, current: bool) {
         row.add_css_class("current-item");
     } else {
         row.remove_css_class("current-item");
+    }
+}
+
+/// How the search filters the playlist by favourite: not at all, only favourites, or everything but favourites.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum FavouriteFilter {
+    #[default]
+    Any,
+    Favourites,
+    NotFavourites,
+}
+
+impl FavouriteFilter {
+    /// The filter the dropdown's choice at `index` asks for. Any other index is `Any`.
+    fn from_index(index: u32) -> Self {
+        match index {
+            1 => Self::Favourites,
+            2 => Self::NotFavourites,
+            _ => Self::Any,
+        }
+    }
+
+    /// Whether the item at `path` is shown under this filter.
+    fn matches(self, path: &Location) -> bool {
+        match self {
+            Self::Any => true,
+            Self::Favourites => has_heart(path),
+            Self::NotFavourites => !has_heart(path),
+        }
     }
 }
 
