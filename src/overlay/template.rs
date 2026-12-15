@@ -10,7 +10,9 @@
 //! - `$$` is a dollar sign, and `\` before any character in a `text` or comparison value makes it literal, such as
 //!   `\}`.
 //!
-//! A property with an empty value counts as having none. A `${` that is never closed is plain text.
+//! A property with an empty value counts as having none. A `${` that is never closed is plain text. Properties
+//! nested deeper than `MAX_DEPTH` are refused: the whole template then parses as an empty one, rather than being
+//! built (and later rendered and dropped) by recursing without bound.
 
 /// A parsed template.
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -25,15 +27,22 @@ enum Node {
     Condition { name: String, negate: bool, comparison: Option<(bool, String)>, body: Template },
 }
 
+/// How deeply properties may nest (`${a:${a:…}}`). Templates in layouts nest a few deep; past this the template
+/// is rejected. The same bound keeps rendering and dropping a template from recursing without bound.
+const MAX_DEPTH: usize = 32;
+
 struct Parser {
     chars: Vec<char>,
     at: usize,
+    /// Set when the depth cap is hit, so the rest of the parse unwinds at once (instead of the offending `${`
+    /// being re-read as text and the text after it re-parsed at nearly the same depth, over and over).
+    too_deep: bool,
 }
 
 impl Parser {
     /// The nodes up to the end of the text, or up to the `}` that closes a `${` when `nested`. The `}` is consumed.
-    /// `None` if a nested template reaches the end of the text without being closed.
-    fn nodes(&mut self, nested: bool) -> Option<Vec<Node>> {
+    /// `None` if a nested template reaches the end of the text without being closed, or past the depth cap.
+    fn nodes(&mut self, nested: bool, depth: usize) -> Option<Vec<Node>> {
         let mut nodes = Vec::new();
         let mut text = String::new();
         while let Some(&c) = self.chars.get(self.at) {
@@ -54,11 +63,12 @@ impl Parser {
                 '$' if self.chars.get(self.at + 1) == Some(&'{') => {
                     let start = self.at;
                     self.at += 2;
-                    match self.property() {
+                    match self.property(depth) {
                         Some(node) => {
                             flush(&mut nodes, &mut text);
                             nodes.push(node);
                         }
+                        None if self.too_deep => return None,
                         None => {
                             // Not closed, so the `${` is text and what follows is read again as the text it is.
                             self.at = start + 2;
@@ -79,8 +89,13 @@ impl Parser {
         Some(nodes)
     }
 
-    /// The property after a `${`, up to its closing `}`.
-    fn property(&mut self) -> Option<Node> {
+    /// The property after a `${`, up to its closing `}`, at nesting `depth`. Past `MAX_DEPTH` the property is
+    /// refused (`too_deep` is set and `None` returned) instead of recursing into its body.
+    fn property(&mut self, depth: usize) -> Option<Node> {
+        if depth >= MAX_DEPTH {
+            self.too_deep = true;
+            return None;
+        }
         let negate_or_condition = match self.chars.get(self.at) {
             Some('?') => Some(false),
             Some('!') => Some(true),
@@ -103,7 +118,7 @@ impl Parser {
                 }
                 ':' => {
                     self.at += 1;
-                    let body = Template(self.nodes(true)?);
+                    let body = Template(self.nodes(true, depth + 1)?);
                     let name = name.trim().to_owned();
                     return Some(match negate_or_condition {
                         Some(negate) => Node::Condition { name, negate, comparison, body },
@@ -155,25 +170,35 @@ fn flush(nodes: &mut Vec<Node>, text: &mut String) {
 
 impl Template {
     pub fn parse(source: &str) -> Self {
-        let mut parser = Parser { chars: source.chars().collect(), at: 0 };
-        Self(parser.nodes(false).unwrap_or_default())
+        let mut parser = Parser { chars: source.chars().collect(), at: 0, too_deep: false };
+        let nodes = parser.nodes(false, 0);
+        // Past the depth cap the template is rejected whole, as an empty one.
+        if parser.too_deep {
+            Self::default()
+        } else {
+            Self(nodes.unwrap_or_default())
+        }
     }
 
     /// The text the template makes, with each property's value from `lookup`.
     pub fn render(&self, lookup: &dyn Fn(&str) -> Option<String>) -> String {
         let mut out = String::new();
-        self.render_into(&mut out, lookup);
+        self.render_into(&mut out, lookup, 0);
         out
     }
 
-    fn render_into(&self, out: &mut String, lookup: &dyn Fn(&str) -> Option<String>) {
+    fn render_into(&self, out: &mut String, lookup: &dyn Fn(&str) -> Option<String>, depth: usize) {
+        // Parsed templates are already within the cap; this keeps rendering bounded however a template was made.
+        if depth > MAX_DEPTH {
+            return;
+        }
         let value = |name: &str| lookup(name).filter(|value| !value.is_empty());
         for node in &self.0 {
             match node {
                 Node::Text(text) => out.push_str(text),
                 Node::Value { name, fallback } => match value(name) {
                     Some(value) => out.push_str(&value),
-                    None => fallback.render_into(out, lookup),
+                    None => fallback.render_into(out, lookup, depth + 1),
                 },
                 Node::Condition { name, negate, comparison, body } => {
                     let actual = value(name);
@@ -182,7 +207,7 @@ impl Template {
                         None => actual.is_some() != *negate,
                     };
                     if show {
-                        body.render_into(out, lookup);
+                        body.render_into(out, lookup, depth + 1);
                     }
                 }
             }
@@ -258,6 +283,19 @@ mod tests {
         assert_eq!(render("$$${time}"), "$1:23");
         assert_eq!(render("${missing:a\\}b}"), "a}b");
         assert_eq!(render("100%"), "100%");
+    }
+
+    #[test]
+    fn deeply_nested_templates_are_rejected_rather_than_recursed_into() {
+        let nested = |depth: usize| format!("{}{}{}", "${a:".repeat(depth), "x", "}".repeat(depth));
+        assert_eq!(Template::parse(&nested(10)).render(&|_| None), "x", "nesting within the cap still works");
+        assert_eq!(Template::parse(&nested(MAX_DEPTH)).render(&|_| None), "x", "and so does nesting up to the cap");
+        // Far past the cap the template is rejected whole (it renders as empty), promptly and without overflowing
+        // the stack in parsing, rendering or dropping — this test completing at all is half the assertion.
+        let deep = Template::parse(&nested(100));
+        assert_eq!(deep.render(&|_| None), "");
+        drop(deep);
+        drop(Template::parse(&nested(MAX_DEPTH)));
     }
 
     #[test]

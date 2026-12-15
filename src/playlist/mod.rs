@@ -37,8 +37,9 @@ pub struct Playlist {
     source: Option<Location>,
 }
 
-/// Two playlists are the same when their items, orders, current item, titles and played items are. The file a playlist
-/// was loaded from or saved to is where it goes next, not part of what the playlist holds, so it is not compared.
+/// Two playlists are the same when their items, orders, current item, titles, durations and played items are. The
+/// file a playlist was loaded from or saved to is where it goes next, not part of what the playlist holds, so it is
+/// not compared.
 impl PartialEq for Playlist {
     fn eq(&self, other: &Self) -> bool {
         self.items == other.items
@@ -46,6 +47,7 @@ impl PartialEq for Playlist {
             && self.members == other.members
             && self.current == other.current
             && self.titles == other.titles
+            && self.durations == other.durations
             && self.played == other.played
     }
 }
@@ -97,7 +99,11 @@ impl Playlist {
     }
 
     /// Gives the item at `path` the title `title`, or, if `title` is empty or is its file name, takes the title back.
+    /// A path that is not in the playlist is left alone, so a title cannot outlive the item or wait for it to be added.
     pub fn set_title(&mut self, path: &Location, title: &str) {
+        if !self.members.contains(path) {
+            return;
+        }
         let title = title.trim();
         if title.is_empty() || title == format::default_title(path) {
             self.titles.remove(path);
@@ -315,6 +321,7 @@ impl Playlist {
         self.members = self.items.iter().cloned().collect();
         let members = &self.members;
         self.played.retain(|item| members.contains(item));
+        self.titles.retain(|item, _| members.contains(item));
         self.durations.retain(|item, _| members.contains(item));
         let last = self.len().checked_sub(1);
         self.current = self.current.zip(last).map(|(current, last)| (current - gone_before_current).min(last));
@@ -525,7 +532,7 @@ pub fn save() -> io::Result<()> {
     if let Some(parent) = file.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    crate::storage::atomic_file::write(&file, text.as_bytes())
+    crate::storage::atomic_file::write_with_mode(&file, text.as_bytes(), 0o600)
 }
 
 #[cfg(test)]
@@ -828,6 +835,24 @@ mod tests {
         assert_eq!(list.title(&crate::vfs::Location::local("/a")), "Sunset");
         list.set_title(&crate::vfs::Location::local("/a"), "   ");
         assert_eq!(list.title(&crate::vfs::Location::local("/a")), "a", "an empty title takes the file name back");
+    }
+
+    #[test]
+    fn a_removed_item_comes_back_with_its_file_name_and_no_duration() {
+        let mut list = playlist(&["a", "b"]);
+        list.set_title(&Location::local("/b"), "Second");
+        list.set_duration(&Location::local("/b"), 12.0);
+        assert!(list.remove_at(1));
+        assert_eq!(list.custom_title(&Location::local("/b")), None, "its title goes with it");
+        assert_eq!(list.add(paths(&["b"])), 1);
+        assert_eq!(list.title(&Location::local("/b")), "b", "the file name again, not the old title");
+        assert_eq!(list.duration(&Location::local("/b")), None);
+        assert_eq!(list, playlist(&["a", "b"]), "it is the fresh playlist again, durations included");
+        // A title cannot be given before the item is there to hold it.
+        list.set_title(&Location::local("/outside"), "Nope");
+        assert_eq!(list.custom_title(&Location::local("/outside")), None);
+        list.add(paths(&["outside"]));
+        assert_eq!(list.title(&Location::local("/outside")), "outside");
     }
 
     #[test]

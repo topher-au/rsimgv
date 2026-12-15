@@ -2,21 +2,35 @@
 //! it, and its last subfolder's deepest last descendant comes before it. Pure apart from `child_directories`, which
 //! reads the disk; the traversal takes the child lookup as a parameter so it can be tested on a made-up tree.
 
+use std::collections::HashSet;
+
 use super::natural_cmp;
 use crate::vfs::{blocking, Child, FileKind, Location};
 
+/// How far below the folder a walk goes. A real tree is far shallower; the cap is what stops a tree that loops back
+/// on itself (through a link a provider follows, say) or is absurdly deep from being walked for ever, and recursion
+/// in `media_files` is iterative so the stack is not the limit either way.
+const MAX_DEPTH: usize = 128;
+
 /// The subfolders of `folder`, in the order the tree shows them. Hidden folders are left out unless `show_hidden`.
 pub fn child_directories(folder: &Location, show_hidden: bool) -> Vec<Location> {
-    let mut children: Vec<(String, Location)> = blocking::children(folder)
-        .unwrap_or_default()
-        .into_iter()
+    let children = blocking::children(folder).unwrap_or_default();
+    subdirectories(folder, &children, show_hidden)
+}
+
+/// The subfolders among one snapshot of `folder`'s children, in the order the tree shows them, hidden ones left
+/// out unless `show_hidden`. Taking the snapshot once means the files and subfolders a walk sees in a folder are
+/// the same moment's listing, however the folder changes while it is being read.
+fn subdirectories(folder: &Location, children: &[Child], show_hidden: bool) -> Vec<Location> {
+    let mut directories: Vec<(String, Location)> = children
+        .iter()
         // A symbolic link is not followed, so a link back up the tree cannot make the walk endless.
         .filter(|child| child.kind == FileKind::Directory)
         .map(|child| (child.name.to_string_lossy().into_owned(), folder.join(&child.name)))
         .filter(|(name, _)| show_hidden || !name.starts_with('.'))
         .collect();
-    children.sort_by(|(a, _), (b, _)| natural_cmp(a, b));
-    children.into_iter().map(|(_, location)| location).collect()
+    directories.sort_by(|(a, _), (b, _)| natural_cmp(a, b));
+    directories.into_iter().map(|(_, location)| location).collect()
 }
 
 /// Whether `child` of `folder` is a file, or a link to one.
@@ -56,7 +70,14 @@ pub fn previous_folder(current: &Location, children: &dyn Fn(&Location) -> Vec<L
         return Some(parent);
     }
     let mut folder = siblings[index - 1].clone();
-    while let Some(last) = children(&folder).pop() {
+    // Descend to the deepest last descendant, but stop at the depth cap or where the descent comes back to a
+    // folder already seen: a tree (or a provider) that loops cannot make this go on for ever.
+    let mut seen: HashSet<Location> = HashSet::from([current.clone(), folder.clone()]);
+    for _ in 0..MAX_DEPTH {
+        let Some(last) = children(&folder).pop() else { break };
+        if !seen.insert(last.clone()) {
+            break;
+        }
         folder = last;
     }
     Some(folder)
@@ -97,19 +118,35 @@ pub fn has_media(folder: &Location, filter: MediaFilter) -> bool {
 /// The pictures and videos in `folder` and the folders under it, depth first, each folder's in name order. Hidden files
 /// and folders are left out unless `show_hidden`. This reads the disk, so it runs on a worker thread.
 pub fn media_files(folder: &Location, show_hidden: bool) -> Vec<Location> {
-    let mut files: Vec<(String, Location)> = blocking::children(folder)
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|child| {
-            let name = child.name.to_string_lossy();
-            (show_hidden || !name.starts_with('.')) && is_media_name(&name) && is_file(folder, child)
-        })
-        .map(|child| (child.name.to_string_lossy().into_owned(), folder.join(&child.name)))
-        .collect();
-    files.sort_by(|(a, _), (b, _)| natural_cmp(a, b));
-    let mut found: Vec<Location> = files.into_iter().map(|(_, location)| location).collect();
-    for child in child_directories(folder, show_hidden) {
-        found.extend(media_files(&child, show_hidden));
+    // The same depth-first order the recursive walk gave: a folder's own files (in name order) first, then each
+    // subfolder's files in turn. An explicit stack keeps a deep tree off the call stack, the visited set keeps a
+    // folder reached twice (a loop, or a name listed twice) to one visit, and `MAX_DEPTH` bounds the descent.
+    let mut found: Vec<Location> = Vec::new();
+    let mut visited: HashSet<Location> = HashSet::from([folder.clone()]);
+    let mut stack: Vec<(Location, usize)> = vec![(folder.clone(), 0)];
+    while let Some((dir, depth)) = stack.pop() {
+        // One snapshot of the folder feeds both its files and its subfolders.
+        let children = blocking::children(&dir).unwrap_or_default();
+        let mut files: Vec<(String, Location)> = children
+            .iter()
+            .filter(|child| {
+                let child = *child;
+                let name = child.name.to_string_lossy();
+                (show_hidden || !name.starts_with('.')) && is_media_name(&name) && is_file(&dir, child)
+            })
+            .map(|child| (child.name.to_string_lossy().into_owned(), dir.join(&child.name)))
+            .collect();
+        files.sort_by(|(a, _), (b, _)| natural_cmp(a, b));
+        found.extend(files.into_iter().map(|(_, location)| location));
+        if depth >= MAX_DEPTH {
+            continue;
+        }
+        // Reversed, so the first subfolder is on top of the stack and visited next.
+        for subfolder in subdirectories(&dir, &children, show_hidden).into_iter().rev() {
+            if visited.insert(subfolder.clone()) {
+                stack.push((subfolder, depth + 1));
+            }
+        }
     }
     found
 }
@@ -121,8 +158,13 @@ pub fn next_media_folder(
     has_media: &dyn Fn(&Location) -> bool,
 ) -> Option<Location> {
     let mut folder = current.clone();
+    let mut seen: HashSet<Location> = HashSet::from([current.clone()]);
     loop {
         folder = next_folder(&folder, children)?;
+        // In a looping tree a folder could be stepped to twice; that is the end of the walk, not a new visit.
+        if !seen.insert(folder.clone()) {
+            return None;
+        }
         if has_media(&folder) {
             return Some(folder);
         }
@@ -136,8 +178,12 @@ pub fn previous_media_folder(
     has_media: &dyn Fn(&Location) -> bool,
 ) -> Option<Location> {
     let mut folder = current.clone();
+    let mut seen: HashSet<Location> = HashSet::from([current.clone()]);
     loop {
         folder = previous_folder(&folder, children)?;
+        if !seen.insert(folder.clone()) {
+            return None;
+        }
         if has_media(&folder) {
             return Some(folder);
         }
@@ -219,5 +265,44 @@ mod tests {
         assert_eq!(previous_folder(&Location::local("/home/user1"), &children), Some(Location::local("/home")));
         assert_eq!(previous_folder(&Location::local("/"), &children), None);
         assert_eq!(next_folder(&Location::local("/home/user3"), &children), None);
+    }
+
+    #[test]
+    fn a_tree_that_loops_back_on_itself_does_not_descend_for_ever() {
+        // `/x/y`'s last subfolder is `/x` again: the descent stops where it would revisit a folder.
+        let root = Location::local("/");
+        let x = Location::local("/x");
+        let y = Location::local("/x/y");
+        let current = Location::local("/current");
+        let mut tree = HashMap::new();
+        tree.insert(root, vec![x.clone(), current.clone()]);
+        tree.insert(x.clone(), vec![y.clone()]);
+        tree.insert(y, vec![x]);
+        let children = lookup(&tree);
+        assert_eq!(previous_folder(&current, &children), Some(Location::local("/x/y")));
+        // Stepping for media over the same loop ends instead of going round it.
+        assert_eq!(previous_media_folder(&current, &children, &|_| false), None);
+        assert_eq!(next_media_folder(&current, &children, &|_| false), None);
+    }
+
+    #[test]
+    fn the_descent_down_a_deep_tree_is_bounded() {
+        // A chain of `MAX_DEPTH + 10` folders under the previous sibling: the descent stops at the cap.
+        let root = Location::local("/");
+        let start = Location::local("/start");
+        let current = Location::local("/current");
+        let mut tree = HashMap::new();
+        tree.insert(root, vec![start.clone(), current.clone()]);
+        let mut folder = start.clone();
+        let mut deepest = start.clone();
+        for _ in 0..(MAX_DEPTH + 10) {
+            let next = folder.join("d");
+            tree.insert(folder, vec![next.clone()]);
+            folder = next;
+            deepest = folder.clone();
+        }
+        let children = lookup(&tree);
+        let stopped = previous_folder(&current, &children).expect("a folder before current");
+        assert_eq!(stopped.ancestors().count(), deepest.ancestors().count() - 10, "stopped {MAX_DEPTH} descents down, short of the deepest folder");
     }
 }

@@ -17,6 +17,10 @@ pub const LOCAL_SCHEME: &str = "file";
 /// What separates a container's location from the path inside it.
 const BOUNDARY: &str = "!/";
 
+/// How many containers may nest inside one another in a URI. Archives nest a handful deep in practice; a URI
+/// claiming more is refused rather than parsed by recursing without bound.
+const MAX_CONTAINER_DEPTH: usize = 32;
+
 #[derive(Clone)]
 pub struct Location(Arc<Inner>);
 
@@ -69,31 +73,45 @@ impl Location {
 
     /// The location a URI names, or `None` if it is not a URI that can name one.
     pub fn from_uri(text: &str) -> Option<Self> {
-        let (scheme, rest) = split_scheme(text)?;
-        if scheme == LOCAL_SCHEME {
-            let path = match rest.strip_prefix("//") {
-                Some(rest) => {
-                    let rest = rest.strip_prefix("localhost").unwrap_or(rest);
-                    rest.starts_with('/').then_some(rest)?
+        // Container URIs nest (`zip:zip:file:///a.zip!/b.cbz!/x.jpg`): peel each layer off from the outside in,
+        // remembering its scheme and the path inside it, parse the innermost location, then wrap the layers back
+        // on in reverse. Iteratively, and no deeper than `MAX_CONTAINER_DEPTH`.
+        let mut layers: Vec<(String, String)> = Vec::new();
+        let mut current = text;
+        let base = loop {
+            let (scheme, rest) = split_scheme(current)?;
+            if scheme == LOCAL_SCHEME {
+                let path = match rest.strip_prefix("//") {
+                    Some(rest) => {
+                        let rest = rest.strip_prefix("localhost").unwrap_or(rest);
+                        rest.starts_with('/').then_some(rest)?
+                    }
+                    None => rest.starts_with('/').then_some(rest)?,
+                };
+                break Self::local(OsString::from_vec(decode(path)));
+            }
+            if let Some(rest) = rest.strip_prefix("//") {
+                let (authority, path) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
+                break Self::remote(format!("{scheme}://{authority}/{}", normalise(path)));
+            }
+            if let Some(boundary) = rest.rfind(BOUNDARY) {
+                if layers.len() >= MAX_CONTAINER_DEPTH {
+                    return None;
                 }
-                None => rest.starts_with('/').then_some(rest)?,
-            };
-            return Some(Self::local(OsString::from_vec(decode(path))));
-        }
-        if let Some(rest) = rest.strip_prefix("//") {
-            let (authority, path) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
-            return Some(Self::remote(format!("{scheme}://{authority}/{}", normalise(path))));
-        }
-        if let Some(boundary) = rest.rfind(BOUNDARY) {
-            let outer = Self::from_uri(&rest[..boundary])?;
-            let inner = normalise(&rest[boundary + BOUNDARY.len()..]);
-            return Some(Self::remote(format!("{scheme}:{}{BOUNDARY}{inner}", outer.uri())));
-        }
-        // A bare scheme, or one slash after it, is the root of what the scheme names.
-        if rest.is_empty() || rest.starts_with('/') {
-            return Some(Self::remote(format!("{scheme}:///{}", normalise(rest))));
-        }
-        None
+                let inner = normalise(&rest[boundary + BOUNDARY.len()..]);
+                layers.push((scheme, inner));
+                current = &rest[..boundary];
+                continue;
+            }
+            // A bare scheme, or one slash after it, is the root of what the scheme names.
+            if rest.is_empty() || rest.starts_with('/') {
+                break Self::remote(format!("{scheme}:///{}", normalise(rest)));
+            }
+            return None;
+        };
+        Some(layers.into_iter().rev().fold(base, |location, (scheme, inner)| {
+            Self::remote(format!("{scheme}:{}{BOUNDARY}{inner}", location.uri()))
+        }))
     }
 
     /// The root of the inside of the container at `outer`, as the provider of `scheme` sees it.
@@ -486,6 +504,20 @@ mod tests {
         let chain: Vec<String> = file.ancestors().map(|at| at.name()).collect();
         assert_eq!(chain, ["x.jpg", "b.cbz", "a.zip", "/"]);
         assert!(file.starts_with(&Location::local("/a.zip")));
+    }
+
+    #[test]
+    fn containers_nested_past_the_cap_are_refused() {
+        let nest = |depth: usize| {
+            let mut text = "file:///a.zip".to_owned();
+            for _ in 0..depth {
+                text = format!("zip:{text}!/x");
+            }
+            text
+        };
+        assert_eq!(uri(&nest(MAX_CONTAINER_DEPTH)).uri(), nest(MAX_CONTAINER_DEPTH), "nesting up to the cap parses");
+        assert_eq!(Location::from_uri(&nest(MAX_CONTAINER_DEPTH + 1)), None, "past the cap is refused, not recursed into");
+        assert_eq!(Location::from_uri(&nest(4 * MAX_CONTAINER_DEPTH)), None);
     }
 
     #[test]

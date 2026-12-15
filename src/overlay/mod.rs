@@ -997,6 +997,8 @@ impl Element {
     fn from_json(value: &Value) -> Option<Self> {
         let object = value.as_object()?;
         let text = |key: &str| object.get(key).and_then(Value::as_str);
+        // A string the element keeps, cut down to `MAX_STRING_LEN` (see `bounded_string`).
+        let owned = |key: &str| text(key).map(bounded_string);
         // The seek display is part of the video controls now, so a layout that still has one leaves it out.
         if matches!(text("kind"), Some("seek" | "progress")) {
             return None;
@@ -1010,11 +1012,11 @@ impl Element {
         };
         let kind = Kind::from_name(text("kind").unwrap_or_default());
         let mut element = Element::of_kind(kind, text("slot").and_then(Slot::from_name).unwrap_or(Slot::TOP_LEFT));
-        if let Some(name) = text("name") {
-            element.name = name.to_owned();
+        if let Some(name) = owned("name") {
+            element.name = name;
         }
-        if let Some(template) = text("template") {
-            element.template = template.to_owned();
+        if let Some(template) = owned("template") {
+            element.template = template;
         }
         element.enabled = flag("enabled", true);
         element.bar = flag("bar", element.bar);
@@ -1045,7 +1047,7 @@ impl Element {
             element.rotation_format = RotationFormat::from_name(format);
         }
         if let Some(parts) = object.get("parts").and_then(Value::as_array) {
-            element.parts = parts.iter().filter_map(Value::as_str).map(str::to_owned).collect();
+            element.parts = parts.iter().filter_map(Value::as_str).take(MAX_PARTS).map(bounded_string).collect();
         }
         if let Some(visibility) = text("visibility") {
             element.visibility = match visibility {
@@ -1069,16 +1071,16 @@ impl Element {
         element.style.min_height = whole("min-height", element.style.min_height, MIN_SIZE_RANGE);
         element.fade = flag("fade", element.fade);
         element.fade_ms = whole("fade-ms", element.fade_ms, FADE_RANGE);
-        if let Some(template) = text("filename-template") {
-            element.filename_template = template.to_owned();
+        if let Some(template) = owned("filename-template") {
+            element.filename_template = template;
         }
         if let Some(wrap) = text("filename-wrap") {
             element.filename_wrap = FilenameWrap::from_name(wrap);
         }
         element.filename_chars = whole("filename-max-chars", element.filename_chars, FILENAME_CHARS_RANGE);
         element.filename_font_size = number("filename-font-size", element.filename_font_size, (0.0, FONT_SIZE_RANGE.1));
-        if let Some(color) = text("filename-color") {
-            element.filename_color = color.to_owned();
+        if let Some(color) = owned("filename-color") {
+            element.filename_color = color;
         }
         element.filename_opacity = number("filename-opacity", element.filename_opacity, (0.0, 1.0));
         if let Some(icons) = text("icon-style") {
@@ -1088,17 +1090,17 @@ impl Element {
             element.overflow = if overflow == "wait" { Overflow::Wait } else { Overflow::PushOut };
         }
         let style = &mut element.style;
-        if let Some(family) = text("font") {
-            style.font_family = family.to_owned();
+        if let Some(family) = owned("font") {
+            style.font_family = family;
         }
         style.font_size = number("font-size", style.font_size, FONT_SIZE_RANGE);
         style.text_opacity = number("text-opacity", style.text_opacity, (0.0, 1.0));
         style.background_opacity = number("background-opacity", style.background_opacity, (0.0, 1.0));
-        if let Some(color) = text("text-color") {
-            style.text_color = color.to_owned();
+        if let Some(color) = owned("text-color") {
+            style.text_color = color;
         }
-        if let Some(color) = text("background") {
-            style.background = color.to_owned();
+        if let Some(color) = owned("background") {
+            style.background = color;
         }
         style.radius = whole("radius", style.radius, RADIUS_RANGE);
         style.padding = whole("padding", style.padding, PADDING_RANGE);
@@ -1109,20 +1111,40 @@ impl Element {
         style.stroke_on = flag("stroke-on", had_stroke);
         style.shadow_on = flag("shadow-on", style.shadow_on);
         style.stroke_width = number("stroke-width", style.stroke_width, (0.5, STROKE_RANGE.1)).max(0.5);
-        if let Some(color) = text("stroke-color") {
-            style.stroke_color = color.to_owned();
+        if let Some(color) = owned("stroke-color") {
+            style.stroke_color = color;
         }
         style.text_shadow = flag("text-shadow", style.text_shadow);
         style.box_shadow = flag("box-shadow", style.box_shadow);
         style.shadow_x = number("shadow-x", style.shadow_x, SHADOW_OFFSET_RANGE);
         style.shadow_y = number("shadow-y", style.shadow_y, SHADOW_OFFSET_RANGE);
         style.shadow_blur = number("shadow-blur", style.shadow_blur, SHADOW_BLUR_RANGE);
-        if let Some(color) = text("shadow-color") {
-            style.shadow_color = color.to_owned();
+        if let Some(color) = owned("shadow-color") {
+            style.shadow_color = color;
         }
         style.shadow_opacity = number("shadow-opacity", style.shadow_opacity, (0.0, 1.0));
         Some(element)
     }
+}
+
+/// What a layout loaded from JSON is kept to: the most elements it keeps, the most parts of an element it keeps,
+/// and the most bytes of any one string (a template, a colour, a name…) it keeps. A layout is settable over IPC
+/// (`viewer.overlay-layout`), so its size at load is bounded here rather than trusted; well within these, a layout
+/// is untouched. Sizes past them are cut down, as out-of-range numbers are clamped, not rejected.
+const MAX_ELEMENTS: usize = 128;
+const MAX_PARTS: usize = 16;
+const MAX_STRING_LEN: usize = 4096;
+
+/// `text` cut down to `MAX_STRING_LEN` bytes, not splitting a character.
+fn bounded_string(text: &str) -> String {
+    if text.len() <= MAX_STRING_LEN {
+        return text.to_owned();
+    }
+    let mut end = MAX_STRING_LEN;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text[..end].to_owned()
 }
 
 /// The space between the frame's edge and the elements, in pixels, unless a place says otherwise, and the most it can be.
@@ -1173,12 +1195,15 @@ impl Layout {
         layout.to_string()
     }
 
-    /// The layout `text` says, or `None` if it is not a layout. An element that is not an object is left out.
+    /// The layout `text` says, or `None` if it is not a layout. An element that is not an object is left out. A
+    /// layout past `MAX_ELEMENTS` elements is cut down to that many (see the `MAX_` constants above).
     pub fn from_json(text: &str) -> Option<Self> {
         let value: Value = serde_json::from_str(text).ok()?;
         let object: &Map<String, Value> = value.as_object()?;
         let elements = object.get("elements")?.as_array()?;
-        let mut layout = Self { elements: elements.iter().filter_map(Element::from_json).collect(), ..Self::default() };
+        // `take` first, so a layout claiming absurd numbers of elements is not built in full only to be cut down.
+        let kept: Vec<Element> = elements.iter().filter_map(Element::from_json).take(MAX_ELEMENTS).collect();
+        let mut layout = Self { elements: kept, ..Self::default() };
         if let Some(margins) = object.get("margins").and_then(Value::as_object) {
             for slot in Slot::all() {
                 if let Some(margin) = margins.get(&slot.name()).and_then(Value::as_f64) {
@@ -1521,5 +1546,19 @@ mod tests {
         assert_eq!(element.items, Items::Pictures, "a slideshow waits on pictures");
         assert_eq!(layout.elements[1].text_template(), "", "without text there is none to write");
         assert_eq!(Layout::from_json(&layout.to_json()), Some(layout));
+    }
+
+    #[test]
+    fn a_loaded_layout_is_capped_in_elements_parts_and_strings() {
+        let many: Vec<Value> = (0..MAX_ELEMENTS + 5).map(|_| json!({"template": "x"})).collect();
+        let layout = Layout::from_json(&json!({"elements": many}).to_string()).unwrap();
+        assert_eq!(layout.elements.len(), MAX_ELEMENTS, "elements past the cap are left out");
+
+        let parts: Vec<Value> = (0..MAX_PARTS + 4).map(|index| json!(format!("part{index}"))).collect();
+        let long = "x".repeat(MAX_STRING_LEN + 100);
+        let layout = Layout::from_json(&json!({"elements": [{"kind": "status", "parts": parts, "template": long}]}).to_string()).unwrap();
+        assert_eq!(layout.elements[0].parts.len(), MAX_PARTS, "parts past the cap are left out");
+        assert_eq!(layout.elements[0].template.len(), MAX_STRING_LEN, "a string past the cap is cut down to it");
+        assert_eq!(Layout::from_json(&layout.to_json()), Some(layout), "and the capped layout saves and loads as itself");
     }
 }
