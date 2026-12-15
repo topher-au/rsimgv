@@ -662,6 +662,8 @@ mod imp {
         pub(super) watch_shown: Cell<(u64, u64, bool, u8)>,
         /// The rating of the item shown, from 1 to 100, from the viewing history.
         pub(super) watch_rating: Cell<Option<u8>>,
+        /// What another system knows of the item shown, looked up through its filesystem, if it was asked.
+        pub(super) enrichment: RefCell<Option<vfs::Enrichment>>,
         /// Where the video controls sit, and the drag that is moving them, with the layout and width it started from.
         pub(super) controls_layout: Cell<ControlsLayout>,
         pub(super) controls_drag: Cell<Option<(ControlsDrag, ControlsLayout, f64)>>,
@@ -2406,7 +2408,13 @@ impl MediaViewer {
         );
         let (views, watched) = self.watch_totals();
         values.insert("views", views.to_string());
-        values.insert("rating", imp.watch_rating.get().map_or_else(String::new, rating_text));
+        values.insert(
+            "rating",
+            imp.watch_rating
+                .get()
+                .or_else(|| imp.enrichment.borrow().as_ref().and_then(|enriched| enriched.rating))
+                .map_or_else(String::new, rating_text),
+        );
         values.insert("watch-time", format_duration(watched));
         // The history as the widget shows it, each part left out while the settings do not count it, or it is empty.
         let history = imp.history.get();
@@ -3124,9 +3132,17 @@ impl MediaViewer {
     /// them.
     fn refresh_watch_stats(&self) {
         let imp = self.imp();
-        let (views, seconds) = self.watch_totals();
+        let (mut views, mut seconds) = self.watch_totals();
         let show = imp.history.get().show_stats;
-        let rating = imp.watch_rating.get();
+        // What another system holds fills in only where rsimgv holds nothing of its own.
+        let enriched = imp.enrichment.borrow();
+        if views == 0 && seconds < 0.5 {
+            if let Some(enriched) = enriched.as_ref() {
+                views = enriched.views;
+                seconds = enriched.watched_seconds;
+            }
+        }
+        let rating = imp.watch_rating.get().or_else(|| enriched.as_ref().and_then(|enriched| enriched.rating));
         let signature = (views, seconds.floor() as u64, show, rating.unwrap_or(0));
         if imp.watch_shown.get() == signature {
             return;
@@ -3208,16 +3224,31 @@ impl MediaViewer {
         imp.status_name.set_label(&path.file_name().map_or_else(String::new, |name| name.to_string_lossy().into_owned()));
         imp.status_tags.set_label("");
         imp.status_tags.set_visible(false);
-        // The file is read on a worker, so a slow or remote file does not hold up the viewer.
+        *imp.enrichment.borrow_mut() = None;
+        // The file is read on a worker, so a slow or remote file does not hold up the viewer. What another
+        // system knows of it is looked up there too, by what the file is: a local file Stash also has is found
+        // by its hash, and its tags, rating and watching there fill in what rsimgv does not hold.
         let stat_path = path.clone();
         let weak = self.downgrade();
         glib::spawn_future_local(async move {
             let stat = vfs::stat(&stat_path).await.map(|file| (file.size, file.modified.unwrap_or_default(), file.tags));
+            let enriched = vfs::enrich(&stat_path).await;
             let Some(viewer) = weak.upgrade() else { return };
+            if viewer.shown_path().as_ref() != Some(&path) {
+                return;
+            }
+            *viewer.imp().enrichment.borrow_mut() = enriched.clone();
             // The file is only shown if it is still the one shown when its stat returns.
             if let Ok((size, mtime, tags)) = stat {
+                let tags = if tags.is_empty() {
+                    enriched.as_ref().map_or_else(Vec::new, |enriched| enriched.tags.clone())
+                } else {
+                    tags
+                };
                 viewer.show_file_status(&path, size, mtime, &tags);
             }
+            viewer.refresh_watch_stats();
+            viewer.refresh_overlay();
         });
     }
 
@@ -3650,6 +3681,7 @@ impl MediaViewer {
         self.finish_watch_session();
         imp.watch_hash.take();
         imp.watch_rating.set(None);
+        imp.enrichment.borrow_mut().take();
         imp.watch_stored.set((0, 0.0));
         imp.watch_session.set(WatchSession::default());
         imp.watch_last_tick.set(None);

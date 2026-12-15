@@ -70,8 +70,8 @@ GROUPS = {
     "Tags": ("findTags", "tags", "id name", "tags"),
 }
 
-SCENE_FIELDS = "id title tags { id name } files { path size mod_time fingerprints { type value } }"
-IMAGE_FIELDS = """id title tags { id name } visual_files {
+SCENE_FIELDS = "id title rating100 tags { id name } files { path size mod_time fingerprints { type value } }"
+IMAGE_FIELDS = """id title rating100 tags { id name } visual_files {
     ... on ImageFile { path size mod_time fingerprints { type value } }
     ... on VideoFile { path size mod_time fingerprints { type value } }
 }"""
@@ -259,6 +259,7 @@ def file_entry(kind, item):
         "path": file["path"],
         "oshash": next((found.get("value") for found in fingerprints if found.get("type") == "oshash"), None),
         "tags": [tag["name"] for tag in item.get("tags") or [] if tag.get("name")],
+        "rating": item.get("rating100"),
     }
 
 
@@ -309,6 +310,10 @@ class StashFilesystem:
         self.detail_queries = {}
         # The hash of each local file looked at, by path, with the size and modification time it was worked out at.
         self.hashes = {}
+        # What was looked up of each scene and image for a file elsewhere, by kind and id, with when.
+        self.enriched = {}
+        # The sync that matches a file on this computer to its scene, set by the plugin once it is made.
+        self.sync = None
 
     def remember(self, kind, number, entry):
         with self.lock:
@@ -458,6 +463,51 @@ class StashFilesystem:
             groups.append(("Stash could not give everything", [("Error", error) for error in errors]))
         return groups
 
+    def enrich(self, uri):
+        """What the server knows of the file at ``uri``, wherever it is: its tags, rating, plays and time
+        watched, as a dictionary, or None if the server has no scene or image that is this file. A file on
+        this computer is matched to its scene by its oshash, as syncing matches it. Asked for the item in
+        front of the user, so what was found is believed for a while."""
+        named = scene_of(uri)
+        if named is not None:
+            kind, number = named
+        elif self.sync is not None:
+            try:
+                scene_id = self.sync.find_scene(uri)
+            except Exception:
+                return None
+            if scene_id is None:
+                return None
+            kind, number = "s", scene_id
+        else:
+            return None
+        key = (kind, str(number))
+        with self.lock:
+            known = self.enriched.get(key)
+        if known and time.monotonic() - known[0] < FRESH_SECONDS:
+            return dict(known[1])
+        if kind == "s":
+            operation = "findScene"
+            fields = "id rating100 play_count play_duration play_history tags { id name }"
+        else:
+            operation = "findImage"
+            fields = "id rating100 tags { id name }"
+        item = self.server.query(f"query($id: ID) {{ {operation}(id: $id) {{ {fields} }} }}", {"id": number})[operation]
+        if item is None:
+            return None
+        history = item.get("play_history") or []
+        found = {
+            "tags": [tag["name"] for tag in item.get("tags") or [] if tag.get("name")],
+            "rating": item.get("rating100"),
+            "views": item.get("play_count") or len(history),
+            "watched_seconds": float(item.get("play_duration") or 0),
+        }
+        with self.lock:
+            if len(self.enriched) >= MAX_REMEMBERED:
+                self.enriched.clear()
+            self.enriched[key] = (time.monotonic(), found)
+        return dict(found)
+
     def tags(self, uri):
         """The names of the tags of the scene or image at ``uri``."""
         what, found = classify(uri)
@@ -477,10 +527,20 @@ class StashFilesystem:
         """Gives the scene or image at ``uri`` exactly ``tags``: names the server has no tag for yet are made
         there, and only the tags added and taken away are changed. What was remembered of the file is forgotten,
         and its folder is told it changed."""
-        what, found = classify(uri)
-        if what != "file":
+        named = scene_of(uri)
+        if named is not None:
+            kind, number = named
+        elif self.sync is not None:
+            # A file on this computer that the server also has, matched by its oshash.
+            try:
+                scene_id = self.sync.find_scene(uri)
+            except Exception:
+                scene_id = None
+            if scene_id is None:
+                raise FileNotFoundError(uri)
+            kind, number = "s", scene_id
+        else:
             raise FileNotFoundError(uri)
-        kind, number = found
         wanted, seen = [], set()
         for name in tags:
             name = str(name).strip()
@@ -514,6 +574,7 @@ class StashFilesystem:
                     {"input": {"ids": [number], "tag_ids": {"ids": ids, "mode": mode}}})
         with self.lock:
             self.files.pop((kind, str(number)), None)
+            self.enriched.pop((kind, str(number)), None)
         rsimgv.vfs.notify(uri, "changed")
 
     def local_path(self, uri):
@@ -569,6 +630,7 @@ class Plugin:
         config = read_config()
         self.filesystem = StashFilesystem(Server(config))
         self.sync = stash_sync.StashSync(self.filesystem.server, config, scene_of)
+        self.filesystem.sync = self.sync
         self.sync.start()
 
     def invoke_action(self, action, context):

@@ -115,6 +115,20 @@ pub struct Metadata {
     /// Tags another system knows the file by, such as a Stash scene's, in the order it gives them. Empty where
     /// none are known: an ordinary file has none.
     pub tags: Vec<String>,
+    /// A rating from 1 to 100 another system knows the file by. `None` where it has none.
+    pub rating: Option<u8>,
+}
+
+/// What another system knows of a file that the app does not hold itself, looked up on demand for the item in
+/// front of the user: its tags, rating, and how it was watched there. Shown where the app's own records say
+/// nothing, and never written back over them from here.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Enrichment {
+    pub tags: Vec<String>,
+    /// From 1 to 100.
+    pub rating: Option<u8>,
+    pub views: u64,
+    pub watched_seconds: f64,
 }
 
 impl Metadata {
@@ -247,6 +261,18 @@ pub trait Provider: Send + Sync {
     /// Gives the file at `location` exactly `tags`, taking away the ones it had that are not among them.
     fn set_tags(&self, _location: &Location, _tags: &[String]) -> Result<(), VfsError> {
         Err(VfsError::Unsupported)
+    }
+
+    /// Whether this provider can say more of a file at any location, through `enrich`: another system's
+    /// records of a file that is also here, found by what the file is rather than where its own scheme puts it.
+    fn has_enrich(&self) -> bool {
+        false
+    }
+
+    /// What another system knows of the file at `location`, looked up through this provider, or `None` if it
+    /// knows nothing of it. Asked of every provider, not only the file's own.
+    fn enrich(&self, _location: &Location) -> Result<Option<Enrichment>, VfsError> {
+        Ok(None)
     }
 
     /// A path at which other programs can read the file, if it has one.

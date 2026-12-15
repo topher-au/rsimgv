@@ -25,7 +25,8 @@ pub use gvfs::mount;
 pub use local::LocalProvider;
 pub use location::{Location, LOCAL_SCHEME};
 pub use provider::{
-    Cancel, Capabilities, Change, ChangeSink, Child, FileKind, Metadata, PropertyGroup, Provider, ReadSeek, Usage, VfsError, WatchGuard,
+    Cancel, Capabilities, Change, ChangeSink, Child, Enrichment, FileKind, Metadata, PropertyGroup, Provider, ReadSeek, Usage, VfsError,
+    WatchGuard,
 };
 
 /// A file type that a scheme opens as though it were a folder.
@@ -213,15 +214,93 @@ pub async fn delete(location: &Location) -> Result<(), VfsError> {
     run(location, |provider, location| provider.delete(location)).await
 }
 
-/// Every tag the file at `location` could be given, as its filesystem offers them.
-pub async fn available_tags(location: &Location) -> Result<Vec<String>, VfsError> {
-    run(location, |provider, location| provider.available_tags(location)).await
+/// Every provider there is, by scheme, made now if need be: those a plugin declared are loaded, so a lookup
+/// finds the Stash provider even before `stash:///` itself was visited. For the main thread.
+fn all_providers() -> Vec<(String, Arc<dyn Provider>)> {
+    let declared: Vec<String> = read_registry().declared.iter().cloned().collect();
+    for scheme in declared {
+        if let Some(dummy) = Location::from_uri(&format!("{scheme}:///")) {
+            let _ = provider_for(&dummy);
+        }
+    }
+    read_registry().providers.iter().map(|(scheme, provider)| (scheme.clone(), provider.clone())).collect()
 }
 
-/// Gives the file at `location` exactly `tags`.
+/// Whether any provider can change the tags of the file at `location`: its own, or another that looks files
+/// up wherever they are, such as Stash matching a local file by its hash. For the main thread.
+pub fn tags_editable(location: &Location) -> bool {
+    capabilities(location).edit_tags
+        || all_providers().iter().any(|(_, provider)| provider.capabilities().edit_tags && provider.has_enrich())
+}
+
+/// What another system knows of the file at `location`, looked up through every provider: the file's own
+/// first, then any that look files up wherever they are. `None` if none knows it.
+pub async fn enrich(location: &Location) -> Option<Enrichment> {
+    let mut providers = all_providers();
+    providers.sort_by_key(|(scheme, _)| scheme != location.scheme());
+    let providers: Vec<Arc<dyn Provider>> = providers.into_iter().map(|(_, provider)| provider).collect();
+    let location = location.clone();
+    gio::spawn_blocking(move || {
+        for provider in &providers {
+            if let Ok(Some(enriched)) = provider.enrich(&location) {
+                return Some(enriched);
+            }
+        }
+        None
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+/// The providers that can change the tags of a file at any location, by looking it up as `enrich` does.
+fn tag_editors() -> Vec<Arc<dyn Provider>> {
+    all_providers()
+        .into_iter()
+        .map(|(_, provider)| provider)
+        .filter(|provider| provider.capabilities().edit_tags && provider.has_enrich())
+        .collect()
+}
+
+/// Every tag the file at `location` could be given, as its filesystem offers them. A filesystem that cannot
+/// change tags of its own files is passed over for one that looks the file up wherever it is.
+pub async fn available_tags(location: &Location) -> Result<Vec<String>, VfsError> {
+    if capabilities(location).edit_tags {
+        return run(location, |provider, location| provider.available_tags(location)).await;
+    }
+    let editors = tag_editors();
+    let location = location.clone();
+    gio::spawn_blocking(move || {
+        for provider in &editors {
+            if let Ok(tags) = provider.available_tags(&location) {
+                return Ok(tags);
+            }
+        }
+        Err(VfsError::Unsupported)
+    })
+    .await
+    .unwrap_or_else(|_| Err(VfsError::Other("The filesystem provider failed".to_owned())))
+}
+
+/// Gives the file at `location` exactly `tags`, through its own filesystem if it can change tags, and
+/// otherwise through one that looks the file up wherever it is.
 pub async fn set_tags(location: &Location, tags: &[String]) -> Result<(), VfsError> {
-    let tags = tags.to_vec();
-    run(location, move |provider, location| provider.set_tags(location, &tags)).await
+    if capabilities(location).edit_tags {
+        let tags = tags.to_vec();
+        return run(location, move |provider, location| provider.set_tags(location, &tags)).await;
+    }
+    let editors = tag_editors();
+    let (location, tags) = (location.clone(), tags.to_vec());
+    gio::spawn_blocking(move || {
+        for provider in &editors {
+            if let Ok(()) = provider.set_tags(&location, &tags) {
+                return Ok(());
+            }
+        }
+        Err(VfsError::Unsupported)
+    })
+    .await
+    .unwrap_or_else(|_| Err(VfsError::Other("The filesystem provider failed".to_owned())))
 }
 
 /// A path at which other programs can read the file at `location`: its own, or a copy's.

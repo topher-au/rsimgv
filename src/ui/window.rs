@@ -1974,7 +1974,7 @@ impl Window {
             self.notify("Folders have no tags to change");
             return;
         }
-        if !vfs::capabilities(&path).edit_tags {
+        if !vfs::tags_editable(&path) {
             self.notify_error("This item's tags cannot be changed");
             return;
         }

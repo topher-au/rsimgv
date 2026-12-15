@@ -20,7 +20,7 @@ use pyo3::types::{PyAny, PyBytes, PyDict, PyModule};
 
 use super::api;
 use crate::vfs::{
-    self, Cancel, Capabilities, Change, ChangeSink, FileKind, Location, Metadata, PropertyGroup, Provider, ReadSeek,
+    self, Cancel, Capabilities, Change, ChangeSink, Enrichment, FileKind, Location, Metadata, PropertyGroup, Provider, ReadSeek,
     VfsError, WatchGuard,
 };
 
@@ -113,6 +113,8 @@ pub struct PythonProvider {
     capabilities: Capabilities,
     /// Whether the filesystem can name paths, so one that cannot is never waited for to say so.
     has_local_paths: bool,
+    /// Whether the filesystem can say more of a file at any location, through `enrich`.
+    has_enrichment: bool,
 }
 
 impl PythonProvider {
@@ -137,7 +139,8 @@ impl PythonProvider {
             retired: AtomicBool::new(false),
         });
         let has_local_paths = bound.hasattr("local_path")?;
-        Ok(Self { shared, object, capabilities, has_local_paths })
+        let has_enrichment = bound.hasattr("enrich")?;
+        Ok(Self { shared, object, capabilities, has_local_paths, has_enrichment })
     }
 
     /// Stops all further calls, for a plugin that is being unloaded.
@@ -210,6 +213,7 @@ fn metadata(file: &Bound<'_, PyAny>, name: Option<std::ffi::OsString>) -> PyResu
         symlink_target: field(file, "symlink_target")?,
         location: None,
         tags: field(file, "tags")?.unwrap_or_default(),
+        rating: field::<i64>(file, "rating")?.map(|rating| rating.clamp(1, 100) as u8),
     })
 }
 
@@ -284,6 +288,30 @@ impl Provider for PythonProvider {
     fn set_tags(&self, location: &Location, tags: &[String]) -> Result<(), VfsError> {
         self.optional("set_tags", |object| object.call_method1("set_tags", (location.uri(), tags.to_vec())).map(|_| ()))?
             .ok_or(VfsError::Unsupported)
+    }
+
+    fn has_enrich(&self) -> bool {
+        self.has_enrichment
+    }
+
+    fn enrich(&self, location: &Location) -> Result<Option<Enrichment>, VfsError> {
+        if !self.has_enrichment {
+            return Ok(None);
+        }
+        let found = self.optional("enrich", |object| {
+            let enriched = object.call_method1("enrich", (location.uri(),))?;
+            if enriched.is_none() {
+                return Ok(None);
+            }
+            let enriched = enriched.cast::<PyDict>()?;
+            Ok(Some(Enrichment {
+                tags: field(enriched, "tags")?.unwrap_or_default(),
+                rating: field::<i64>(enriched, "rating")?.map(|rating| rating.clamp(1, 100) as u8),
+                views: field::<u64>(enriched, "views")?.unwrap_or(0),
+                watched_seconds: field::<f64>(enriched, "watched_seconds")?.unwrap_or(0.0),
+            }))
+        })?;
+        Ok(found.flatten())
     }
 
     fn local_path(&self, location: &Location) -> Option<PathBuf> {
@@ -544,6 +572,7 @@ fn stat<'py>(py: Python<'py>, uri: &str) -> PyResult<Bound<'py, PyDict>> {
     result.set_item("size", file.size)?;
     result.set_item("modified", file.modified)?;
     result.set_item("tags", file.tags)?;
+    result.set_item("rating", file.rating)?;
     Ok(result)
 }
 

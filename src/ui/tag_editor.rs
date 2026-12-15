@@ -21,10 +21,20 @@ use super::window::Window;
 pub fn present(parent: &Window, location: Location) {
     let weak = parent.downgrade();
     glib::spawn_future_local(async move {
-        let fetched = (vfs::stat(&location).await, vfs::available_tags(&location).await);
+        let stat = vfs::stat(&location).await;
+        let available = vfs::available_tags(&location).await;
+        // A file its own filesystem knows no tags of may have some elsewhere, found by what it is.
+        let enriched = vfs::enrich(&location).await;
         let Some(window) = weak.upgrade() else { return };
-        match fetched {
-            (Ok(stat), Ok(available)) => show(&window, location, stat.tags, available),
+        match (stat, available) {
+            (Ok(stat), Ok(available)) => {
+                let current = if stat.tags.is_empty() {
+                    enriched.map_or_else(Vec::new, |enriched| enriched.tags)
+                } else {
+                    stat.tags
+                };
+                show(&window, location, current, available)
+            }
             (Err(err), _) | (_, Err(err)) => {
                 window.notify_error(&format!("Could not read the tags of this item: {err}"))
             }

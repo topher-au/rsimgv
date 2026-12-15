@@ -18,7 +18,7 @@ use gtk::{gio, glib};
 use crate::fs::thumbnail::{Media as ThumbnailMedia, Size as ThumbnailSize, Thumbnails};
 use crate::storage::favourites::is_favourite;
 use crate::storage::video_crops::VideoCrops;
-use crate::storage::watch_history::{format_duration, WatchHistory};
+use crate::storage::watch_history::{format_duration, rating_text, WatchHistory};
 use super::drag;
 use super::CursorMove;
 use super::thumbnail_paint::{picture_paintable, ScatteredThumbnail, MAX_PHOTOS, PHOTO_SHARE};
@@ -63,11 +63,12 @@ pub enum InfoField {
     Audio,
     Views,
     Watched,
+    Rating,
 }
 
 impl InfoField {
     /// Every field, in the order the preferences list them.
-    pub const ALL: [InfoField; 11] = [
+    pub const ALL: [InfoField; 12] = [
         InfoField::Size,
         InfoField::Modified,
         InfoField::ContentType,
@@ -79,6 +80,7 @@ impl InfoField {
         InfoField::Audio,
         InfoField::Views,
         InfoField::Watched,
+        InfoField::Rating,
     ];
 
     /// Whether the field is read from a picture's or video's metadata, rather than the file's own information.
@@ -103,6 +105,7 @@ impl InfoField {
             InfoField::Audio => "Audio",
             InfoField::Views => "Views",
             InfoField::Watched => "Watched",
+            InfoField::Rating => "Rating",
         }
     }
 
@@ -120,6 +123,7 @@ impl InfoField {
             InfoField::Audio => "audio",
             InfoField::Views => "views",
             InfoField::Watched => "watched",
+            InfoField::Rating => "rating",
         }
     }
 
@@ -129,7 +133,7 @@ impl InfoField {
 
     /// Whether the field is one of the viewing-history fields, which inline layouts start on a new line.
     fn is_watch(self) -> bool {
-        matches!(self, InfoField::Views | InfoField::Watched)
+        matches!(self, InfoField::Views | InfoField::Watched | InfoField::Rating)
     }
 
     /// The field's text for `entry`, if it has one. The metadata fields need `metadata`, once it is read.
@@ -173,6 +177,10 @@ impl InfoField {
                 let (_, seconds) = watch_totals(entry.location())?;
                 (seconds >= 0.5).then(|| format!("{} watched", format_duration(seconds)))
             }
+            // The item's own rating, or the one another system knows it by, looked up for the selected item.
+            InfoField::Rating => rating_at(entry.location())
+                .or_else(|| entry.rating())
+                .map(rating_text)
         }
     }
 }
@@ -181,6 +189,11 @@ impl InfoField {
 /// history is keyed by content hash, but reading each file in a folder to find its hash would be far too slow here.
 fn watch_totals(path: &Location) -> Option<(u64, f64)> {
     WatchHistory::shared()?.totals_at(path).ok().flatten()
+}
+
+/// The rating recorded for the file at `path`, looked up by path as `watch_totals` is.
+fn rating_at(path: &Location) -> Option<u8> {
+    WatchHistory::shared()?.rating_at(path).ok().flatten()
 }
 
 /// The info for `entry`: its chosen fields that have a value, joined by `separator`. In inline layouts,
@@ -435,9 +448,8 @@ fn update_favourite(view: &BrowseView, cell: &gtk::Box, entry: &FileEntry) {
     // Everything in the favourites folder is one, so it need not be looked up.
     let favourite = entry.location().scheme() == crate::vfs::FAVOURITES_SCHEME || is_favourite(entry.location());
     heart.set_visible(!entry.is_dir() && favourite);
-    let rating = (view.rating_badges() && !entry.is_dir())
-        .then(|| WatchHistory::shared().and_then(|history| history.rating_at(entry.location()).ok().flatten()))
-        .flatten();
+    // The item's own rating first, then one looked up elsewhere for it.
+    let rating = (view.rating_badges() && !entry.is_dir()).then(|| rating_at(entry.location()).or_else(|| entry.rating())).flatten();
     match rating {
         Some(rating) => badge.set_label(&rating_badge_text(rating)),
         None => badge.set_label(""),
@@ -1403,6 +1415,7 @@ mod imp {
                             view.imp().restoring_scroll.set(false);
                             view.emit_by_name::<()>("selection-changed", &[&view.selected_name().unwrap_or_default()]);
                         }
+                        view.enrich_selected();
                         view.update_previews();
                     }
                 }
@@ -2607,6 +2620,36 @@ impl BrowseView {
     pub fn selected_name(&self) -> Option<String> {
         let model = self.imp().grid.model()?;
         model.item(model.selected()).and_downcast::<FileEntry>().map(|entry| entry.name())
+    }
+
+    /// The selected entry, if one is selected.
+    fn selected_entry(&self) -> Option<FileEntry> {
+        let model = self.imp().grid.model()?;
+        model.item(model.selected()).and_downcast::<FileEntry>()
+    }
+
+    /// Looks up what another system knows of the selected item — its tags and rating, found by what the file
+    /// is, such as a local file Stash also has matched by its hash — and gives them to its entry, where its
+    /// listing knew none. Off the main thread, and only once per entry until it has some.
+    fn enrich_selected(&self) {
+        let Some(entry) = self.selected_entry() else { return };
+        if entry.is_dir() || (!entry.tags().is_empty() && entry.rating().is_some()) {
+            return;
+        }
+        let location = entry.location().clone();
+        let weak = self.downgrade();
+        glib::spawn_future_local(async move {
+            let Some(enriched) = vfs::enrich(&location).await else { return };
+            if entry.tags().is_empty() {
+                entry.set_tags(enriched.tags.clone());
+            }
+            if entry.rating().is_none() {
+                entry.set_rating(enriched.rating);
+            }
+            if let Some(view) = weak.upgrade() {
+                view.refresh_favourites();
+            }
+        });
     }
 
     /// Where the selected item is. In a folder that lists files from elsewhere, such as the favourites, this is not

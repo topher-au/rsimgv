@@ -1,6 +1,6 @@
 //! A file or folder shown in the browse view.
 
-use std::cell::{OnceCell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
 
 use gtk::{gio, glib};
 use gtk::glib::subclass::prelude::*;
@@ -19,6 +19,8 @@ mod imp {
         /// The tags another system knows the file by, as its metadata gave them. Kept mutable, as tags can be
         /// changed while the entry is shown.
         pub(super) tags: RefCell<Vec<String>>,
+        /// A rating from 1 to 100 another system knows the file by, if it gave one.
+        pub(super) rating: Cell<Option<u8>>,
     }
 
     #[glib::object_subclass]
@@ -41,6 +43,7 @@ impl FileEntry {
         let info = file_info(metadata);
         let _ = entry.imp().name.set(info.display_name().to_string());
         *entry.imp().tags.borrow_mut() = metadata.tags.clone();
+        entry.imp().rating.set(metadata.rating);
         let _ = entry.imp().location.set(location);
         let _ = entry.imp().info.set(info);
         entry
@@ -71,6 +74,16 @@ impl FileEntry {
     /// Gives the entry these tags, as they were changed elsewhere.
     pub fn set_tags(&self, tags: Vec<String>) {
         *self.imp().tags.borrow_mut() = tags;
+    }
+
+    /// A rating from 1 to 100 another system knows the file by, if it gave one.
+    pub fn rating(&self) -> Option<u8> {
+        self.imp().rating.get()
+    }
+
+    /// Gives the entry this rating, as it was looked up elsewhere.
+    pub fn set_rating(&self, rating: Option<u8>) {
+        self.imp().rating.set(rating);
     }
 
     pub fn is_dir(&self) -> bool {
