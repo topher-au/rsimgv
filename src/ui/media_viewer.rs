@@ -534,6 +534,9 @@ mod imp {
         /// The views and time watched for the item shown, from the viewing history.
         #[template_child]
         pub status_views: TemplateChild<gtk::Label>,
+        /// The tags another system knows the item shown by, such as a Stash scene's.
+        #[template_child]
+        pub status_tags: TemplateChild<gtk::Label>,
         /// The thumbnails of the items, floating over an edge of the picture.
         pub(super) thumbnail_bar: ThumbnailBar,
         /// Slides the thumbnail bar in from its edge and out again.
@@ -2392,6 +2395,10 @@ impl MediaViewer {
         ] {
             values.insert(name, label.label().to_string());
         }
+        values.insert(
+            "tags",
+            imp.status_tags.label().to_string().strip_prefix("Tags: ").unwrap_or_default().to_owned(),
+        );
         let (views, watched) = self.watch_totals();
         values.insert("views", views.to_string());
         values.insert("rating", imp.watch_rating.get().map_or_else(String::new, rating_text));
@@ -3194,26 +3201,35 @@ impl MediaViewer {
         let (index, len) = (imp.index.get(), imp.paths.borrow().len());
         imp.status_counter.set_label(&format!("[{}/{}]", index + 1, len));
         imp.status_name.set_label(&path.file_name().map_or_else(String::new, |name| name.to_string_lossy().into_owned()));
+        imp.status_tags.set_label("");
+        imp.status_tags.set_visible(false);
         // The file is read on a worker, so a slow or remote file does not hold up the viewer.
         let stat_path = path.clone();
         let weak = self.downgrade();
         glib::spawn_future_local(async move {
-            let stat = vfs::stat(&stat_path).await.map(|file| (file.size, file.modified.unwrap_or_default()));
+            let stat = vfs::stat(&stat_path).await.map(|file| (file.size, file.modified.unwrap_or_default(), file.tags));
             let Some(viewer) = weak.upgrade() else { return };
             // The file is only shown if it is still the one shown when its stat returns.
-            if let Ok((size, mtime)) = stat {
-                viewer.show_file_status(&path, size, mtime);
+            if let Ok((size, mtime, tags)) = stat {
+                viewer.show_file_status(&path, size, mtime, &tags);
             }
         });
     }
 
     /// Shows the size and metadata of the shown file at `path`, which has `size` bytes and was modified at `mtime`.
-    fn show_file_status(&self, path: &Location, size: u64, mtime: i64) {
+    fn show_file_status(&self, path: &Location, size: u64, mtime: i64, tags: &[String]) {
         let imp = self.imp();
         if self.shown_path().as_ref() != Some(path) {
             return;
         }
         imp.status_size.set_label(&glib::format_size(size).to_string());
+        let tags_text = if tags.is_empty() {
+            String::new()
+        } else {
+            format!("Tags: {}", tags.join(", "))
+        };
+        imp.status_tags.set_label(&tags_text);
+        imp.status_tags.set_visible(!tags.is_empty());
         let path = path.clone();
 
         let metadata = MediaInfo::shared().get(&path, mtime, size).or_else(|| {

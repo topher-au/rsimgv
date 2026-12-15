@@ -229,11 +229,14 @@ fn tooltip_content(entry: &FileEntry, metadata: Option<&MediaMetadata>) -> gtk::
     path.set_max_width_chars(40);
     body.append(&path);
 
-    let details: Vec<(&str, String)> = InfoField::ALL
+    let mut details: Vec<(&str, String)> = InfoField::ALL
         .into_iter()
         .filter(|field| *field != InfoField::ContentType)
         .filter_map(|field| field.text(entry, metadata).map(|text| (field.title(), text)))
         .collect();
+    if !entry.tags().is_empty() {
+        details.push(("Tags", entry.tags().join(", ")));
+    }
     if details.is_empty() {
         return body;
     }
