@@ -381,7 +381,7 @@
   <schema id="au.topher.rsimgv.viewer.status-bar" path="/au/topher/rsimgv/viewer/status-bar/">
     <key name="shown" type="b">
       <default>false</default>
-      <summary>Show a status bar under the viewer's item: its position, name, resolution, frame rate and file size</summary>
+      <summary>Show a status bar under the viewer's item: its position, name, resolution, frame rate, file size and tags</summary>
     </key>
     <key name="overlay-position" type="s">
       <choices>

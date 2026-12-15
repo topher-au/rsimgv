@@ -769,7 +769,7 @@
                                 <child>
                                   <object class="AdwSwitchRow" id="viewer_status_bar_row">
                                     <property name="title">Status bar</property>
-                                    <property name="subtitle">Shows the item's position, name, resolution, frame rate and file size under it. In fullscreen the overlay's Status element shows it instead</property>
+                                    <property name="subtitle">Shows the item's position, name, resolution, frame rate, file size and tags under it. In fullscreen the overlay's Status element shows it instead</property>
                                   </object>
                                 </child>
                               </object>
