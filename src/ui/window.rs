@@ -175,6 +175,9 @@ mod imp {
         pub(super) settings_handlers: RefCell<Vec<ChangedHandler>>,
         /// The size handlers on the window's current surface, ended when it is replaced or the window dies.
         pub(super) surface_handlers: RefCell<Vec<(gdk::Surface, glib::SignalHandlerId)>>,
+        /// The preferences dialog while it is open, so activating Preferences again raises it instead of
+        /// building (and leaking the settings handlers of) a second one.
+        pub(super) preferences_dialog: RefCell<Option<glib::WeakRef<PreferencesDialog>>>,
         /// The search bar under the header, which filters the browse view of the tab shown.
         pub(super) browse_search: std::cell::OnceCell<BrowseSearch>,
     }
@@ -5016,15 +5019,24 @@ impl Window {
         }
     }
 
-    /// Opens the preferences dialog on the page named `page`, or on the first page.
+    /// Opens the preferences dialog on the page named `page`, or on the first page. While one is already
+    /// open it is raised instead of building another: each dialog wires its own settings handlers, so a
+    /// second one would stack a duplicate set on the shared `Settings`.
     fn present_preferences(&self, page: Option<&str>) {
         if let Some(settings) = self.imp().settings.get() {
-            let dialog = PreferencesDialog::new(settings);
+            let dialog = match self.imp().preferences_dialog.borrow().as_ref().and_then(glib::WeakRef::upgrade) {
+                Some(dialog) => dialog,
+                None => {
+                    let dialog = PreferencesDialog::new(settings);
+                    *self.imp().preferences_dialog.borrow_mut() = Some(dialog.downgrade());
+                    dialog.close_on_outside_click(self.upcast_ref());
+                    dialog
+                }
+            };
             if let Some(page) = page {
                 dialog.show_section(page);
             }
             adw::prelude::AdwDialogExt::present(&dialog, Some(self));
-            dialog.close_on_outside_click(self.upcast_ref());
         }
     }
 }

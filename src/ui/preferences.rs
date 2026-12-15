@@ -379,6 +379,10 @@ mod imp {
         pub(super) info_handler: RefCell<Option<ChangedHandler>>,
         /// The handler that rebuilds the scripts list when the setting changes; removed when the dialog closes.
         pub(super) scripts_handler: RefCell<Option<ChangedHandler>>,
+        /// Every other settings connection the dialog makes (the sensitivity syncs), removed when it closes.
+        /// `Settings` outlives dialogs, and these capture the rows strongly, so unstoring them would keep
+        /// every closed dialog's rows alive and firing.
+        pub(super) settings_handlers: RefCell<Vec<ChangedHandler>>,
     }
 
     #[glib::object_subclass]
@@ -559,10 +563,10 @@ impl PreferencesDialog {
             };
             update();
             for key in ["history.enabled", "history.images", "history.videos", "history.heatmap"] {
-                settings.connect_changed(key, {
+                imp.settings_handlers.borrow_mut().push(settings.connect_changed(key, {
                     let update = update.clone();
                     move |_, _| update()
-                });
+                }));
             }
         }
         bind_port(settings, &imp.video_crop_trim_row, "video.crop.trim");
@@ -593,7 +597,7 @@ impl PreferencesDialog {
             zoom_options.iter().for_each(|row| row.set_sensitive(zooms));
         };
         sync_zoom_options(settings);
-        settings.connect_changed("mouse.scroll.image", move |settings, _| sync_zoom_options(settings));
+        imp.settings_handlers.borrow_mut().push(settings.connect_changed("mouse.scroll.image", move |settings, _| sync_zoom_options(settings)));
         bind_port(settings, &imp.video_start_delay_row, "video.start-delay");
         bind_port(settings, &imp.scroll_speed_row, "mouse.scroll.speed");
         bind_port(settings, &imp.thumbnail_bar_size_row, "viewer.thumbnail-bar.size");
@@ -656,10 +660,8 @@ impl PreferencesDialog {
         });
         imp.size_handler.replace(Some(handler));
 
-        // Closing the dialog ends the size handler; the bindings above end with the widgets.
+        // Closing the dialog ends its settings handlers; the bindings above end with the widgets.
         let settings = settings.clone();
-        let handler = Rc::new(RefCell::new(None::<glib::SignalHandlerId>));
-        let _ = &handler;
         dialog.connect_closed(move |dialog: &PreferencesDialog| {
             if let Some(handler) = dialog.imp().size_handler.take() {
                 settings.disconnect(handler);
@@ -668,6 +670,9 @@ impl PreferencesDialog {
                 settings.disconnect(handler);
             }
             if let Some(handler) = dialog.imp().scripts_handler.take() {
+                settings.disconnect(handler);
+            }
+            for handler in dialog.imp().settings_handlers.take() {
                 settings.disconnect(handler);
             }
         });
@@ -2097,10 +2102,10 @@ impl PreferencesDialog {
         };
         update();
         for key in ["remember.enabled", "remember.zoom"] {
-            settings.connect_changed(key, {
+            imp.settings_handlers.borrow_mut().push(settings.connect_changed(key, {
                 let update = update.clone();
                 move |_, _| update()
-            });
+            }));
         }
     }
 
