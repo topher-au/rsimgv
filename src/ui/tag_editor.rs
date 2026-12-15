@@ -1,7 +1,9 @@
 //! The tag editor: a modal over a window showing the tags the item in front of the user has and every tag its
-//! filesystem offers, with a search over the offered ones. Checking a tag gives it to the item, unchecking or
-//! taking a chip away takes it off, and a new name can be added. Saving gives the item exactly the tags left
-//! checked, through its filesystem's `set_tags`.
+//! filesystem offers, with a search over the offered ones. The search has the focus when the dialog opens, its
+//! first result highlighted: pressing Enter gives that tag to the item — or, when the search names no tag there
+//! is, the `Add tag "…"` result makes a new one — and clears the search. Checking a tag likewise gives it, and
+//! unchecking or taking a chip away takes it off. Saving gives the item exactly the tags left checked, through
+//! its filesystem's `set_tags`.
 
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeSet;
@@ -15,6 +17,10 @@ use adw::prelude::AdwDialogExt;
 use crate::vfs::{self, Location};
 
 use super::window::Window;
+
+/// Marks, in the list's store, the one item that is not a tag: the offer to add the searched name as a new tag,
+/// whose real name follows the prefix.
+const ADD_PREFIX: &str = "\u{1}add:";
 
 /// The tags the item at `location` has and could be given, ready to be edited over `parent`. Asking the
 /// filesystem for them happens in the background, as a server may be slow to answer.
@@ -43,7 +49,8 @@ pub fn present(parent: &Window, location: Location) {
 }
 
 /// The editor itself, over `parent`: the item's current tags as chips that can be taken away, every tag on
-/// offer as a checkable list filtered by the search, a way to name a new one, and Save and Cancel.
+/// offer as a checkable list filtered by the search — its first result highlighted, with an `Add tag "…"` last
+/// result naming none — and Save and Cancel.
 fn show(parent: &Window, location: Location, current: Vec<String>, available: Vec<String>) {
     let initial: BTreeSet<String> = current.iter().cloned().collect();
     let selected: Rc<RefCell<BTreeSet<String>>> = Rc::new(RefCell::new(initial.clone()));
@@ -57,6 +64,8 @@ fn show(parent: &Window, location: Location, current: Vec<String>, available: Ve
     offered.sort_by(|a, b| a.to_lowercase().cmp(&b.to_lowercase()).then(a.cmp(b)));
     let names = Rc::new(RefCell::new(offered));
     let store = gtk::StringList::new(&names.borrow().iter().map(String::as_str).collect::<Vec<_>>());
+    // The `Add tag "…"` item in the store, if the search currently makes one.
+    let sentinel: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
     let query = Rc::new(RefCell::new(String::new()));
     let filter = gtk::CustomFilter::new({
         let query = query.clone();
@@ -69,7 +78,10 @@ fn show(parent: &Window, location: Location, current: Vec<String>, available: Ve
         }
     });
     let filtered = gtk::FilterListModel::new(Some(store.clone()), Some(filter.clone()));
-    let list = gtk::ListView::new(Some(gtk::NoSelection::new(Some(filtered.clone()))), None::<gtk::SignalListItemFactory>);
+    // One result highlighted at a time, the first unless the user moves: the one Enter gives.
+    let selection = gtk::SingleSelection::new(Some(filtered.clone()));
+    selection.set_can_unselect(false);
+    let list = gtk::ListView::new(Some(selection.clone()), None::<gtk::SignalListItemFactory>);
 
     let chips = gtk::FlowBox::new();
     chips.set_selection_mode(gtk::SelectionMode::None);
@@ -105,7 +117,51 @@ fn show(parent: &Window, location: Location, current: Vec<String>, available: Ve
         })
     };
 
-    // One row per tag: a check button, reflecting the selection each time it is bound.
+    // Gives the item the tag `item` names — a tag on offer, or the one the `Add tag "…"` result names, which
+    // joins those on offer so it is given on saving, made there if need be.
+    let apply_tag: Rc<dyn Fn(&str)> = {
+        let (selected, names, store, filter) = (selected.clone(), names.clone(), store.clone(), filter.clone());
+        let render_chips = render_chips.clone();
+        Rc::new(move |item: &str| {
+            let name = item.strip_prefix(ADD_PREFIX).unwrap_or(item);
+            if !names.borrow().iter().any(|offered| offered == name) {
+                names.borrow_mut().push(name.to_owned());
+                store.append(name);
+            }
+            selected.borrow_mut().insert(name.to_owned());
+            filter.changed(gtk::FilterChange::Different);
+            render_chips();
+        })
+    };
+
+    // Keeps the `Add tag "…"` result in step with the search: there while the search names no tag on offer,
+    // at the end of the results, so a partial match is still the first result.
+    let update_sentinel: Rc<dyn Fn(&str)> = {
+        let (store, names, sentinel) = (store.clone(), names.clone(), sentinel.clone());
+        Rc::new(move |raw: &str| {
+            if let Some(old) = sentinel.borrow_mut().take() {
+                for position in 0..store.n_items() {
+                    if store
+                        .item(position)
+                        .and_downcast::<gtk::StringObject>()
+                        .is_some_and(|object| object.string() == old)
+                    {
+                        store.splice(position, 1, &[]);
+                        break;
+                    }
+                }
+            }
+            let name = raw.trim();
+            if !name.is_empty() && !names.borrow().iter().any(|offered| offered.to_lowercase() == name.to_lowercase()) {
+                let item = format!("{ADD_PREFIX}{name}");
+                store.append(&item);
+                *sentinel.borrow_mut() = Some(item);
+            }
+        })
+    };
+
+    // One row per result: a check button and the tag's name, reflecting the selection each time it is bound;
+    // or the `Add tag "…"` offer, with an add icon instead of a check.
     let applying = Rc::new(Cell::new(false));
     let factory = gtk::SignalListItemFactory::new();
     factory.connect_setup({
@@ -126,6 +182,9 @@ fn show(parent: &Window, location: Location, current: Vec<String>, available: Ve
                 else {
                     return;
                 };
+                if name.starts_with(ADD_PREFIX) {
+                    return;
+                }
                 if check.is_active() {
                     selected.borrow_mut().insert(name);
                 } else {
@@ -133,23 +192,48 @@ fn show(parent: &Window, location: Location, current: Vec<String>, available: Ve
                 }
                 render_chips();
             });
-            item.set_child(Some(&check));
+            let icon = gtk::Image::from_icon_name("list-add-symbolic");
+            icon.set_visible(false);
+            let label = gtk::Label::new(None);
+            label.set_xalign(0.0);
+            label.set_ellipsize(gtk::pango::EllipsizeMode::End);
+            let row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+            row.append(&icon);
+            row.append(&check);
+            row.append(&label);
+            item.set_child(Some(&row));
         }
     });
     factory.connect_bind({
         let (selected, applying) = (selected.clone(), applying.clone());
         move |_, item| {
-            let (Some(item), Some(name), Some(check)) = (
-                item.downcast_ref::<gtk::ListItem>(),
+            let (Some(name), Some(row)) = (
                 item.downcast_ref::<gtk::ListItem>().and_then(|item| item.item()).and_then(|object| object.downcast::<gtk::StringObject>().ok()),
-                item.downcast_ref::<gtk::ListItem>().and_then(|item| item.child()).and_then(|child| child.downcast::<gtk::CheckButton>().ok()),
+                item.downcast_ref::<gtk::ListItem>().and_then(|item| item.child()).and_then(|child| child.downcast::<gtk::Box>().ok()),
             ) else {
                 return;
             };
-            let _ = item;
+            let (Some(icon), Some(check), Some(label)) = (
+                row.first_child().and_then(|widget| widget.downcast::<gtk::Image>().ok()),
+                row.first_child().and_then(|icon| icon.next_sibling()).and_then(|widget| widget.downcast::<gtk::CheckButton>().ok()),
+                row.first_child()
+                    .and_then(|icon| icon.next_sibling())
+                    .and_then(|check| check.next_sibling())
+                    .and_then(|widget| widget.downcast::<gtk::Label>().ok()),
+            ) else {
+                return;
+            };
             applying.set(true);
-            check.set_label(Some(&name.string()));
-            check.set_active(selected.borrow().contains(name.string().as_str()));
+            if let Some(name) = name.string().strip_prefix(ADD_PREFIX) {
+                icon.set_visible(true);
+                check.set_visible(false);
+                label.set_label(&format!("Add tag \"{name}\""));
+            } else {
+                icon.set_visible(false);
+                check.set_visible(true);
+                check.set_active(selected.borrow().contains(name.string().as_str()));
+                label.set_label(&name.string());
+            }
             applying.set(false);
         }
     });
@@ -159,20 +243,50 @@ fn show(parent: &Window, location: Location, current: Vec<String>, available: Ve
     search_entry.set_placeholder_text(Some("Search tags"));
     search_entry.set_hexpand(true);
     search_entry.connect_search_changed({
-        let (query, filter) = (query.clone(), filter.clone());
+        let (query, filter, update_sentinel) = (query.clone(), filter.clone(), update_sentinel.clone());
         move |entry| {
-            *query.borrow_mut() = entry.text().to_lowercase();
+            let text = entry.text().to_string();
+            *query.borrow_mut() = text.to_lowercase();
+            update_sentinel(&text);
             filter.changed(gtk::FilterChange::Different);
         }
     });
-
-    let new_entry = gtk::Entry::new();
-    new_entry.set_placeholder_text(Some("New tag"));
-    new_entry.set_hexpand(true);
-    let add = gtk::Button::with_label("Add");
-    let add_row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
-    add_row.append(&new_entry);
-    add_row.append(&add);
+    // Enter gives the highlighted result to the item and clears the search.
+    search_entry.connect_activate({
+        let (selection, apply_tag, entry) = (selection.clone(), apply_tag.clone(), search_entry.downgrade());
+        move |_| {
+            let Some(name) = selection
+                .selected_item()
+                .and_then(|object| object.downcast::<gtk::StringObject>().ok())
+                .map(|object| object.string().to_string())
+            else {
+                return;
+            };
+            apply_tag(&name);
+            if let Some(entry) = entry.upgrade() {
+                entry.set_text("");
+            }
+        }
+    });
+    // Activating a result row does the same for the `Add tag "…"` offer.
+    list.connect_activate({
+        let (filtered, apply_tag, entry) = (filtered.clone(), apply_tag.clone(), search_entry.downgrade());
+        move |_, position| {
+            let Some(name) = filtered
+                .item(position)
+                .and_downcast::<gtk::StringObject>()
+                .map(|object| object.string().to_string())
+            else {
+                return;
+            };
+            if name.starts_with(ADD_PREFIX) {
+                apply_tag(&name);
+                if let Some(entry) = entry.upgrade() {
+                    entry.set_text("");
+                }
+            }
+        }
+    });
 
     let current_label = gtk::Label::builder()
         .label("Tags on this item")
@@ -198,7 +312,6 @@ fn show(parent: &Window, location: Location, current: Vec<String>, available: Ve
     body.append(&available_label);
     body.append(&search_entry);
     body.append(&scrolled);
-    body.append(&add_row);
 
     let filename = location.file_name().map_or_else(String::new, |name| name.to_string_lossy().into_owned());
     let header = adw::HeaderBar::new();
@@ -213,35 +326,6 @@ fn show(parent: &Window, location: Location, current: Vec<String>, available: Ve
 
     render_chips();
 
-    // Adding a name offers it and checks it, so it is given to the item on saving, made there if need be.
-    let add_tag = {
-        let (selected, names, store, filter) = (selected.clone(), names.clone(), store.clone(), filter.clone());
-        let (render_chips, new_entry) = (render_chips.clone(), new_entry.clone());
-        move || {
-            let name = new_entry.text().trim().to_owned();
-            if name.is_empty() {
-                return;
-            }
-            if !names.borrow().iter().any(|offered| offered == &name) {
-                names.borrow_mut().push(name.clone());
-                store.append(&name);
-            }
-            selected.borrow_mut().insert(name);
-            filter.changed(gtk::FilterChange::Different);
-            render_chips();
-            new_entry.set_text("");
-        }
-    };
-    let add_tag = Rc::new(add_tag);
-    add.connect_clicked({
-        let add_tag = add_tag.clone();
-        move |_| add_tag()
-    });
-    new_entry.connect_activate({
-        let add_tag = add_tag.clone();
-        move |_| add_tag()
-    });
-
     cancel.connect_clicked({
         let dialog = dialog.clone();
         move |_| {
@@ -249,15 +333,14 @@ fn show(parent: &Window, location: Location, current: Vec<String>, available: Ve
         }
     });
     save.connect_clicked({
-        let (dialog, parent, location, selected, save, cancel, add) =
-            (dialog.clone(), parent.downgrade(), location.clone(), selected.clone(), save.clone(), cancel.clone(), add.clone());
+        let (dialog, parent, location, selected, save, cancel) =
+            (dialog.clone(), parent.downgrade(), location.clone(), selected.clone(), save.clone(), cancel.clone());
         move |_| {
             let tags: Vec<String> = selected.borrow().iter().cloned().collect();
             save.set_sensitive(false);
             cancel.set_sensitive(false);
-            add.set_sensitive(false);
-            let (dialog, parent, location, save, cancel, add) =
-                (dialog.clone(), parent.clone(), location.clone(), save.clone(), cancel.clone(), add.clone());
+            let (dialog, parent, location, save, cancel) =
+                (dialog.clone(), parent.clone(), location.clone(), save.clone(), cancel.clone());
             glib::spawn_future_local(async move {
                 match vfs::set_tags(&location, &tags).await {
                     Ok(()) => {
@@ -273,13 +356,17 @@ fn show(parent: &Window, location: Location, current: Vec<String>, available: Ve
                         }
                         save.set_sensitive(true);
                         cancel.set_sensitive(true);
-                        add.set_sensitive(true);
                     }
                 }
             });
         }
     });
     dialog.present(Some(parent));
+    // The search is where the typing happens, so it has the focus from the start.
+    let search_entry = search_entry.clone();
+    glib::idle_add_local_once(move || {
+        search_entry.grab_focus();
+    });
 }
 
 /// A chip for one of the item's tags: its name, and a way to take it off.
