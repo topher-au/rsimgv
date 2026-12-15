@@ -30,6 +30,10 @@ use serde_yaml_ng::{Mapping, Value};
 /// The settings that are strings of JSON, which the file holds as nested YAML. They are named by the end of their key path.
 const STRUCTURED: &[&str] = &["/viewer/overlay-layout"];
 
+/// How many segments of a setting's key path may nest below the root. Real settings are a handful deep; past this
+/// the document is corrupt, and reading or writing it is an error rather than a recursion to follow to the bottom.
+const MAX_DEPTH: usize = 100;
+
 /// Whether the setting at `path` is one of the `STRUCTURED` settings.
 fn is_structured(path: &str) -> bool {
     STRUCTURED.iter().any(|name| path.ends_with(name))
@@ -47,12 +51,17 @@ pub fn parse(text: &str, root: &str) -> anyhow::Result<Document> {
     };
 
     let mut document = Document::new();
-    walk(&top, root, &mut document);
+    walk(&top, root, 0, &mut document)?;
     Ok(document)
 }
 
-/// Reads the mapping `node`, at the key path `prefix`, into `document`.
-fn walk(node: &Mapping, prefix: &str, document: &mut Document) {
+/// Reads the mapping `node`, at the key path `prefix` `depth` segments below the root, into `document`. A mapping
+/// already `MAX_DEPTH` segments down can only hold settings deeper than the cap, so the document is corrupt: an
+/// error, never a deeper recursion. (`insert_segments` caps a setting's segments at the same count.)
+fn walk(node: &Mapping, prefix: &str, depth: usize, document: &mut Document) -> anyhow::Result<()> {
+    if depth >= MAX_DEPTH {
+        bail!("the settings below {prefix} are nested more than {MAX_DEPTH} levels deep");
+    }
     for (key, value) in node {
         let Some(name) = key.as_str() else {
             eprintln!("rsimgv: skipping a settings entry whose key is not a string");
@@ -60,12 +69,13 @@ fn walk(node: &Mapping, prefix: &str, document: &mut Document) {
         };
         let path = format!("{prefix}{name}");
         match value {
-            Value::Mapping(inner) if !is_structured(&path) => walk(inner, &format!("{path}/"), document),
+            Value::Mapping(inner) if !is_structured(&path) => walk(inner, &format!("{path}/"), depth + 1, document)?,
             _ => {
                 document.insert(path, value.clone());
             }
         }
     }
+    Ok(())
 }
 
 /// Whether values of type `ty` are written as plain YAML rather than as GVariant text.
@@ -161,7 +171,7 @@ fn plain(variant: &glib::Variant) -> Option<Value> {
 pub fn serialize(document: &Document, root: &str) -> anyhow::Result<String> {
     let mut top = Mapping::new();
     for (path, value) in document {
-        insert_at(&mut top, relative(path, root)?, value.clone());
+        insert_at(&mut top, relative(path, root)?, value.clone())?;
     }
     serde_yaml_ng::to_string(&Value::Mapping(top)).context("the settings could not be written as YAML")
 }
@@ -171,17 +181,22 @@ fn relative<'a>(path: &'a str, root: &str) -> anyhow::Result<&'a str> {
     path.strip_prefix(root).with_context(|| format!("the setting {path} is not under {root}"))
 }
 
-/// Puts `value` in `node` at the key path `path`, in a nested mapping for each segment before its last.
-fn insert_at(node: &mut Mapping, path: &str, value: Value) {
+/// Puts `value` in `node` at the key path `path`, in a nested mapping for each segment before its last. A path
+/// of more than `MAX_DEPTH` segments is an error, as in `walk`.
+fn insert_at(node: &mut Mapping, path: &str, value: Value) -> anyhow::Result<()> {
     let segments: Vec<&str> = path.split('/').filter(|segment| !segment.is_empty()).collect();
-    insert_segments(node, &segments, value);
+    insert_segments(node, &segments, value)
 }
 
-fn insert_segments(node: &mut Mapping, segments: &[&str], value: Value) {
+fn insert_segments(node: &mut Mapping, segments: &[&str], value: Value) -> anyhow::Result<()> {
+    if segments.len() > MAX_DEPTH {
+        bail!("the setting path is nested more than {MAX_DEPTH} levels deep");
+    }
     match segments {
-        [] => {}
+        [] => Ok(()),
         [last] => {
             node.insert(Value::String((*last).to_owned()), value);
+            Ok(())
         }
         [first, rest @ ..] => {
             let key = Value::String((*first).to_owned());
@@ -189,7 +204,9 @@ fn insert_segments(node: &mut Mapping, segments: &[&str], value: Value) {
                 node.insert(key.clone(), Value::Mapping(Mapping::new()));
             }
             if let Some(Value::Mapping(inner)) = node.get_mut(&key) {
-                insert_segments(inner, rest, value);
+                insert_segments(inner, rest, value)
+            } else {
+                Ok(())
             }
         }
     }
@@ -367,6 +384,25 @@ mod tests {
     fn a_file_that_is_not_yaml_is_an_error() {
         assert!(parse("window: [", ROOT).is_err());
         assert!(parse("- just\n- a list\n", ROOT).is_err());
+    }
+
+    #[test]
+    fn a_document_nested_past_the_depth_cap_is_an_error() {
+        let mut text = String::new();
+        for level in 0..MAX_DEPTH + 20 {
+            text.push_str(&"  ".repeat(level));
+            text.push_str(&format!("k{level}:\n"));
+        }
+        text.push_str(&"  ".repeat(MAX_DEPTH + 20));
+        text.push_str("leaf: 1\n");
+        assert!(parse(&text, ROOT).is_err(), "a document nested past the cap is corrupt, not walked to the bottom");
+    }
+
+    #[test]
+    fn a_setting_nested_past_the_depth_cap_cannot_be_written() {
+        let mut document = Document::new();
+        document.insert(format!("/test/{}/leaf", "a/".repeat(MAX_DEPTH + 1)), yaml("true"));
+        assert!(serialize(&document, ROOT).is_err());
     }
 
     #[test]

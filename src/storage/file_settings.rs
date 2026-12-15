@@ -105,20 +105,26 @@ pub fn settings_file(hash: &str) -> PathBuf {
     config_path().with_file_name("file_settings").join(first).join(format!("{hash}.yaml"))
 }
 
-/// Moves the settings in `old` to `new`, best effort: a failure only means the next open tries again, so opening a
-/// file never fails because of its old settings. With no settings under the new name the old file is renamed.
+/// Moves the settings in `old` to `new`. With no settings under the new name the old file is renamed.
 /// Otherwise the old keys that the new file lacks are folded into it, and the old file goes. The old names hold 16
-/// hex digits and the new ones 32, so the two files are never the same.
-fn migrate_file(old: &Path, new: &Path) {
+/// hex digits and the new ones 32, so the two files are never the same. A failure is reported: the caller falls
+/// back to reading whichever file is there, and the next open tries the move again.
+fn migrate_file(old: &Path, new: &Path) -> std::io::Result<()> {
+    if !old.exists() {
+        return Ok(());
+    }
     if !new.exists() {
         if let Some(parent) = new.parent() {
-            if std::fs::create_dir_all(parent).is_ok() {
-                let _ = std::fs::rename(old, new);
-            }
+            std::fs::create_dir_all(parent)?;
         }
-        return;
+        std::fs::rename(old, new)?;
+        return Ok(());
     }
-    let Ok(text) = std::fs::read_to_string(old) else { return };
+    let text = match std::fs::read_to_string(old) {
+        Ok(text) => text,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(err),
+    };
     let old_values = serde_yaml_ng::from_str::<Value>(&text).ok().and_then(|value| value.as_mapping().cloned()).unwrap_or_default();
     let mut merged = read_mapping(new);
     let before = merged.clone();
@@ -128,12 +134,14 @@ fn migrate_file(old: &Path, new: &Path) {
         }
     }
     if merged != before {
-        let Ok(text) = serde_yaml_ng::to_string(&Value::Mapping(merged)) else { return };
-        if crate::storage::atomic_file::write_with_mode(new, text.as_bytes(), 0o600).is_err() {
-            return;
-        }
+        let text = serde_yaml_ng::to_string(&Value::Mapping(merged)).map_err(std::io::Error::other)?;
+        crate::storage::atomic_file::write_with_mode(new, text.as_bytes(), 0o600)?;
     }
-    let _ = std::fs::remove_file(old);
+    match std::fs::remove_file(old) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err),
+    }
 }
 
 /// One file's settings, read from its settings file and written back on each change.
@@ -151,8 +159,25 @@ impl FileSettings {
     pub fn for_file(location: &Location) -> std::io::Result<Self> {
         let (hash, movie) = content_hash_and_movie(location)?;
         let file = settings_file(&hash);
-        migrate_file(&settings_file(&format!("{movie:016x}")), &file);
-        Ok(Self::at(file))
+        Ok(Self::at_migrated(settings_file(&format!("{movie:016x}")), file))
+    }
+
+    /// The settings at `new`, after moving the ones at `old` there. If the move fails and nothing is at `new` yet
+    /// (the rename is the usual failure), the old file is read where it is instead, so the settings are still
+    /// found; the move is tried again on the next open. If `new` is there, it is read: a merge that could not be
+    /// finished still leaves the newer settings in it.
+    fn at_migrated(old: PathBuf, new: PathBuf) -> Self {
+        match migrate_file(&old, &new) {
+            Ok(()) => Self::at(new),
+            Err(err) if !new.exists() => {
+                eprintln!("rsimgv: could not move {} to {} ({err}); reading the old file", old.display(), new.display());
+                Self::at(old)
+            }
+            Err(err) => {
+                eprintln!("rsimgv: could not finish moving {} to {} ({err}); reading the new file", old.display(), new.display());
+                Self::at(new)
+            }
+        }
     }
 
     /// The settings kept in `file`. A missing or unreadable file gives none.
@@ -358,7 +383,7 @@ mod tests {
         let dir = migration_dir("move");
         let (old, new) = (dir.join("old.yaml"), dir.join("sub").join("new.yaml"));
         std::fs::write(&old, "position: 93.5\n").unwrap();
-        migrate_file(&old, &new);
+        migrate_file(&old, &new).unwrap();
         assert!(!old.exists(), "the old file goes");
         assert_eq!(FileSettings::at(new.clone()).get_f64("position"), Some(93.5));
         let _ = std::fs::remove_dir_all(&dir);
@@ -368,7 +393,7 @@ mod tests {
     fn an_old_file_is_left_alone_when_there_is_nothing_to_move() {
         let dir = migration_dir("nothing");
         let (old, new) = (dir.join("old.yaml"), dir.join("new.yaml"));
-        migrate_file(&old, &new);
+        migrate_file(&old, &new).unwrap();
         assert!(!new.exists(), "nothing is created");
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -379,7 +404,7 @@ mod tests {
         let (old, new) = (dir.join("old.yaml"), dir.join("new.yaml"));
         std::fs::write(&old, "position: 93.5\nspeed: 1.0\n").unwrap();
         std::fs::write(&new, "speed: 1.5\n").unwrap();
-        migrate_file(&old, &new);
+        migrate_file(&old, &new).unwrap();
         let merged = FileSettings::at(new);
         assert_eq!(merged.get_f64("position"), Some(93.5), "the old key joins");
         assert_eq!(merged.get_f64("speed"), Some(1.5), "the new value wins");
@@ -397,9 +422,12 @@ mod tests {
         let mut readonly = permissions.clone();
         readonly.set_readonly(true);
         std::fs::set_permissions(new.parent().unwrap(), readonly).unwrap();
-        // The move cannot be made, but the old settings are still found where they are.
-        migrate_file(&old, &new);
-        assert!(old.exists() || new.exists());
+        // The move cannot be made, but opening the settings as `for_file` does still finds the old ones where
+        // they are, contents and all.
+        let loaded = FileSettings::at_migrated(old.clone(), new.clone());
+        assert_eq!(loaded.get_f64("position"), Some(93.5), "the old settings are loaded, not just left on disk");
+        assert!(old.exists(), "the old file is left where it is");
+        assert!(!new.exists(), "nothing was moved into the unwritable directory");
         std::fs::set_permissions(new.parent().unwrap(), permissions).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }

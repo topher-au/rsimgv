@@ -61,18 +61,32 @@ pub fn open() -> anyhow::Result<Settings> {
 /// The schema this source ships, embedded so the installed one can be checked against it.
 const SHIPPED_SCHEMA: &str = include_str!("../../data/au.topher.rsimgv.gschema.xml");
 
-/// Checks that `settings` has every group the application's settings ship with. An installed schema older than the
-/// binary lacks the groups added since, and the first setting read from one would panic; failing here instead says
-/// what is wrong and how to fix it.
+/// Checks that `settings` has every group and every key the application's settings ship with. An installed schema
+/// older than the binary lacks the groups and keys added since, and the first setting read from one would panic;
+/// failing here instead says what is wrong and how to fix it. A key is checked in its own group, through the
+/// installed schema (`Settings::has`, over `gio::SettingsSchema`'s keys), as a group alone would not notice a
+/// key added to a group the older schema already had.
 fn check_schemas(settings: &Settings, root: &str) -> anyhow::Result<()> {
+    let mut group = String::new();
+    let mut id = SCHEMA_ID;
     for line in SHIPPED_SCHEMA.lines() {
-        let Some(tag) = line.trim().strip_prefix("<schema ") else { continue };
-        let (Some(id), Some(path)) = (attribute(tag, "id=\""), attribute(tag, "path=\"")) else { continue };
-        let group = path.strip_prefix(root).and_then(|below| below.strip_suffix('/')).map(|below| below.replace('/', ".")).unwrap_or_default();
-        anyhow::ensure!(
-            settings.has_group(&group),
-            "the installed settings schema {id} is older than this build: it has no {group} group; reinstall rsimgv"
-        );
+        let trimmed = line.trim();
+        if let Some(tag) = trimmed.strip_prefix("<schema ") {
+            let (Some(schema_id), Some(path)) = (attribute(tag, "id=\""), attribute(tag, "path=\"")) else { continue };
+            id = schema_id;
+            group = path.strip_prefix(root).and_then(|below| below.strip_suffix('/')).map(|below| below.replace('/', ".")).unwrap_or_default();
+            anyhow::ensure!(
+                settings.has_group(&group),
+                "the installed settings schema {id} is older than this build: it has no {group} group; reinstall rsimgv"
+            );
+        } else if let Some(tag) = trimmed.strip_prefix("<key ") {
+            let Some(key) = attribute(tag, "name=\"") else { continue };
+            let dotted = if group.is_empty() { key.to_owned() } else { format!("{group}.{key}") };
+            anyhow::ensure!(
+                settings.has(&dotted),
+                "the installed settings schema {id} is older than this build: it has no {dotted} key; reinstall rsimgv"
+            );
+        }
     }
     Ok(())
 }

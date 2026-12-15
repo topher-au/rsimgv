@@ -93,13 +93,13 @@ fn notification_of(entry: &Value) -> Result<Notification, String> {
 
 /// The binding a bindings file entry of `action` describes: a chord, or a mapping of a chord (`key`), the value it
 /// passes (`value`), the target it chooses (`target`), the context it is active in (`context`, `home` when it is left
-/// out), the script it runs (`script`) and the notification it shows. `Ok(None)` for an entry that is neither; `Err` for
-/// one that does not fit the action.
-fn binding_of(action: &ActionInfo, entry: &Value, home: Scope) -> Result<Option<Binding>, String> {
+/// out), the script it runs (`script`) and the notification it shows. `Err` for an entry that is neither a chord nor
+/// a mapping naming one, and for one that does not fit the action.
+fn binding_of(action: &ActionInfo, entry: &Value, home: Scope) -> Result<Binding, String> {
     let (chord, context, passed, target, script) = match entry {
         Value::String(chord) => (chord.as_str(), home, None, None, None),
         Value::Mapping(_) => {
-            let Some(chord) = entry.get("key").and_then(Value::as_str) else { return Ok(None) };
+            let Some(chord) = entry.get("key").and_then(Value::as_str) else { return Err("an entry with no key".to_owned()) };
             let context = match entry.get("context") {
                 None => home,
                 Some(context) => context.as_str().and_then(Scope::from_id).ok_or_else(|| format!("{chord} has an unknown context"))?,
@@ -108,7 +108,7 @@ fn binding_of(action: &ActionInfo, entry: &Value, home: Scope) -> Result<Option<
             let script = entry.get("script").and_then(Value::as_str).map(str::to_owned);
             (chord, context, entry.get("value").and_then(Value::as_f64), target, script)
         }
-        _ => return Ok(None),
+        _ => return Err("an entry that is not a chord".to_owned()),
     };
     let Some(chord) = canonical(chord) else { return Err(format!("{chord} is not a valid key")) };
     if !action.contexts().contains(&context) {
@@ -129,7 +129,7 @@ fn binding_of(action: &ActionInfo, entry: &Value, home: Scope) -> Result<Option<
     } else {
         None
     };
-    Ok(Some(Binding { chord, context, value: passed, target, script: script.filter(|_| action.takes_script()), notification }))
+    Ok(Binding { chord, context, value: passed, target, script: script.filter(|_| action.takes_script()), notification })
 }
 
 #[derive(Clone, PartialEq)]
@@ -366,17 +366,31 @@ impl BindingTable {
     /// `cursor.move` with `up` while browsing, replaces only that part of it. Returns what could not be applied: unknown
     /// actions, invalid chords, unknown contexts, contexts the action cannot be bound in, a target the action does not
     /// take, a script binding that names no script, a notification with no message or with a level or a duration that
-    /// does not fit, or a file that cannot be read.
+    /// does not fit, an entry that is neither a chord nor a mapping naming one, two actions bound to the same chord
+    /// in the same context, or a file that cannot be read. A file whose `schema` is not this one's, or whose top
+    /// level is not a mapping, applies nothing. An action any of whose entries failed keeps the bindings it had, so
+    /// one mistyped entry cannot leave it with fewer keys than the file's good entries alone would give it.
     pub fn apply_yaml(&mut self, text: &str) -> Vec<String> {
         let root: Value = match serde_yaml_ng::from_str(text) {
             Ok(root) => root,
             Err(err) => return vec![format!("the file could not be read: {err}")],
         };
-        let Some(actions) = root.get("actions").and_then(Value::as_mapping) else { return Vec::new() };
+        let Some(root) = root.as_mapping() else { return vec!["the file's top level is not a mapping".to_owned()] };
+        if root.get("schema").and_then(Value::as_u64) != Some(SCHEMA) {
+            return vec![format!("the file's schema is not {SCHEMA}; nothing was applied")];
+        }
+        let Some(actions) = root.get("actions").and_then(Value::as_mapping) else {
+            return vec!["the file has no actions mapping".to_owned()];
+        };
         let catalogue = all();
         let mut problems = Vec::new();
+        // (action index, chord, context) of the bindings this file put in place, for the clash check below.
+        let mut applied: Vec<(usize, String, Scope)> = Vec::new();
         for (key, value) in actions {
-            let Some(name) = key.as_str() else { continue };
+            let Some(name) = key.as_str() else {
+                problems.push("an action name that is not a string".to_owned());
+                continue;
+            };
             let renamed = if find(name).is_none() { renamed_from(name) } else { None };
             let Some(index) = Self::index(renamed.map_or(name, |renamed| renamed.new)) else {
                 problems.push(format!("unknown action {name}"));
@@ -387,33 +401,71 @@ impl BindingTable {
             // that stand for it now.
             let home = renamed.map_or(action.default_context(), Renamed::old_context);
             let mut bindings: Vec<Binding> = Vec::new();
-            for entry in value.as_sequence().into_iter().flatten() {
-                match binding_of(action, entry, home) {
-                    Ok(None) => {}
-                    Ok(Some(mut binding)) => {
-                        if let Some(renamed) = renamed {
-                            binding.target = renamed.target.map(str::to_owned).or(binding.target);
-                            binding.value = renamed.value.or(binding.value);
-                        }
-                        let binding = normalized(action, binding);
-                        if !bindings.iter().any(|bound| bound.chord == binding.chord && bound.context == binding.context) {
-                            bindings.push(binding);
+            let mut failed = false;
+            match value.as_sequence() {
+                Some(entries) => {
+                    for entry in entries {
+                        match binding_of(action, entry, home) {
+                            Ok(mut binding) => {
+                                if let Some(renamed) = renamed {
+                                    binding.target = renamed.target.map(str::to_owned).or(binding.target);
+                                    binding.value = renamed.value.or(binding.value);
+                                }
+                                let binding = normalized(action, binding);
+                                if !bindings.iter().any(|bound| bound.chord == binding.chord && bound.context == binding.context) {
+                                    bindings.push(binding);
+                                }
+                            }
+                            Err(problem) => {
+                                problems.push(format!("{name}: {problem}"));
+                                failed = true;
+                            }
                         }
                     }
-                    Err(problem) => problems.push(format!("{name}: {problem}")),
+                }
+                None => {
+                    problems.push(format!("{name}: its bindings are not a list"));
+                    failed = true;
                 }
             }
+            if failed {
+                continue;
+            }
             match renamed {
-                None => self.chords[index] = bindings,
+                None => {
+                    applied.extend(bindings.iter().map(|binding| (index, binding.chord.clone(), binding.context)));
+                    self.chords[index] = bindings;
+                }
                 Some(renamed) => {
                     let current = &mut self.chords[index];
                     current.retain(|binding| !stands_for(renamed, action, binding));
                     for binding in bindings {
                         if !current.iter().any(|bound| bound.chord == binding.chord && bound.context == binding.context) {
+                            applied.push((index, binding.chord.clone(), binding.context));
                             current.push(binding);
                         }
                     }
                 }
+            }
+        }
+        // Report a chord this file bound to two actions in the same context, as `insert_replacing` computes what
+        // it would replace: the other actions `conflicts` finds in that very context. Checked on the finished
+        // table, so a binding another entry of the file moved away is no clash; the bindings stay as the file
+        // puts them (resolving a chord still takes the catalogue's first of them), and fixing the file is left
+        // to whoever made it.
+        let mut reported: Vec<(usize, usize, String, Scope)> = Vec::new();
+        for (index, chord, context) in &applied {
+            for (other, other_context) in self.conflicts(catalogue[*index].name, chord, *context) {
+                if other_context != *context {
+                    continue;
+                }
+                let Some(other_index) = Self::index(other.name) else { continue };
+                let pair = (usize::min(*index, other_index), usize::max(*index, other_index), chord.clone(), *context);
+                if reported.contains(&pair) {
+                    continue;
+                }
+                reported.push(pair);
+                problems.push(format!("{}: {chord} is also bound to {} in the {} context", catalogue[*index].name, other.name, context.title()));
             }
         }
         problems
@@ -640,10 +692,12 @@ mod tests {
         assert_eq!(target_at(&loaded, "ctrl+up", &[Scope::View, Scope::Video]), Some(("video.volume", Some("application"))));
         assert_eq!(target_at(&loaded, "ctrl+9", &[Scope::View, Scope::Video]), Some(("video.set-aspect", Some("16:9"))));
 
-        // A target an action does not take is reported, and its entry skipped.
+        // A target an action does not take is reported, and the action keeps the bindings it had.
+        let (volume, close) = (loaded.chords("video.volume"), loaded.chords("view.close"));
         let problems = loaded.apply_yaml("schema: 2\nactions:\n  video.volume:\n    - key: ctrl+u\n      target: elsewhere\n  view.close:\n    - key: ctrl+t\n      target: application\n");
         assert_eq!(problems.len(), 2, "{problems:?}");
-        assert!(loaded.chords("video.volume").is_empty() && loaded.chords("view.close").is_empty());
+        assert_eq!(loaded.chords("video.volume"), volume, "a failed entry leaves the action's bindings as they were");
+        assert_eq!(loaded.chords("view.close"), close);
     }
 
     #[test]
@@ -658,9 +712,9 @@ mod tests {
     }
 
     #[test]
-    fn an_earlier_file_replaces_only_the_part_its_old_action_became() {
+    fn renamed_actions_replace_only_the_part_they_became() {
         let mut table = BindingTable::defaults();
-        let text = "schema: 1\nactions:\n  tree.cursor-up:\n    - k\n  browse.extend-up:\n    - shift+w\n  video.seek-backward:\n    - comma\n  video.volume-up:\n    - key: ctrl+up\n      target: application\n  win.settings-keybindings: []\n  view.next:\n    - key: ctrl+n\n      context: global\n";
+        let text = "schema: 2\nactions:\n  tree.cursor-up:\n    - k\n  browse.extend-up:\n    - shift+w\n  video.seek-backward:\n    - comma\n  video.volume-up:\n    - key: ctrl+up\n      target: application\n  win.settings-keybindings: []\n  view.next:\n    - key: ctrl+n\n      context: global\n";
         let problems = table.apply_yaml(text);
         assert!(problems.is_empty(), "{problems:?}");
         // The tree's up is now k; the browse view's and the playlist's are as they were.
@@ -765,9 +819,10 @@ mod tests {
         let text = "schema: 2\nactions:\n  win.notify:\n    - ctrl+a\n    - key: ctrl+b\n      message: ''\n    - key: ctrl+c\n      message: Hi\n      level: loud\n    - key: ctrl+d\n      message: Hi\n      seconds: 0\n    - key: ctrl+e\n      message: Hi\n    - key: ctrl+f\n      message: Hi\n      level: error\n      seconds: 9\n";
         let problems = table.apply_yaml(text);
         assert_eq!(problems.len(), 4, "{problems:?}");
-        let bound = table.bindings("win.notify");
-        assert_eq!(bound.iter().map(|binding| binding.chord.as_str()).collect::<Vec<_>>(), ["ctrl+e", "ctrl+f"]);
-        assert_eq!(bound[0].notification, Some(Notification { message: "Hi".to_owned(), level: "info".to_owned(), seconds: DEFAULT_NOTIFICATION_SECONDS }));
+        assert!(
+            table.bindings("win.notify").is_empty(),
+            "any failed entry keeps the action's previous bindings, the good entries with it (here the defaults: none)"
+        );
     }
 
     #[test]
@@ -775,7 +830,7 @@ mod tests {
         let mut table = BindingTable::defaults();
         let problems = table.apply_yaml("schema: 2\nactions:\n  script:\n    - ctrl+g\n    - key: ctrl+h\n      script: Resize\n");
         assert_eq!(problems.len(), 1, "{problems:?}");
-        assert_eq!(table.chords("script"), ["ctrl+h"]);
+        assert!(table.chords("script").is_empty(), "the good entry is not applied either: the action keeps its previous bindings");
     }
 
     #[test]
@@ -783,10 +838,60 @@ mod tests {
         let mut table = BindingTable::defaults();
         let problems = table.apply_yaml("schema: 2\nactions:\n  no.such-action:\n    - q\n  view.close:\n    - hyper+q\n    - d\n");
         assert_eq!(problems.len(), 2);
-        assert_eq!(table.chords("view.close"), ["d"]);
-        // A context the action cannot be bound in is reported, and its entry skipped.
+        assert_eq!(table.chords("view.close"), ["q", "escape"], "a failed entry keeps the action's previous bindings, good ones included");
+        // A context the action cannot be bound in is reported, and the action keeps its bindings again.
         let problems = table.apply_yaml("schema: 2\nactions:\n  view.close:\n    - key: x\n      context: browse\n    - key: y\n      context: nowhere\n");
         assert_eq!(problems.len(), 2);
-        assert!(table.chords("view.close").is_empty());
+        assert_eq!(table.chords("view.close"), ["q", "escape"]);
+    }
+
+    #[test]
+    fn a_file_of_the_wrong_schema_applies_nothing() {
+        let defaults = BindingTable::defaults();
+        for text in [
+            "schema: 99\nactions:\n  view.close:\n    - d\n",
+            "schema: 1\nactions:\n  view.close:\n    - d\n",
+            "actions:\n  view.close:\n    - d\n",
+            "- just\n- a list\n",
+            "just a string\n",
+            "",
+        ] {
+            let mut table = BindingTable::defaults();
+            let problems = table.apply_yaml(text);
+            assert_eq!(problems.len(), 1, "{text:?}: {problems:?}");
+            assert_eq!(table, defaults, "{text:?} changed the table");
+        }
+    }
+
+    #[test]
+    fn a_typoed_entry_leaves_the_action_bound_as_it_was() {
+        let mut table = BindingTable::defaults();
+        // `keey:` is a mapping naming no chord, and `42` is neither a chord nor a mapping: shape failures,
+        // reported like any other bad entry, and the good `d` with them does not replace the action's bindings.
+        let problems = table.apply_yaml("schema: 2\nactions:\n  view.close:\n    - d\n    - keey: x\n    - 42\n");
+        assert_eq!(problems.len(), 2, "{problems:?}");
+        assert_eq!(table.chords("view.close"), ["q", "escape"], "the action stays bound as it was");
+        assert_eq!(table.resolve("escape", &[Scope::View]).map(|(a, _)| a.name), Some("view.close"));
+        // Bindings that are not a list at all are reported the same way.
+        let problems = table.apply_yaml("schema: 2\nactions:\n  view.close: d\n");
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert_eq!(table.chords("view.close"), ["q", "escape"]);
+    }
+
+    #[test]
+    fn two_actions_bound_to_one_chord_in_one_context_are_reported() {
+        let mut table = BindingTable::defaults();
+        let problems = table.apply_yaml("schema: 2\nactions:\n  view.step:\n    - ctrl+x\n  view.close:\n    - ctrl+x\n");
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert!(
+            problems[0].contains("ctrl+x") && problems[0].contains("view.step") && problems[0].contains("view.close"),
+            "{}",
+            problems[0]
+        );
+        assert_eq!(table.chords("view.step"), ["ctrl+x"]);
+        assert_eq!(table.chords("view.close"), ["ctrl+x"], "the clash is reported, neither binding silently taken away on load");
+        // The same chord in different contexts is the deeper context taking it on purpose, no clash.
+        let problems = table.apply_yaml("schema: 2\nactions:\n  view.step:\n    - key: ctrl+x\n      context: global\n  view.close:\n    - ctrl+x\n");
+        assert!(problems.is_empty(), "{problems:?}");
     }
 }

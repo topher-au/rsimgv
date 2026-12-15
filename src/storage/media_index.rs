@@ -26,6 +26,25 @@ use crate::search::query::{matches_all, Facts, Token};
 /// The version of the database's layout, kept in `PRAGMA user_version`.
 const VERSION: i64 = 15;
 
+/// The most heat buckets `heat` will materialise for one file. The write path (`record_heat`, fed by
+/// `watch_history::heat_parts`) makes about 200 parts of 5 to 30 seconds, so 100,000 parts is a month-long
+/// recording at the longest part; a bucket past the cap is corrupt, and must not size an allocation.
+const MAX_HEAT_BUCKETS: usize = 100_000;
+
+/// Deletes probe words no probe node refers to any more, as a key or as a string value.
+const DELETE_ORPHAN_PROBE_WORDS: &str = "
+    DELETE FROM probe_word WHERE id NOT IN (
+        SELECT key_id FROM probe_node WHERE key_id IS NOT NULL
+        UNION
+        SELECT value FROM probe_node WHERE kind = 2 AND value IS NOT NULL
+    )";
+
+/// Collects the probe words `DELETE_ORPHAN_PROBE_WORDS` deletes.
+fn delete_orphan_probe_words(connection: &Connection) -> rusqlite::Result<()> {
+    connection.execute(DELETE_ORPHAN_PROBE_WORDS, [])?;
+    Ok(())
+}
+
 const SCHEMA: &str = "
     CREATE TABLE file (
         id INTEGER PRIMARY KEY,
@@ -255,6 +274,7 @@ impl MediaIndex {
         }
         // The history table is made whatever the version, so it is there even when the metadata needs no rebuilding.
         connection.execute_batch(WATCH_SCHEMA)?;
+        delete_orphan_probe_words(&connection)?;
         connection.execute_batch("PRAGMA incremental_vacuum")?;
         Ok(Self { connection })
     }
@@ -446,7 +466,8 @@ impl MediaIndex {
         let viewed = i64::from(viewed);
         let key = path.key_bytes();
         let now = now_secs();
-        self.connection.execute(
+        let transaction = self.connection.unchecked_transaction()?;
+        transaction.execute(
             "INSERT INTO watch (hash, path, views, watched_seconds, first_viewed, last_viewed)
              VALUES (?1, ?2, ?3, ?4, ?5, ?5)
              ON CONFLICT (hash) DO UPDATE SET
@@ -457,9 +478,9 @@ impl MediaIndex {
             params![hash, key, viewed, seconds, now],
         )?;
         if viewed == 1 {
-            self.connection.execute("INSERT INTO play (hash, at) VALUES (?1, ?2)", params![hash, now])?;
+            transaction.execute("INSERT INTO play (hash, at) VALUES (?1, ?2)", params![hash, now])?;
         }
-        Ok(())
+        transaction.commit()
     }
 
     /// Adds to the time the file with content hash `hash` was watched at each part of its length, the parts being
@@ -499,7 +520,12 @@ impl MediaIndex {
         let mut heat = Vec::new();
         for row in rows {
             let (bucket, seconds) = row?;
+            // A bucket past the cap would size the result; such a row is corrupt, so it is dropped rather
+            // than letting it allocate (see `MAX_HEAT_BUCKETS`).
             if let Ok(slot) = usize::try_from(bucket) {
+                if slot >= MAX_HEAT_BUCKETS {
+                    continue;
+                }
                 if slot >= heat.len() {
                     heat.resize(slot + 1, 0.0);
                 }
@@ -630,11 +656,12 @@ impl MediaIndex {
 
     /// Removes the whole viewing history.
     pub fn clear_watch(&self) -> rusqlite::Result<()> {
-        self.connection.execute("DELETE FROM watch", [])?;
-        self.connection.execute("DELETE FROM play", [])?;
-        self.connection.execute("DELETE FROM heat", [])?;
-        self.connection.execute("DELETE FROM heat_length", [])?;
-        Ok(())
+        let transaction = self.connection.unchecked_transaction()?;
+        transaction.execute("DELETE FROM watch", [])?;
+        transaction.execute("DELETE FROM play", [])?;
+        transaction.execute("DELETE FROM heat", [])?;
+        transaction.execute("DELETE FROM heat_length", [])?;
+        transaction.commit()
     }
 
     /// Removes the viewing history of the files with content hashes `hashes`, including the time watched at each part of a
@@ -908,6 +935,8 @@ impl MetadataStore for MediaIndex {
         if removed > 0 {
             crate::debug_log!("index-update: {} removed", file_name(path));
         }
+        // Deleting the file took its probe nodes with it; the words only they used go too.
+        delete_orphan_probe_words(&self.connection).map_err(io::Error::other)?;
         Ok(())
     }
 
@@ -1070,5 +1099,44 @@ mod tests {
         assert!(index.files_with_key("title", "Summer").unwrap().is_empty());
         index.forget(&crate::vfs::Location::local(&path)).unwrap();
         assert!(index.files_with_key("title", "Holiday").unwrap().is_empty(), "forgetting removes the probe too");
+    }
+
+    #[test]
+    fn a_heat_bucket_past_the_cap_does_not_resize_the_result() {
+        let (mut index, path) = index();
+        let _ = path;
+        index.record_heat("abc", 5.0, &[1.0, 0.0, 3.0]).unwrap();
+        // A corrupt bucket far past anything the write path makes: reading it back must not allocate for it.
+        index
+            .connection
+            .execute(
+                "INSERT INTO heat (hash, bucket, seconds) VALUES (?1, ?2, ?3)",
+                rusqlite::params!["abc", MAX_HEAT_BUCKETS as i64 + 5, 9.0],
+            )
+            .unwrap();
+        assert_eq!(index.heat("abc").unwrap(), (5.0, vec![1.0, 0.0, 3.0]), "the over-cap bucket is dropped, the rest kept");
+    }
+
+    #[test]
+    fn orphan_probe_words_are_collected_on_forget_and_on_open() {
+        let dir = std::env::temp_dir().join(format!("rsimgv-index-words-{}-{:?}", std::process::id(), std::thread::current().id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let file = dir.join("index.sqlite3");
+        let path = dir.join("clip.mp4");
+        let location = crate::vfs::Location::local(&path);
+        let words = |index: &MediaIndex| {
+            index.connection.query_row("SELECT COUNT(*) FROM probe_word", [], |row| row.get::<_, i64>(0)).unwrap()
+        };
+        let index = MediaIndex::open(&file).unwrap();
+        let stored = Stored { probe: Some(json!({"format": {"title": "Holiday"}})), ..Stored::default() };
+        index.record(&location, 100, 4096, &stored).unwrap();
+        assert!(words(&index) > 0, "the probe's words are kept while its file is");
+        index.forget(&location).unwrap();
+        assert_eq!(words(&index), 0, "forgetting the file collects the words only it used");
+        index.connection.execute("INSERT INTO probe_word (text) VALUES ('orphan')", []).unwrap();
+        drop(index);
+        let reopened = MediaIndex::open(&file).unwrap();
+        assert_eq!(words(&reopened), 0, "an orphan left behind is collected when the index opens");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
