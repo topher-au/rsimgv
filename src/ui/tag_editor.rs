@@ -6,7 +6,7 @@
 //! exactly the ones left checked, through its filesystem's `set_tags` or `set_performers`.
 
 use std::cell::{Cell, RefCell};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::rc::Rc;
 
 use gtk::prelude::*;
@@ -136,6 +136,8 @@ pub(crate) fn show_string_editor(
     let selection = gtk::SingleSelection::new(Some(filtered.clone()));
     selection.set_can_unselect(false);
     let list = gtk::ListView::new(Some(selection.clone()), None::<gtk::SignalListItemFactory>);
+    // The list is moved through with the up and down keys from the search, not tabbed through row by row.
+    list.set_focusable(false);
 
     let chips = gtk::FlowBox::new();
     chips.set_selection_mode(gtk::SelectionMode::None);
@@ -147,21 +149,44 @@ pub(crate) fn show_string_editor(
     save.add_css_class("suggested-action");
     save.set_sensitive(false);
 
-    // Rebuilds the chips from what is selected, and how the dialog stands against how it opened.
+    // The check button of each row in the list, by the name it shows, so a change made elsewhere — a chip
+    // taken off, a result given by Enter — is shown in its row at once. `applying` marks the setting of one
+    // from the selection, so it is not taken for a click.
+    let applying = Rc::new(Cell::new(false));
+    let checks: Rc<RefCell<HashMap<String, gtk::CheckButton>>> = Rc::new(RefCell::new(HashMap::new()));
+    let sync_check: Rc<dyn Fn(&str, bool)> = {
+        let (checks, applying) = (checks.clone(), applying.clone());
+        Rc::new(move |name: &str, active: bool| {
+            if let Some(check) = checks.borrow().get(name) {
+                applying.set(true);
+                check.set_active(active);
+                applying.set(false);
+            }
+        })
+    };
+
+    // Rebuilds the chips from what is selected, and how the dialog stands against how it opened. A chip's ×
+    // takes its tag off and rebuilds through this same rendering, reached through a cell set below.
+    let render_cell: Rc<RefCell<Option<Rc<dyn Fn()>>>> = Rc::new(RefCell::new(None));
     let render_chips: Rc<dyn Fn()> = {
         let (selected, chips, chip_widgets, save) = (selected.clone(), chips.clone(), chip_widgets.clone(), save.clone());
-        let (initial, filter) = (initial.clone(), filter.clone());
+        let (initial, filter, render_cell, sync_check) =
+            (initial.clone(), filter.clone(), render_cell.clone(), sync_check.clone());
         Rc::new(move || {
             for widget in chip_widgets.borrow_mut().drain(..) {
                 chips.remove(&widget);
             }
             for tag in selected.borrow().iter() {
                 let button = chip(tag, {
-                    let (selected, filter) = (selected.clone(), filter.clone());
+                    let (selected, filter, render_cell, sync_check) =
+                        (selected.clone(), filter.clone(), render_cell.clone(), sync_check.clone());
                     move |tag: &str| {
                         selected.borrow_mut().remove(tag);
-                        // The list is bound again from the selection, so its checks follow.
+                        sync_check(tag, false);
                         filter.changed(gtk::FilterChange::Different);
+                        if let Some(render) = render_cell.borrow().clone() {
+                            render();
+                        }
                     }
                 });
                 chips.append(&button);
@@ -170,11 +195,13 @@ pub(crate) fn show_string_editor(
             save.set_sensitive(*selected.borrow() != initial);
         })
     };
+    *render_cell.borrow_mut() = Some(render_chips.clone());
 
     // Gives the item the tag `item` names — a tag on offer, or the one the `Add tag "…"` result names, which
     // joins those on offer so it is given on saving, made there if need be.
     let apply_tag: Rc<dyn Fn(&str)> = {
-        let (selected, names, store, filter) = (selected.clone(), names.clone(), store.clone(), filter.clone());
+        let (selected, names, store, filter, sync_check) =
+            (selected.clone(), names.clone(), store.clone(), filter.clone(), sync_check.clone());
         let render_chips = render_chips.clone();
         Rc::new(move |item: &str| {
             let name = item.strip_prefix(ADD_PREFIX).unwrap_or(item);
@@ -184,6 +211,7 @@ pub(crate) fn show_string_editor(
                 names.borrow_mut().push(name.to_owned());
                 store.append(name);
             }
+            sync_check(name, true);
             filter.changed(gtk::FilterChange::Different);
             render_chips();
         })
@@ -217,13 +245,13 @@ pub(crate) fn show_string_editor(
 
     // One row per result: a check button and the tag's name, reflecting the selection each time it is bound;
     // or the `Add tag "…"` offer, with an add icon instead of a check.
-    let applying = Rc::new(Cell::new(false));
     let factory = gtk::SignalListItemFactory::new();
     factory.connect_setup({
         let (selected, applying, render_chips) = (selected.clone(), applying.clone(), render_chips.clone());
         move |_, item| {
             let Some(item) = item.downcast_ref::<gtk::ListItem>() else { return };
             let check = gtk::CheckButton::new();
+            check.set_focusable(false);
             let entry = item.downgrade();
             let (selected, applying, render_chips) = (selected.clone(), applying.clone(), render_chips.clone());
             check.connect_toggled(move |check| {
@@ -260,7 +288,7 @@ pub(crate) fn show_string_editor(
         }
     });
     factory.connect_bind({
-        let (selected, applying) = (selected.clone(), applying.clone());
+        let (selected, applying, checks) = (selected.clone(), applying.clone(), checks.clone());
         move |_, item| {
             let (Some(name), Some(row)) = (
                 item.downcast_ref::<gtk::ListItem>().and_then(|item| item.item()).and_then(|object| object.downcast::<gtk::StringObject>().ok()),
@@ -290,6 +318,20 @@ pub(crate) fn show_string_editor(
                 label.set_label(&name.string());
             }
             applying.set(false);
+            checks.borrow_mut().insert(name.string().to_string(), check);
+        }
+    });
+    factory.connect_unbind({
+        let checks = checks.clone();
+        move |_, item| {
+            if let Some(name) = item
+                .downcast_ref::<gtk::ListItem>()
+                .and_then(|item| item.item())
+                .and_then(|object| object.downcast::<gtk::StringObject>().ok())
+                .map(|object| object.string().to_string())
+            {
+                checks.borrow_mut().remove(&name);
+            }
         }
     });
     list.set_factory(Some(&factory));
@@ -304,23 +346,6 @@ pub(crate) fn show_string_editor(
             *query.borrow_mut() = text.to_lowercase();
             update_sentinel(&text);
             filter.changed(gtk::FilterChange::Different);
-        }
-    });
-    // Enter gives the highlighted result to the item and clears the search.
-    search_entry.connect_activate({
-        let (selection, apply_tag, entry) = (selection.clone(), apply_tag.clone(), search_entry.downgrade());
-        move |_| {
-            let Some(name) = selection
-                .selected_item()
-                .and_then(|object| object.downcast::<gtk::StringObject>().ok())
-                .map(|object| object.string().to_string())
-            else {
-                return;
-            };
-            apply_tag(&name);
-            if let Some(entry) = entry.upgrade() {
-                entry.set_text("");
-            }
         }
     });
     // Activating a result row does the same for the `Add tag "…"` offer.
@@ -387,10 +412,15 @@ pub(crate) fn show_string_editor(
             dialog.close();
         }
     });
-    save.connect_clicked({
-        let (dialog, parent, selected, save, cancel, save_fn) =
-            (dialog.clone(), parent.downgrade(), selected.clone(), save.clone(), cancel.clone(), save_fn.clone());
-        move |_| {
+    // Saving: what is checked now, or just closing when nothing changed, as Enter in an empty search does.
+    let do_save: Rc<dyn Fn()> = {
+        let (dialog, parent, selected, save, cancel, save_fn, initial) =
+            (dialog.clone(), parent.downgrade(), selected.clone(), save.clone(), cancel.clone(), save_fn.clone(), initial.clone());
+        Rc::new(move || {
+            if *selected.borrow() == initial {
+                dialog.close();
+                return;
+            }
             let chosen: Vec<String> = selected.borrow().iter().cloned().collect();
             save.set_sensitive(false);
             cancel.set_sensitive(false);
@@ -413,8 +443,72 @@ pub(crate) fn show_string_editor(
                 }
             });
             save_fn(chosen, done);
+        })
+    };
+    save.connect_clicked({
+        let do_save = do_save.clone();
+        move |_| do_save()
+    });
+    // Enter gives the highlighted result to the item and clears the search; with nothing typed, it saves and closes.
+    search_entry.connect_activate({
+        let (selection, apply_tag, entry, do_save) = (selection.clone(), apply_tag.clone(), search_entry.downgrade(), do_save.clone());
+        move |_| {
+            let Some(entry) = entry.upgrade() else { return };
+            if entry.text().trim().is_empty() {
+                do_save();
+                return;
+            }
+            let Some(name) = selection
+                .selected_item()
+                .and_then(|object| object.downcast::<gtk::StringObject>().ok())
+                .map(|object| object.string().to_string())
+            else {
+                return;
+            };
+            apply_tag(&name);
+            entry.set_text("");
         }
     });
+    // Up and down move the highlight through the results, and Escape closes without saving: the list itself
+    // and its rows' widgets are not tabbed through.
+    let move_selection: Rc<dyn Fn(i32)> = {
+        let (selection, filtered, list) = (selection.clone(), filtered.clone(), list.clone());
+        Rc::new(move |step: i32| {
+            let count = filtered.n_items();
+            if count == 0 {
+                return;
+            }
+            let current = selection.selected();
+            let next = if current == gtk::INVALID_LIST_POSITION {
+                if step < 0 { count - 1 } else { 0 }
+            } else {
+                (current as i32 + step).clamp(0, count as i32 - 1) as u32
+            };
+            selection.set_selected(next);
+            list.scroll_to(next, gtk::ListScrollFlags::SELECT, None);
+        })
+    };
+    let keys = gtk::EventControllerKey::new();
+    keys.set_propagation_phase(gtk::PropagationPhase::Capture);
+    keys.connect_key_pressed({
+        let (dialog, move_selection) = (dialog.clone(), move_selection.clone());
+        move |_, keyval, _, _| match keyval {
+            gtk::gdk::Key::Escape => {
+                dialog.close();
+                gtk::glib::Propagation::Stop
+            }
+            gtk::gdk::Key::Down => {
+                move_selection(1);
+                gtk::glib::Propagation::Stop
+            }
+            gtk::gdk::Key::Up => {
+                move_selection(-1);
+                gtk::glib::Propagation::Stop
+            }
+            _ => gtk::glib::Propagation::Proceed,
+        }
+    });
+    search_entry.add_controller(keys);
     dialog.present(Some(parent));
     // The search is where the typing happens, so it has the focus from the start.
     let search_entry = search_entry.clone();
@@ -423,18 +517,41 @@ pub(crate) fn show_string_editor(
     });
 }
 
-/// A chip for one of the item's tags: its name, and a way to take it off.
-fn chip(tag: &str, removed: impl Fn(&str) + 'static) -> gtk::Button {
+/// A pill for one of the item's tags or performers: its name, and an × button that takes it off. The × is
+/// not tabbed to, as the list is moved through with the up and down keys and chips come off by their ×.
+fn chip(tag: &str, removed: impl Fn(&str) + 'static) -> gtk::Box {
     let label = gtk::Label::new(Some(tag));
-    let close = gtk::Image::from_icon_name("window-close-symbolic");
-    close.set_pixel_size(12);
-    let content = gtk::Box::new(gtk::Orientation::Horizontal, 6);
-    content.append(&label);
-    content.append(&close);
-    let button = gtk::Button::new();
-    button.set_child(Some(&content));
-    button.add_css_class("pill");
+    let close_icon = gtk::Image::from_icon_name("window-close-symbolic");
+    close_icon.set_pixel_size(12);
+    let close = gtk::Button::new();
+    close.set_child(Some(&close_icon));
+    close.set_focusable(false);
+    close.set_tooltip_text(Some("Remove"));
+    close.add_css_class("flat");
+    close.add_css_class("circular");
+    let pill = gtk::Box::new(gtk::Orientation::Horizontal, 2);
+    pill.add_css_class("tag-chip");
+    pill.append(&label);
+    pill.append(&close);
     let tag = tag.to_owned();
-    button.connect_clicked(move |_| removed(&tag));
-    button
+    let removed = Rc::new(removed);
+    // A flow box's child takes the click meant for the × button inside it, so it never fires: the pill itself
+    // takes the press, in the capture phase, before the button or the flow box can.
+    let gesture = gtk::GestureClick::new();
+    gesture.set_propagation_phase(gtk::PropagationPhase::Capture);
+    {
+        let removed = removed.clone();
+        let tag = tag.clone();
+        gesture.connect_pressed(move |gesture, _, _, _| {
+            gesture.set_state(gtk::EventSequenceState::Claimed);
+            removed(&tag);
+        });
+    }
+    pill.add_controller(gesture);
+    {
+        let removed = removed.clone();
+        let tag = tag.clone();
+        close.connect_clicked(move |_| removed(&tag));
+    }
+    pill
 }

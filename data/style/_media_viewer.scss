@@ -153,6 +153,19 @@ scale trough fill {
   background-color: #{"alpha(@accent_bg_color, 0.5)"};
 }
 
+// A tag or performer pill in the editor: a rounded chip with its name and a small × button.
+.tag-chip {
+  background-color: rgba(128, 128, 128, 0.25);
+  border-radius: 999px;
+  padding: 2px 2px 2px 10px;
+
+  > button {
+    min-width: 20px;
+    min-height: 20px;
+    padding: 0;
+  }
+}
+
 // The favourite button in the video controls turns red while the item is a favourite.
 .favourite-button:checked {
   color: #e01b24;
