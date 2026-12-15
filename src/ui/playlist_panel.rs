@@ -226,22 +226,16 @@ impl PlaylistPanel {
         let entry = gtk::SearchEntry::new();
         entry.set_placeholder_text(Some("Filter the playlist"));
         entry.set_hexpand(true);
-        entry.add_css_class("playlist-search-entry");
-        // The button in the entry takes the place of its leading search icon.
-        hide_search_icon(entry.upcast_ref());
-        // The favourite filter is a button inside the entry, at its left: the entry's text starts after it (see the
-        // playlist-search-entry style), and the button never takes the focus the text should keep.
+        // The favourite filter is a button in the search bar's row, before the entry in the middle: the search bar
+        // puts its close button after the row, on the opposite side from the toggle. The button never takes the
+        // focus the entry's text should keep.
         let favourites = gtk::ToggleButton::new();
-        favourites.set_icon_name("emblem-favorite-symbolic");
         favourites.add_css_class("flat");
         favourites.set_focus_on_click(false);
-        favourites.set_halign(gtk::Align::Start);
-        favourites.set_valign(gtk::Align::Center);
-        favourites.set_margin_start(4);
         show_favourite_filter(&favourites, FavouriteFilter::Any);
-        let row = gtk::Overlay::new();
-        row.set_child(Some(&entry));
-        row.add_overlay(&favourites);
+        let row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        row.append(&favourites);
+        row.append(&entry);
         search.set_child(Some(&row));
         search.connect_entry(&entry);
         favourites.connect_clicked({
@@ -625,35 +619,27 @@ enum FavouriteFilter {
     NotFavourites,
 }
 
-/// Hides `entry`'s own leading search icon, whose place the favourite button in the entry takes.
-fn hide_search_icon(entry: &gtk::Widget) {
-    let mut child = entry.first_child();
-    while let Some(widget) = child {
-        if widget
-            .downcast_ref::<gtk::Image>()
-            .is_some_and(|image| image.icon_name().as_deref() == Some("system-search-symbolic"))
-        {
-            widget.set_visible(false);
-        }
-        child = widget.next_sibling();
-    }
-}
-
-/// Shows `filter` on the button inside the search entry: untoggled for `Any`, toggled with a red heart for
-/// `Favourites`, and toggled with a plain heart for `NotFavourites`. The tooltip names what is shown and what the
-/// next click shows.
+/// Shows `filter` on the favourite filter's button in the search row: a greyed-out heart while it filters nothing, a red heart
+/// toggled for `Favourites`, and a broken heart toggled for `NotFavourites`. The tooltip names what is shown and
+/// what the next click shows.
 fn show_favourite_filter(button: &gtk::ToggleButton, filter: FavouriteFilter) {
     button.set_tooltip_text(Some(filter.tooltip()));
     button.set_active(filter != FavouriteFilter::Any);
-    if filter == FavouriteFilter::Favourites {
-        button.add_css_class("favourite-button");
-    } else {
-        button.remove_css_class("favourite-button");
+    button.set_icon_name(match filter {
+        FavouriteFilter::NotFavourites => "rsimgv-heart-broken-symbolic",
+        _ => "emblem-favorite-symbolic",
+    });
+    button.remove_css_class("favourite-button");
+    button.remove_css_class("favourite-filter-off");
+    match filter {
+        FavouriteFilter::Any => button.add_css_class("favourite-filter-off"),
+        FavouriteFilter::Favourites => button.add_css_class("favourite-button"),
+        FavouriteFilter::NotFavourites => {}
     }
 }
 
 impl FavouriteFilter {
-    /// The filter the next click of the button in the search entry asks for, cycling through all three.
+    /// The filter the next click of the favourite filter's button asks for, cycling through all three.
     fn next(self) -> Self {
         match self {
             Self::Any => Self::Favourites,
@@ -662,7 +648,7 @@ impl FavouriteFilter {
         }
     }
 
-    /// What `self` shows, and what clicking the button in the search entry shows next.
+    /// What `self` shows, and what clicking the favourite filter's button shows next.
     fn tooltip(self) -> &'static str {
         match self {
             Self::Any => "Showing every item. Click to show only favourites.",

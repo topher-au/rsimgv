@@ -33,9 +33,9 @@ headerbar.playlist-header-compact {
     padding: 2px 0;
   }
 
-  // The favourite toggle button inside the search entry, at its left: the entry's text starts after it.
-  entry.playlist-search-entry > text {
-    padding-left: 34px;
+  // The favourite filter's button in the search row, greyed out while it filters nothing.
+  button.favourite-filter-off {
+    opacity: 0.45;
   }
 
   scrolledwindow {

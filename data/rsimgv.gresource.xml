@@ -26,6 +26,7 @@
       <file alias="hicolor/48x48/apps/au.topher.rsimgv.png">icons/hicolor/48x48/apps/au.topher.rsimgv.png</file>
       <file alias="hicolor/512x512/apps/au.topher.rsimgv.png">icons/hicolor/512x512/apps/au.topher.rsimgv.png</file>
       <file alias="hicolor/64x64/apps/au.topher.rsimgv.png">icons/hicolor/64x64/apps/au.topher.rsimgv.png</file>
+      <file alias="hicolor/scalable/actions/rsimgv-heart-broken-symbolic.svg">icons/hicolor/scalable/actions/rsimgv-heart-broken-symbolic.svg</file>
       <file alias="hicolor/scalable/actions/rsimgv-sort-created-ascending-symbolic.svg">icons/hicolor/scalable/actions/rsimgv-sort-created-ascending-symbolic.svg</file>
       <file alias="hicolor/scalable/actions/rsimgv-sort-created-descending-symbolic.svg">icons/hicolor/scalable/actions/rsimgv-sort-created-descending-symbolic.svg</file>
       <file alias="hicolor/scalable/actions/rsimgv-sort-mtime-ascending-symbolic.svg">icons/hicolor/scalable/actions/rsimgv-sort-mtime-ascending-symbolic.svg</file>
