@@ -226,17 +226,30 @@ impl PlaylistPanel {
         let entry = gtk::SearchEntry::new();
         entry.set_placeholder_text(Some("Filter the playlist"));
         entry.set_hexpand(true);
-        let favourites = gtk::DropDown::from_strings(&["All", "Favourites", "Not favourites"]);
-        favourites.set_tooltip_text(Some("Filter by favourite: every item, only favourites, or everything but favourites"));
-        let row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
-        row.append(&favourites);
-        row.append(&entry);
+        entry.add_css_class("playlist-search-entry");
+        // The button in the entry takes the place of its leading search icon.
+        hide_search_icon(entry.upcast_ref());
+        // The favourite filter is a button inside the entry, at its left: the entry's text starts after it (see the
+        // playlist-search-entry style), and the button never takes the focus the text should keep.
+        let favourites = gtk::ToggleButton::new();
+        favourites.set_icon_name("emblem-favorite-symbolic");
+        favourites.add_css_class("flat");
+        favourites.set_focus_on_click(false);
+        favourites.set_halign(gtk::Align::Start);
+        favourites.set_valign(gtk::Align::Center);
+        favourites.set_margin_start(4);
+        show_favourite_filter(&favourites, FavouriteFilter::Any);
+        let row = gtk::Overlay::new();
+        row.set_child(Some(&entry));
+        row.add_overlay(&favourites);
         search.set_child(Some(&row));
         search.connect_entry(&entry);
-        favourites.connect_selected_notify({
+        favourites.connect_clicked({
             let (favourite_filter, filter) = (favourite_filter.clone(), filter.clone());
-            move |dropdown| {
-                favourite_filter.set(FavouriteFilter::from_index(dropdown.selected()));
+            move |button| {
+                let next = favourite_filter.get().next();
+                favourite_filter.set(next);
+                show_favourite_filter(button, next);
                 filter.changed(gtk::FilterChange::Different);
             }
         });
@@ -249,11 +262,13 @@ impl PlaylistPanel {
         });
         // Closing the search shows every item again.
         search.connect_search_mode_enabled_notify({
-            let (entry, favourites) = (entry.clone(), favourites.clone());
+            let (entry, favourites, favourite_filter) =
+                (entry.clone(), favourites.clone(), favourite_filter.clone());
             move |search| {
                 if !search.is_search_mode() {
                     entry.set_text("");
-                    favourites.set_selected(0);
+                    favourite_filter.set(FavouriteFilter::Any);
+                    show_favourite_filter(&favourites, FavouriteFilter::Any);
                 }
             }
         });
@@ -610,13 +625,49 @@ enum FavouriteFilter {
     NotFavourites,
 }
 
+/// Hides `entry`'s own leading search icon, whose place the favourite button in the entry takes.
+fn hide_search_icon(entry: &gtk::Widget) {
+    let mut child = entry.first_child();
+    while let Some(widget) = child {
+        if widget
+            .downcast_ref::<gtk::Image>()
+            .is_some_and(|image| image.icon_name().as_deref() == Some("system-search-symbolic"))
+        {
+            widget.set_visible(false);
+        }
+        child = widget.next_sibling();
+    }
+}
+
+/// Shows `filter` on the button inside the search entry: untoggled for `Any`, toggled with a red heart for
+/// `Favourites`, and toggled with a plain heart for `NotFavourites`. The tooltip names what is shown and what the
+/// next click shows.
+fn show_favourite_filter(button: &gtk::ToggleButton, filter: FavouriteFilter) {
+    button.set_tooltip_text(Some(filter.tooltip()));
+    button.set_active(filter != FavouriteFilter::Any);
+    if filter == FavouriteFilter::Favourites {
+        button.add_css_class("favourite-button");
+    } else {
+        button.remove_css_class("favourite-button");
+    }
+}
+
 impl FavouriteFilter {
-    /// The filter the dropdown's choice at `index` asks for. Any other index is `Any`.
-    fn from_index(index: u32) -> Self {
-        match index {
-            1 => Self::Favourites,
-            2 => Self::NotFavourites,
-            _ => Self::Any,
+    /// The filter the next click of the button in the search entry asks for, cycling through all three.
+    fn next(self) -> Self {
+        match self {
+            Self::Any => Self::Favourites,
+            Self::Favourites => Self::NotFavourites,
+            Self::NotFavourites => Self::Any,
+        }
+    }
+
+    /// What `self` shows, and what clicking the button in the search entry shows next.
+    fn tooltip(self) -> &'static str {
+        match self {
+            Self::Any => "Showing every item. Click to show only favourites.",
+            Self::Favourites => "Showing only favourites. Click to hide favourites.",
+            Self::NotFavourites => "Hiding favourites. Click to show every item.",
         }
     }
 
