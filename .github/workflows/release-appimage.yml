@@ -1,10 +1,38 @@
 name: release-appimage
 on:
   push:
+    branches: [main]
     tags: ['v*']
+    # Only evaluated for branch pushes; tag pushes always run. The branch
+    # runs exist to keep the caches below warm in the default branch's
+    # scope: a cache saved by one tag cannot be restored by another, but
+    # every run can restore the default branch's, which is why the cold
+    # tag builds before this.
+    paths:
+      - '.github/workflows/release-appimage.yml'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'rust-toolchain.toml'
+      - 'meson.build'
+      - 'meson_options.txt'
+      - 'build.rs'
+      - 'build-aux/**'
+      - 'scripts/version.sh'
+      - 'src/**'
+      - 'native/**'
+      - 'data/**'
+      - 'packaging/appimage/**'
+      - 'third_party/open-svpflow'
+  workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
+
+# A newer push to the same ref replaces a run still going; a tag ref is
+# pushed once, so this never cancels a release build in practice.
+concurrency:
+  group: release-appimage-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   appimage:
@@ -19,28 +47,60 @@ jobs:
       - uses: actions/checkout@v4
         with:
           submodules: recursive
+      - name: Cache apt packages
+        uses: actions/cache@v4
+        with:
+          path: /var/cache/apt/archives
+          key: apt-${{ hashFiles('packaging/appimage/install-deps.sh') }}
+          restore-keys: apt-
+      - name: Cache Rust toolchains
+        uses: actions/cache@v4
+        with:
+          path: |
+            /opt/rustup
+            /opt/cargo/bin
+          key: rust-${{ hashFiles('rust-toolchain.toml', 'third_party/open-svpflow/rust-toolchain.toml') }}
+          restore-keys: rust-
       - name: Install build dependencies
         run: |
+          # With a restored rustup in /opt/cargo/bin, install-deps.sh's
+          # rustup check passes and it skips the download.
+          export PATH="/opt/cargo/bin:$PATH"
           packaging/appimage/install-deps.sh
           echo /opt/cargo/bin >> "$GITHUB_PATH"
-      - uses: actions/cache@v4
+      - name: Cache crates
+        uses: actions/cache@v4
         with:
           path: |
             /opt/cargo/registry
             /opt/cargo/git
-            build-appimage/build
-            build-appimage/python
-          key: appimage-${{ hashFiles('Cargo.lock', 'third_party/open-svpflow/Cargo.lock') }}
-          restore-keys: appimage-
+          key: cargo-${{ hashFiles('Cargo.lock', 'third_party/open-svpflow/Cargo.lock', 'rust-toolchain.toml', 'third_party/open-svpflow/rust-toolchain.toml') }}
+          restore-keys: cargo-
+      - name: Cache the Meson build
+        uses: actions/cache@v4
+        with:
+          path: build-appimage/build
+          key: appimage-build-${{ hashFiles('Cargo.lock', 'third_party/open-svpflow/Cargo.lock', 'rust-toolchain.toml', 'third_party/open-svpflow/rust-toolchain.toml', 'meson.build', 'meson_options.txt', 'build-aux/cargo-build.sh', 'build-aux/svpflow-build.sh', 'packaging/appimage/build.sh') }}
+          restore-keys: appimage-build-
+      - name: Cache the bundled Python
+        uses: actions/cache@v4
+        with:
+          path: build-appimage/python
+          key: appimage-python-${{ hashFiles('packaging/appimage/PYTHON_VERSION', 'packaging/appimage/build-python.sh', 'packaging/appimage/install-deps.sh') }}
+          restore-keys: appimage-python-
       - run: packaging/appimage/build.sh dist
       - uses: actions/upload-artifact@v4
+        if: startsWith(github.ref, 'refs/tags/')
         with:
           name: appimage
           path: dist/*.AppImage
 
   release:
+    if: startsWith(github.ref, 'refs/tags/')
     needs: appimage
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - uses: actions/download-artifact@v4
         with:

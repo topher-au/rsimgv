@@ -20,6 +20,16 @@ work=${RSIMGV_APPIMAGE_WORK:-$root/build-appimage}
 rm -rf "$work/AppDir" "$work/tools/squashfs-root"
 mkdir -p "$work/tools" "$out"
 
+# Download linuxdeploy and its GTK plugin in the background while Python and rsimgv compile below; they are
+# only needed afterwards. The wait further down fails the build if the download did.
+(
+  cd "$work/tools"
+  wget -nc -q https://github.com/linuxdeploy/linuxdeploy/releases/download/1-alpha-20250213-2/linuxdeploy-x86_64.AppImage &&
+    wget -nc -q https://raw.githubusercontent.com/linuxdeploy/linuxdeploy-plugin-gtk/master/linuxdeploy-plugin-gtk.sh &&
+    chmod +x linuxdeploy-x86_64.AppImage linuxdeploy-plugin-gtk.sh
+) &
+tools_pid=$!
+
 "$root/packaging/appimage/build-python.sh" "$work"
 python=$work/python
 
@@ -73,9 +83,7 @@ for name in Adw-1 cairo-1.0 freetype2-2.0 Gdk-4.0 GdkPixbuf-2.0 GdkX11-4.0 Gio-2
 done
 
 cd "$work/tools"
-wget -nc -q https://github.com/linuxdeploy/linuxdeploy/releases/download/1-alpha-20250213-2/linuxdeploy-x86_64.AppImage
-wget -nc -q https://raw.githubusercontent.com/linuxdeploy/linuxdeploy-plugin-gtk/master/linuxdeploy-plugin-gtk.sh
-chmod +x linuxdeploy-x86_64.AppImage linuxdeploy-plugin-gtk.sh
+wait "$tools_pid"
 
 # The AppImage tools are run extracted, as CI containers have no FUSE.
 export APPIMAGE_EXTRACT_AND_RUN=1
