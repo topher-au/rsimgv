@@ -31,6 +31,8 @@ stash:///
   Performers/<name> [id]/  the performer's scenes and images
   Studios/<name> [id]/     the studio's own scenes and images
   Tags/<name> [id]/        the scenes and images with the tag
+  Saved Filters/<name> [id]/  what a saved filter on the server finds: its scenes or images, or the
+                              performers, studios, tags, galleries or groups it finds
 ```
 
 A file is named after its title, followed by `[s12]` for scene 12 or `[i34]` for image 34. The id is what finds the

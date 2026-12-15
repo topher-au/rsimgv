@@ -8,6 +8,8 @@ The tree under ``stash:///`` is::
     Performers/<name> [id]/       the performer's scenes and images
     Studios/<name> [id]/          the studio's scenes and images
     Tags/<name> [id]/             the scenes and images with the tag
+    Saved Filters/<name> [id]/    the scenes or images that saved filter finds, or, for a filter of another
+                                  kind, the performers, studios, tags, galleries or groups it finds
 
 A file is named ``<title> [s12].mp4`` for scene 12, or ``<title> [i34].jpg`` for image 34. The id in the name is all
 that is needed to find the file again, so bookmarks and playlists keep working when a title changes.
@@ -59,7 +61,18 @@ VIDEO_EXTENSIONS = {
     ".webm", ".wmv",
 }
 
-CATEGORIES = ("Scenes", "Images", "Galleries", "Performers", "Studios", "Tags")
+CATEGORIES = ("Scenes", "Images", "Galleries", "Performers", "Studios", "Tags", "Saved Filters")
+
+# The filter type each find query takes its criteria as, by the query's name.
+FILTER_TYPES = {
+    "findScenes": "SceneFilterType",
+    "findImages": "ImageFilterType",
+    "findGalleries": "GalleryFilterType",
+    "findPerformers": "PerformerFilterType",
+    "findStudios": "StudioFilterType",
+    "findTags": "TagFilterType",
+    "findGroups": "GroupFilterType",
+}
 
 # For each category of folders: the query that lists them, the field of its answer that holds them, what is asked of
 # each, and the filter that picks the files of one.
@@ -289,7 +302,7 @@ def classify(uri):
     category = parts[0]
     if category not in CATEGORIES:
         raise FileNotFoundError(uri)
-    grouped = category in GROUPS
+    grouped = category in GROUPS or category == "Saved Filters"
     if len(parts) == 1 or (grouped and len(parts) == 2 and FOLDER_NAME.search(parts[1])):
         return "dir", parts
     found = FILE_NAME.search(parts[-1])
@@ -314,6 +327,9 @@ class StashFilesystem:
         self.enriched = {}
         # The sync that matches a file on this computer to its scene, set by the plugin once it is made.
         self.sync = None
+        # The saved filters the server holds, by id, with when they were asked for.
+        self.saved_filters = {}
+        self.saved_filters_at = 0.0
 
     def remember(self, kind, number, entry):
         with self.lock:
@@ -321,18 +337,23 @@ class StashFilesystem:
                 self.files.clear()
             self.files[kind, str(number)] = (time.monotonic(), entry)
 
-    def pages(self, operation, field, fields, filter_name=None, criteria=None):
-        """Every item a find query gives, asked for a page at a time."""
+    def pages(self, operation, field, fields, filter_name=None, criteria=None, find_filter=None):
+        """Every item a find query gives, asked for a page at a time. ``find_filter`` is a saved filter's, whose
+        search and sorting are kept and whose paging is replaced by this one's."""
         arguments, passed, variables = "$filter: FindFilterType", "filter: $filter", {}
         if criteria is not None:
-            type_name = "SceneFilterType" if operation == "findScenes" else "ImageFilterType"
-            arguments += f", $criteria: {type_name}"
+            arguments += f", $criteria: {FILTER_TYPES[operation]}"
             passed += f", {filter_name}: $criteria"
             variables["criteria"] = criteria
         query = f"query({arguments}) {{ {operation}({passed}) {{ count {field} {{ {fields} }} }} }}"
+        extra = {}
+        if find_filter:
+            for key in ("q", "sort", "direction"):
+                if find_filter.get(key):
+                    extra[key] = find_filter[key]
         page, seen = 1, 0
         while True:
-            variables["filter"] = {"page": page, "per_page": PAGE, "sort": "id", "direction": "ASC"}
+            variables["filter"] = {"page": page, "per_page": PAGE, "sort": "id", "direction": "ASC", **extra}
             found = self.server.query(query, variables)[operation]
             items = found[field]
             yield from items
@@ -341,12 +362,12 @@ class StashFilesystem:
                 return
             page += 1
 
-    def media(self, kind, criteria=None):
+    def media(self, kind, criteria=None, find_filter=None):
         """The entries of the scenes (``s``) or images (``i``) that meet ``criteria``."""
         if kind == "s":
-            items = self.pages("findScenes", "scenes", SCENE_FIELDS, "scene_filter", criteria)
+            items = self.pages("findScenes", "scenes", SCENE_FIELDS, "scene_filter", criteria, find_filter)
         else:
-            items = self.pages("findImages", "images", IMAGE_FIELDS, "image_filter", criteria)
+            items = self.pages("findImages", "images", IMAGE_FIELDS, "image_filter", criteria, find_filter)
         for item in items:
             entry = file_entry(kind, item)
             if entry is not None:
@@ -364,6 +385,11 @@ class StashFilesystem:
             yield from self.media("s")
         elif parts == ["Images"]:
             yield from self.media("i")
+        elif parts == ["Saved Filters"]:
+            for saved in self.all_saved_filters():
+                yield {"name": f"{clean(saved.get('name')) or 'Saved filter'} [{saved['id']}]", "is_dir": True}
+        elif parts[0] == "Saved Filters":
+            yield from self.filter_items(parts[1])
         elif len(parts) == 1:
             operation, field, fields, _ = GROUPS[parts[0]]
             for item in self.pages(operation, field, fields):
@@ -378,6 +404,44 @@ class StashFilesystem:
             if category != "Galleries":
                 yield from self.media("s", criteria)
             yield from self.media("i", criteria)
+
+    def all_saved_filters(self):
+        """Every saved filter on the server. Asked again only once what was heard of them goes stale."""
+        with self.lock:
+            fresh = self.saved_filters and time.monotonic() - self.saved_filters_at < FRESH_SECONDS
+            known = list(self.saved_filters.values()) if fresh else None
+        if known is not None:
+            return known
+        found = self.server.query(
+            "query { findSavedFilters { id mode name find_filter { q sort direction } object_filter } }", {})["findSavedFilters"]
+        with self.lock:
+            self.saved_filters = {str(saved["id"]): saved for saved in found}
+            self.saved_filters_at = time.monotonic()
+        return found
+
+    def filter_items(self, folder):
+        """What the saved filter named by ``folder`` finds: its scenes or images, or the folders of the
+        performers, studios, tags, galleries or groups it finds. A filter of scene markers or movies finds
+        nothing here, as there is nothing of those to show as files."""
+        number = FOLDER_NAME.search(folder)[1]
+        saved = {str(item["id"]): item for item in self.all_saved_filters()}.get(str(number))
+        if saved is None:
+            raise FileNotFoundError(folder)
+        mode = str(saved.get("mode") or "").upper()
+        criteria = saved.get("object_filter") or None
+        find_filter = saved.get("find_filter")
+        if mode == "SCENES":
+            yield from self.media("s", criteria, find_filter)
+        elif mode == "IMAGES":
+            yield from self.media("i", criteria, find_filter)
+        elif mode in ("PERFORMERS", "STUDIOS", "TAGS", "GALLERIES"):
+            category = {"PERFORMERS": "Performers", "STUDIOS": "Studios", "TAGS": "Tags", "GALLERIES": "Galleries"}[mode]
+            operation, field, fields, filter_name = GROUPS[category]
+            for item in self.pages(operation, field, fields, filter_name, criteria, find_filter):
+                yield folder_entry(category, item)
+        elif mode == "GROUPS":
+            for item in self.pages("findGroups", "groups", "id name", "group_filter", criteria, find_filter):
+                yield folder_entry("Groups", item)
 
     def entry(self, kind, number, any_age=False):
         """What Stash says of a file. With ``any_age``, whatever it said before will do, however long ago."""
