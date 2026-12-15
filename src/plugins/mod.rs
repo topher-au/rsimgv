@@ -859,7 +859,7 @@ pub fn set_plugin_setting(id: &str, key: &str, value: Value) -> Result<(), Strin
     require_under(&base, &directory)?;
     let config_path = directory.join("config.json");
     let text = serde_json::to_vec_pretty(&Value::Object(values)).map_err(|err| err.to_string())?;
-    crate::storage::atomic_file::write(&config_path, &text).map_err(|err| err.to_string())?;
+    crate::storage::atomic_file::write_with_mode(&config_path, &text, 0o600).map_err(|err| err.to_string())?;
     reload(Some(id))
 }
 

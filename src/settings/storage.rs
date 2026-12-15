@@ -210,7 +210,7 @@ pub fn save(file: &Path, document: &Document, root: &str) -> anyhow::Result<()> 
     if let Some(parent) = file.parent() {
         std::fs::create_dir_all(parent).with_context(|| format!("could not create {}", parent.display()))?;
     }
-    crate::storage::atomic_file::write(file, text.as_bytes())
+    crate::storage::atomic_file::write_with_mode(file, text.as_bytes(), 0o600)
         .with_context(|| format!("could not write {}", file.display()))
 }
 

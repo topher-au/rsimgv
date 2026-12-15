@@ -96,7 +96,7 @@ pub fn save() -> io::Result<()> {
     if let Some(parent) = file.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    crate::storage::atomic_file::write(&file, text.as_bytes())
+    crate::storage::atomic_file::write_with_mode(&file, text.as_bytes(), 0o600)
 }
 
 #[cfg(test)]

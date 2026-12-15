@@ -66,7 +66,7 @@ fn write_entry(file: &Path, folder: &Location, sort: &FolderSort) -> std::io::Re
         std::fs::create_dir_all(parent)?;
     }
     let text = serde_yaml_ng::to_string(&Value::Mapping(entries)).map_err(std::io::Error::other)?;
-    crate::storage::atomic_file::write(file, text.as_bytes())
+    crate::storage::atomic_file::write_with_mode(file, text.as_bytes(), 0o600)
 }
 
 #[cfg(test)]

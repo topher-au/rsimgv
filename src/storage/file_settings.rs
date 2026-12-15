@@ -129,7 +129,7 @@ fn migrate_file(old: &Path, new: &Path) {
     }
     if merged != before {
         let Ok(text) = serde_yaml_ng::to_string(&Value::Mapping(merged)) else { return };
-        if crate::storage::atomic_file::write(new, text.as_bytes()).is_err() {
+        if crate::storage::atomic_file::write_with_mode(new, text.as_bytes(), 0o600).is_err() {
             return;
         }
     }
@@ -257,7 +257,7 @@ impl FileSettings {
             std::fs::create_dir_all(parent)?;
         }
         let text = serde_yaml_ng::to_string(&Value::Mapping(merged)).map_err(std::io::Error::other)?;
-        crate::storage::atomic_file::write(&self.file, text.as_bytes())
+        crate::storage::atomic_file::write_with_mode(&self.file, text.as_bytes(), 0o600)
     }
 }
 
