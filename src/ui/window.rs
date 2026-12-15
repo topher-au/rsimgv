@@ -3900,7 +3900,13 @@ impl Window {
         };
         let settings = crate::settings::app_settings();
         let name = item.path.file_name().map(|name| std::path::Path::new(&name).file_stem().unwrap_or(&name).to_string_lossy().into_owned()).unwrap_or_default();
-        let now = glib::DateTime::now_local().expect("the local time");
+        let now = match glib::DateTime::now_local() {
+            Ok(now) => now,
+            Err(_) => {
+                self.notify_error("Cannot save the screenshot: the local time is unavailable");
+                return;
+            }
+        };
         let stem = screenshot::file_stem(&settings.string("screenshot.filename"), &name, &now);
         let folder = screenshot::folder(&settings.string("screenshot.directory"));
         let path = screenshot::free_path(&folder, &stem);
