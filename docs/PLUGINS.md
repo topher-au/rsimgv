@@ -218,7 +218,10 @@ called on it. It returns an object with these methods. Every `uri` is a string.
 | `tags(uri)` | The file's tags, as a list of strings. Without it, a `tags` list in the file's dictionary is used. Shown in the status bar and the browse tooltip. |
 | `available_tags(uri)` | Every tag the file could be given, as a list of strings, for the tag editor. Without it, only the file's own tags are offered. |
 | `set_tags(uri, tags)` | Gives the file exactly `tags`. With it, the editor is offered, and the `edit_tags` capability is reported. |
-| `enrich(uri)` | What another system knows of a file at any location — a dictionary with `tags`, `rating` (1 to 100), `views` and `watched_seconds` — or `None`. Asked for the item in front of the user, wherever it is: a filesystem marks itself able to enrich by having this method, and is then also asked for available tags and tag changes of files it matched elsewhere. |
+| `performers(uri)` | The file's performers, as a list of strings. Without it, a `performers` list in the file's dictionary is used. |
+| `available_performers(uri)` | Every performer the file could be given, as a list of strings, for the performer editor. |
+| `set_performers(uri, performers)` | Gives the file exactly `performers`. With it, the editor is offered, and the `edit_performers` capability is reported. |
+| `enrich(uri)` | What another system knows of a file at any location — a dictionary with `tags`, `performers`, `rating` (1 to 100), `views` and `watched_seconds` — or `None`. Asked for the item in front of the user, wherever it is: a filesystem marks itself able to enrich by having this method, and is then also asked for available tags and tag changes of files it matched elsewhere. |
 | `local_path(uri)` | A path at which other programs can read the file, or `None`. |
 | `delete(uri)` | Deletes the file. Without it, the app does not offer to. |
 | `set_mode(uri, mode)` | Sets the permission bits. Without it, permissions cannot be changed. |
@@ -227,8 +230,8 @@ called on it. It returns an object with these methods. Every `uri` is a string.
 
 A file's dictionary has `name` (without any `/`), and optionally `is_dir`, `size`, `modified`, `accessed` and
 `created` (seconds since the epoch), `content_type` (guessed from the name otherwise), `display_name`, `hidden`,
-`is_symlink`, `symlink_target`, `mode`, `owner`, `group` and `tags` (a list of strings another system knows the
-file by, shown in the status bar and the browse tooltip).
+`is_symlink`, `symlink_target`, `mode`, `owner`, `group`, `tags` and `performers` (lists of strings another
+system knows the file by, shown in the status bar and the browse tooltip) and `rating` (1 to 100).
 
 Raise `FileNotFoundError` for a file that is not there and `PermissionError` for one that may not be read. Any other
 exception is printed and shown as the reason the operation failed.
@@ -303,8 +306,9 @@ does not wait; it reports errors as window notifications.
 performers, studios and tags under `stash:///`, listed under Locations in the sidebar. Set the server address and API
 key in its settings. What rsimgv holds of a file — its rating, views, time watched and favourite — is the truth and is
 sent to the matching scene, replacing what the server holds, a favourite as a `Favourite` tag; the **Export all data to
-Stash** button in its settings sends everything at once. A scene's or image's tags are shown in the status bar and the
-browse tooltip, and the **Edit Tags** action changes them on the server. A file that is also on this computer, at the server's path and with the same oshash, is read from disk.
+Stash** button in its settings sends everything at once. A scene's or image's tags and performers are shown in the
+status bar and the browse tooltip, and the **Edit Tags** and **Edit Performers** actions change them on the server;
+for a file on this computer that the server also has, they are looked up by oshash the same way. A file that is also on this computer, at the server's path and with the same oshash, is read from disk.
 Other videos play from the server directly, with the key in the address given to the player and
 `ffmpeg`. See the plugin's README for the layout and limits.
 

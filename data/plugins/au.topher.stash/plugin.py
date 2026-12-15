@@ -83,8 +83,8 @@ GROUPS = {
     "Tags": ("findTags", "tags", "id name", "tags"),
 }
 
-SCENE_FIELDS = "id title rating100 tags { id name } files { path size mod_time fingerprints { type value } }"
-IMAGE_FIELDS = """id title rating100 tags { id name } visual_files {
+SCENE_FIELDS = "id title rating100 tags { id name } performers { id name } files { path size mod_time fingerprints { type value } }"
+IMAGE_FIELDS = """id title rating100 tags { id name } performers { id name } visual_files {
     ... on ImageFile { path size mod_time fingerprints { type value } }
     ... on VideoFile { path size mod_time fingerprints { type value } }
 }"""
@@ -272,6 +272,7 @@ def file_entry(kind, item):
         "path": file["path"],
         "oshash": next((found.get("value") for found in fingerprints if found.get("type") == "oshash"), None),
         "tags": [tag["name"] for tag in item.get("tags") or [] if tag.get("name")],
+        "performers": [p["name"] for p in item.get("performers") or [] if p.get("name")],
         "rating": item.get("rating100"),
     }
 
@@ -554,8 +555,8 @@ class StashFilesystem:
         return groups
 
     def enrich(self, uri):
-        """What the server knows of the file at ``uri``, wherever it is: its tags, rating, plays and time
-        watched, as a dictionary, or None if the server has no scene or image that is this file. A file on
+        """What the server knows of the file at ``uri``, wherever it is: its tags, performers, rating, plays and
+        time watched, as a dictionary, or None if the server has no scene or image that is this file. A file on
         this computer is matched to its scene by its oshash, as syncing matches it. Asked for the item in
         front of the user, so what was found is believed for a while."""
         named = scene_of(uri)
@@ -578,16 +579,17 @@ class StashFilesystem:
             return dict(known[1])
         if kind == "s":
             operation = "findScene"
-            fields = "id rating100 play_count play_duration play_history tags { id name }"
+            fields = "id rating100 play_count play_duration play_history tags { id name } performers { id name }"
         else:
             operation = "findImage"
-            fields = "id rating100 tags { id name }"
+            fields = "id rating100 tags { id name } performers { id name }"
         item = self.server.query(f"query($id: ID) {{ {operation}(id: $id) {{ {fields} }} }}", {"id": number})[operation]
         if item is None:
             return None
         history = item.get("play_history") or []
         found = {
             "tags": [tag["name"] for tag in item.get("tags") or [] if tag.get("name")],
+            "performers": [p["name"] for p in item.get("performers") or [] if p.get("name")],
             "rating": item.get("rating100"),
             "views": item.get("play_count") or len(history),
             "watched_seconds": float(item.get("play_duration") or 0),
@@ -598,74 +600,101 @@ class StashFilesystem:
             self.enriched[key] = (time.monotonic(), found)
         return dict(found)
 
-    def tags(self, uri):
-        """The names of the tags of the scene or image at ``uri``."""
+    def names_of(self, uri, field):
+        """The names of the ``field`` (tags or performers) of the scene or image at ``uri``."""
         what, found = classify(uri)
         if what != "file":
             return []
         kind, number = found
         operation = "findScene" if kind == "s" else "findImage"
-        item = self.server.query(f"query($id: ID) {{ {operation}(id: $id) {{ tags {{ id name }} }} }}", {"id": number})[operation]
-        return [tag["name"] for tag in (item or {}).get("tags") or [] if tag.get("name")]
+        item = self.server.query(f"query($id: ID) {{ {operation}(id: $id) {{ {field} {{ id name }} }} }}", {"id": number})[operation]
+        return [named["name"] for named in (item or {}).get(field) or [] if named.get("name")]
+
+    def tags(self, uri):
+        """The names of the tags of the scene or image at ``uri``."""
+        return self.names_of(uri, "tags")
+
+    def performers(self, uri):
+        """The names of the performers of the scene or image at ``uri``."""
+        return self.names_of(uri, "performers")
+
+    def available_named(self, operation, field):
+        """The name of everything a find query gives, in the order a reader would look for one."""
+        names = [item["name"] for item in self.pages(operation, field, "id name")]
+        return sorted(names, key=lambda name: (name.casefold(), name))
 
     def available_tags(self, uri):
         """The name of every tag on the server, in the order a reader would look for one."""
-        names = [item["name"] for item in self.pages("findTags", "tags", "id name")]
-        return sorted(names, key=lambda name: (name.casefold(), name))
+        return self.available_named("findTags", "tags")
 
-    def set_tags(self, uri, tags):
-        """Gives the scene or image at ``uri`` exactly ``tags``: names the server has no tag for yet are made
-        there, and only the tags added and taken away are changed. What was remembered of the file is forgotten,
-        and its folder is told it changed."""
+    def available_performers(self, uri):
+        """The name of every performer on the server, in the order a reader would look for one."""
+        return self.available_named("findPerformers", "performers")
+
+    def resolve_named(self, uri):
+        """``(kind, id)`` of the scene or image at ``uri``: the one a ``stash:///`` address names, or the
+        scene a file on this computer is matched to by its oshash."""
         named = scene_of(uri)
         if named is not None:
-            kind, number = named
-        elif self.sync is not None:
-            # A file on this computer that the server also has, matched by its oshash.
+            return named
+        if self.sync is not None:
             try:
                 scene_id = self.sync.find_scene(uri)
             except Exception:
                 scene_id = None
-            if scene_id is None:
-                raise FileNotFoundError(uri)
-            kind, number = "s", scene_id
-        else:
-            raise FileNotFoundError(uri)
+            if scene_id is not None:
+                return "s", scene_id
+        raise FileNotFoundError(uri)
+
+    def set_named(self, uri, names, list_operation, list_field, create_mutation, create_input, link_field):
+        """Gives the scene or image at ``uri`` exactly the ``link_field`` (tags or performers) named:
+        names the server has none of yet are made there, and only those added and taken away are changed.
+        What was remembered of the file is forgotten, and its folder is told it changed."""
+        kind, number = self.resolve_named(uri)
         wanted, seen = [], set()
-        for name in tags:
+        for name in names:
             name = str(name).strip()
             if name and name.casefold() not in seen:
                 seen.add(name.casefold())
                 wanted.append(name)
         by_name = {}
-        for item in self.pages("findTags", "tags", "id name"):
+        for item in self.pages(list_operation, list_field, "id name"):
             by_name.setdefault(item["name"].casefold(), str(item["id"]))
         wanted_ids = []
         for name in wanted:
-            tag_id = by_name.get(name.casefold())
-            if tag_id is None:
+            named_id = by_name.get(name.casefold())
+            if named_id is None:
                 created = self.server.query(
-                    "mutation($input: TagCreateInput!) { tagCreate(input: $input) { id } }",
-                    {"input": {"name": name}})["tagCreate"]
-                tag_id = str(created["id"])
-                by_name[name.casefold()] = tag_id
-            wanted_ids.append(tag_id)
+                    f"mutation($input: {create_input}!) {{ {create_mutation}(input: $input) {{ id }} }}",
+                    {"input": {"name": name}})[create_mutation]
+                named_id = str(created["id"])
+                by_name[name.casefold()] = named_id
+            wanted_ids.append(named_id)
         operation = "findScene" if kind == "s" else "findImage"
-        item = self.server.query(f"query($id: ID) {{ {operation}(id: $id) {{ tags {{ id }} }} }}", {"id": number})[operation]
+        item = self.server.query(f"query($id: ID) {{ {operation}(id: $id) {{ {link_field} {{ id }} }} }}", {"id": number})[operation]
         if item is None:
             raise FileNotFoundError(uri)
-        held = {str(tag["id"]) for tag in item.get("tags") or []}
+        held = {str(named["id"]) for named in item.get(link_field) or []}
         mutation = "bulkSceneUpdate" if kind == "s" else "bulkImageUpdate"
-        for mode, ids in (("ADD", [tag_id for tag_id in wanted_ids if tag_id not in held]),
+        ids_key = f"{link_field[:-1]}_ids"
+        for mode, ids in (("ADD", [named_id for named_id in wanted_ids if named_id not in held]),
                           ("REMOVE", sorted(held - set(wanted_ids)))):
             if ids:
                 self.server.query(
                     f"mutation($input: Bulk{'Scene' if kind == 's' else 'Image'}UpdateInput!) {{ {mutation}(input: $input) {{ id }} }}",
-                    {"input": {"ids": [number], "tag_ids": {"ids": ids, "mode": mode}}})
+                    {"input": {"ids": [number], ids_key: {"ids": ids, "mode": mode}}})
         with self.lock:
             self.files.pop((kind, str(number)), None)
             self.enriched.pop((kind, str(number)), None)
         rsimgv.vfs.notify(uri, "changed")
+
+    def set_tags(self, uri, tags):
+        """Gives the scene or image at ``uri`` exactly ``tags``. See `set_named`."""
+        self.set_named(uri, tags, "findTags", "tags", "tagCreate", "TagCreateInput", "tags")
+
+    def set_performers(self, uri, performers):
+        """Gives the scene or image at ``uri`` exactly ``performers``. See `set_named`."""
+        self.set_named(uri, performers, "findPerformers", "performers", "performerCreate", "PerformerCreateInput", "performers")
 
     def local_path(self, uri):
         """Where the player and ffmpeg read a file from: the same file on this computer if there is one, and otherwise

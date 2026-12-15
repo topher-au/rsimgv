@@ -83,18 +83,19 @@ large library takes a while; rsimgv stays usable meanwhile.
 
 This needs a Stash version that has play history on scenes. Images have no rating or history sent.
 
-## Tags
+## Tags and performers
 
-A scene's and an image's tags are shown in the viewer's status bar and in the browse view's item tooltip. The
-**Edit Tags** action (no default key) opens a window listing the item's tags and every tag on the server: tick or
-untick tags, or name a new one, and Save gives the item exactly those tags on the server, making any tag it does not
-have yet. Only the tags added and taken away are changed on the server.
+A scene's and an image's tags and performers are shown in the viewer's status bar and in the browse view's item
+tooltip. The **Edit Tags** and **Edit Performers** actions (no default keys) open a window listing the item's tags
+or performers and every one on the server: tick or untick them, or name a new one, and Save gives the item exactly
+those on the server, making any it does not have yet. Only those added and taken away are changed on the server.
+Performers are picked by name (as tags are), so two performers sharing a name are told apart only by the server.
 
 The same is looked up for a file on this computer that the server also has: when a file is selected or shown, it is
-matched to its scene by oshash, as syncing matches it, and its tags, rating, plays and time watched there fill in
-what rsimgv does not hold — in the tooltip, the status bar, the rating badge and the overlay. rsimgv's own records
-still win where it has any, and nothing is read back into them: the lookup only shows, and **Edit Tags** on such a
-file changes the tags of the scene it matched.
+matched to its scene by oshash, as syncing matches it, and its tags, performers, rating, plays and time watched
+there fill in what rsimgv does not hold — in the tooltip, the status bar, the rating badge and the overlay.
+rsimgv's own records still win where it has any, and nothing is read back into them: the lookup only shows, and
+**Edit Tags**/**Edit Performers** on such a file changes those of the scene it matched.
 
 ## Properties
 
