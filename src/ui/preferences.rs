@@ -383,6 +383,8 @@ mod imp {
         /// `Settings` outlives dialogs, and these capture the rows strongly, so unstoring them would keep
         /// every closed dialog's rows alive and firing.
         pub(super) settings_handlers: RefCell<Vec<ChangedHandler>>,
+        /// The overlay page's editor, owned for the dialog's lifetime (its closures are weak).
+        pub(super) overlay_editor: RefCell<Option<Rc<crate::ui::overlay_editor::Editor>>>,
     }
 
     #[glib::object_subclass]
@@ -616,7 +618,11 @@ impl PreferencesDialog {
             }
         });
         dialog.bind_file_settings(settings);
-        imp.overlay_page.append(&super::overlay_editor::build(settings));
+        // The dialog owns the overlay editor for its lifetime: the page's closures hold it only weakly,
+        // so without this the editor (and its settings watcher) would drop as soon as it was built.
+        let (overlay_page, overlay_editor) = super::overlay_editor::build(settings);
+        imp.overlay_editor.replace(Some(overlay_editor));
+        imp.overlay_page.append(&overlay_page);
         dialog.bind_start_directory(settings);
         dialog.bind_svp_plugins(settings);
         bind_info_fields(settings, &dialog);
@@ -921,8 +927,8 @@ impl PreferencesDialog {
         let switch_id = id.clone();
         let settings = settings.clone();
         switch.connect_state_set({
-            let row = row.clone();
-            let reload = reload.clone();
+            let row = row.downgrade();
+            let reload = reload.downgrade();
             move |_, state| {
                 // A failed change keeps the switch where it was, so it still shows what is running.
                 if let Err(err) = crate::plugins::set_enabled(&switch_id, state, &settings) {
@@ -936,8 +942,12 @@ impl PreferencesDialog {
                     .find(|plugin| plugin["id"].as_str() == Some(switch_id.as_str()))
                     .cloned()
                     .unwrap_or_default();
-                row.set_subtitle(&Self::plugin_subtitle(&current));
-                reload.set_sensitive(state);
+                if let Some(row) = row.upgrade() {
+                    row.set_subtitle(&Self::plugin_subtitle(&current));
+                }
+                if let Some(reload) = reload.upgrade() {
+                    reload.set_sensitive(state);
+                }
                 glib::Propagation::Proceed
             }
         });

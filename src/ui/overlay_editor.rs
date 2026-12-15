@@ -3,7 +3,7 @@
 //! place, swaps the map for the element's editor: tabs for each group of options, and Save and Cancel under them. The
 //! changes to the element are kept apart until it is saved.
 
-use crate::settings::Settings;
+use crate::settings::{ChangedHandler, Settings};
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -25,7 +25,7 @@ struct Draft {
     element: Element,
 }
 
-struct Editor {
+pub(crate) struct Editor {
     settings: Settings,
     layout: RefCell<Layout>,
     draft: RefCell<Option<Draft>>,
@@ -36,14 +36,29 @@ struct Editor {
     editor_view: adw::ToolbarView,
     switcher: adw::ViewSwitcher,
     delete: gtk::Button,
+    layout_handler: RefCell<Option<ChangedHandler>>,
+}
+
+impl Drop for Editor {
+    fn drop(&mut self) {
+        if let Ok(mut handler) = self.layout_handler.try_borrow_mut() {
+            if let Some(handler) = handler.take() {
+                self.settings.disconnect(handler);
+            }
+        }
+    }
 }
 
 const MAP_PAGE: &str = "map";
 const EDITOR_PAGE: &str = "editor";
 
 /// The page, to put in the preferences.
-pub fn build(settings: &Settings) -> gtk::Widget {
-    build_editor(settings).pages.clone().upcast()
+/// Builds the page and returns it with its editor. The caller must keep the `Rc<Editor>` for as long as
+/// the page is shown: every closure in the page holds only a weak reference to the editor (so the page's
+/// widgets cannot keep it alive in a cycle), which means nothing else keeps it alive at all.
+pub fn build(settings: &Settings) -> (gtk::Widget, Rc<Editor>) {
+    let editor = build_editor(settings);
+    (editor.pages.clone().upcast(), editor)
 }
 
 fn build_editor(settings: &Settings) -> Rc<Editor> {
@@ -56,6 +71,7 @@ fn build_editor(settings: &Settings) -> Rc<Editor> {
         editor_view: adw::ToolbarView::new(),
         switcher: adw::ViewSwitcher::builder().policy(adw::ViewSwitcherPolicy::Wide).build(),
         delete: gtk::Button::with_label("Delete"),
+        layout_handler: RefCell::new(None),
     });
     editor.map.add_css_class("overlay-map");
     editor.map.set_vexpand(true);
@@ -81,10 +97,12 @@ fn build_editor(settings: &Settings) -> Rc<Editor> {
     reset.add_css_class("destructive-action");
     reset.set_tooltip_text(Some("Goes back to the layout the older seek overlay and status bar settings make"));
     reset.connect_clicked({
-        let editor = editor.clone();
+        let weak = Rc::downgrade(&editor);
         move |_| {
-            editor.settings.reset("viewer.overlay-layout");
-            editor.reload();
+            if let Some(editor) = weak.upgrade() {
+                editor.settings.reset("viewer.overlay-layout");
+                editor.reload();
+            }
         }
     });
     bar.append(&reset);
@@ -100,8 +118,12 @@ fn build_editor(settings: &Settings) -> Rc<Editor> {
     buttons.set_margin_end(12);
     editor.delete.add_css_class("destructive-action");
     editor.delete.connect_clicked({
-        let editor = editor.clone();
-        move |_| editor.delete()
+        let weak = Rc::downgrade(&editor);
+        move |_| {
+            if let Some(editor) = weak.upgrade() {
+                editor.delete()
+            }
+        }
     });
     buttons.append(&editor.delete);
     let spacer = gtk::Box::new(gtk::Orientation::Horizontal, 0);
@@ -109,15 +131,23 @@ fn build_editor(settings: &Settings) -> Rc<Editor> {
     buttons.append(&spacer);
     let cancel = gtk::Button::with_label("Cancel");
     cancel.connect_clicked({
-        let editor = editor.clone();
-        move |_| editor.close_editor()
+        let weak = Rc::downgrade(&editor);
+        move |_| {
+            if let Some(editor) = weak.upgrade() {
+                editor.close_editor()
+            }
+        }
     });
     buttons.append(&cancel);
     let save = gtk::Button::with_label("Save");
     save.add_css_class("suggested-action");
     save.connect_clicked({
-        let editor = editor.clone();
-        move |_| editor.save_draft()
+        let weak = Rc::downgrade(&editor);
+        move |_| {
+            if let Some(editor) = weak.upgrade() {
+                editor.save_draft()
+            }
+        }
     });
     buttons.append(&save);
     editor.editor_view.add_bottom_bar(&buttons);
@@ -138,13 +168,14 @@ fn build_editor(settings: &Settings) -> Rc<Editor> {
 
     // A change to the setting from outside, such as an edit of the settings file, is shown.
     let weak = Rc::downgrade(&editor);
-    settings.connect_changed("viewer.overlay-layout", move |_, _| {
+    let handler = settings.connect_changed("viewer.overlay-layout", move |_, _| {
         if let Some(editor) = weak.upgrade() {
             if layout_from_settings(&editor.settings) != *editor.layout.borrow() {
                 editor.reload();
             }
         }
     });
+    editor.layout_handler.replace(Some(handler));
     editor
 }
 
@@ -268,8 +299,12 @@ impl Editor {
             self.save();
         }
         // The chip that was dragged is part of what is redrawn, so that waits until the drop is over.
-        let editor = self.clone();
-        glib::idle_add_local_once(move || editor.refresh_map());
+        let weak = Rc::downgrade(self);
+        glib::idle_add_local_once(move || {
+            if let Some(editor) = weak.upgrade() {
+                editor.refresh_map();
+            }
+        });
     }
 
     /// Draws the nine places with the elements in each.
@@ -295,10 +330,12 @@ impl Editor {
             margin.set_width_chars(3);
             margin.set_tooltip_text(Some("Space from the edge of the frame, in pixels"));
             margin.connect_value_changed({
-                let editor = self.clone();
+                let weak = Rc::downgrade(self);
                 move |spin| {
-                    editor.layout.borrow_mut().set_margin(slot, spin.value() as i32);
-                    editor.save();
+                    if let Some(editor) = weak.upgrade() {
+                        editor.layout.borrow_mut().set_margin(slot, spin.value() as i32);
+                        editor.save();
+                    }
                 }
             });
             header.append(&margin);
@@ -314,8 +351,12 @@ impl Editor {
                 }
                 chip.set_tooltip_text(Some(element.kind.title()));
                 chip.connect_clicked({
-                    let editor = self.clone();
-                    move |_| editor.open(index)
+                    let weak = Rc::downgrade(self);
+                    move |_| {
+                        if let Some(editor) = weak.upgrade() {
+                            editor.open(index)
+                        }
+                    }
                 });
                 self.drag_source(&chip, index);
                 self.drop_target(&chip, slot, Some(index), "drop-before");
@@ -338,11 +379,13 @@ impl Editor {
                 let choice = gtk::Button::with_label(kind.title());
                 choice.add_css_class("flat");
                 choice.connect_clicked({
-                    let editor = self.clone();
+                    let weak = Rc::downgrade(self);
                     let popover = popover.clone();
                     move |_| {
-                        popover.popdown();
-                        editor.open_new(kind, slot);
+                        if let Some(editor) = weak.upgrade() {
+                            popover.popdown();
+                            editor.open_new(kind, slot);
+                        }
                     }
                 });
                 choices.append(&choice);
@@ -371,11 +414,12 @@ impl Editor {
     fn drop_target(self: &Rc<Self>, widget: &impl IsA<gtk::Widget>, slot: Slot, before: Option<usize>, hover: &'static str) {
         let target = gtk::DropTarget::new(u32::static_type(), gdk::DragAction::MOVE);
         target.connect_drop({
-            let editor = self.clone();
+            let weak = Rc::downgrade(self);
             let widget = widget.clone().upcast::<gtk::Widget>();
             move |_, value, _, _| {
                 widget.remove_css_class(hover);
                 let Ok(from) = value.get::<u32>() else { return false };
+                let Some(editor) = weak.upgrade() else { return false };
                 editor.move_element(from as usize, slot, before);
                 true
             }
@@ -402,8 +446,9 @@ impl Editor {
         label.set_selectable(true);
         label.set_wrap(true);
         row.add_suffix(&label);
-        let editor = self.clone();
+        let weak = Rc::downgrade(self);
         let update: Rc<dyn Fn()> = Rc::new(move || {
+            let Some(editor) = weak.upgrade() else { return };
             let shown = editor.draft.borrow().as_ref().map(|draft| (draft.element.text_template(), draft.element.markup));
             let (template, markup) = shown.unwrap_or_default();
             let text = Template::parse(&template).render(&sample);
@@ -427,15 +472,23 @@ impl Editor {
 
         let name = adw::EntryRow::builder().title("Name").text(element.name.as_str()).build();
         name.connect_changed({
-            let editor = self.clone();
-            move |row| editor.edit(|element| element.name = row.text().to_string())
+            let weak = Rc::downgrade(self);
+            move |row| {
+                if let Some(editor) = weak.upgrade() {
+                    editor.edit(|element| element.name = row.text().to_string())
+                }
+            }
         });
         group.add(&name);
 
         let enabled = adw::SwitchRow::builder().title("Shown").active(element.enabled).build();
         enabled.connect_active_notify({
-            let editor = self.clone();
-            move |row| editor.edit(|element| element.enabled = row.is_active())
+            let weak = Rc::downgrade(self);
+            move |row| {
+                if let Some(editor) = weak.upgrade() {
+                    editor.edit(|element| element.enabled = row.is_active())
+                }
+            }
         });
         group.add(&enabled);
         page.add(&group);
@@ -459,11 +512,13 @@ impl Editor {
         let (preview, update) = self.preview_row();
         let update_for_markup = update.clone();
         template.connect_changed({
-            let editor = self.clone();
+            let weak = Rc::downgrade(self);
             move |row| {
-                let text = row.text().to_string();
-                editor.edit(|element| element.template = text);
-                update();
+                if let Some(editor) = weak.upgrade() {
+                    let text = row.text().to_string();
+                    editor.edit(|element| element.template = text);
+                    update();
+                }
             }
         });
         group.add(&template);
@@ -474,10 +529,12 @@ impl Editor {
             .build();
         let refresh = update_for_markup.clone();
         markup.connect_active_notify({
-            let editor = self.clone();
+            let weak = Rc::downgrade(self);
             move |row| {
-                editor.edit(|element| element.markup = row.is_active());
-                refresh();
+                if let Some(editor) = weak.upgrade() {
+                    editor.edit(|element| element.markup = row.is_active());
+                    refresh();
+                }
             }
         });
         group.add(&markup);
@@ -508,8 +565,12 @@ impl Editor {
             row.set_subtitle("In pixels");
             row.set_value(f64::from(element.spacing));
             row.connect_value_notify({
-                let editor = self.clone();
-                move |row| editor.edit(|element| element.spacing = row.value() as i32)
+                let weak = Rc::downgrade(self);
+                move |row| {
+                    if let Some(editor) = weak.upgrade() {
+                        editor.edit(|element| element.spacing = row.value() as i32)
+                    }
+                }
             });
             group.add(&row);
         }
@@ -518,10 +579,12 @@ impl Editor {
             let row = adw::ComboRow::builder().title(title).model(&gtk::StringList::new(&titles)).build();
             row.set_selected(ChildAlign::ALL.iter().position(|candidate| *candidate == element.child_align).unwrap_or(0) as u32);
             row.connect_selected_notify({
-                let editor = self.clone();
+                let weak = Rc::downgrade(self);
                 move |row| {
-                    if let Some(&align) = ChildAlign::ALL.get(row.selected() as usize) {
-                        editor.edit(|element| element.child_align = align);
+                    if let Some(editor) = weak.upgrade() {
+                        if let Some(&align) = ChildAlign::ALL.get(row.selected() as usize) {
+                            editor.edit(|element| element.child_align = align);
+                        }
                     }
                 }
             });
@@ -531,10 +594,12 @@ impl Editor {
         let row = adw::ComboRow::builder().title("Text justification").subtitle("How lines of text line up with each other").model(&gtk::StringList::new(&titles)).build();
         row.set_selected(Justify::ALL.iter().position(|candidate| *candidate == element.justify).unwrap_or(0) as u32);
         row.connect_selected_notify({
-            let editor = self.clone();
+            let weak = Rc::downgrade(self);
             move |row| {
-                if let Some(&justify) = Justify::ALL.get(row.selected() as usize) {
-                    editor.edit(|element| element.justify = justify);
+                if let Some(editor) = weak.upgrade() {
+                    if let Some(&justify) = Justify::ALL.get(row.selected() as usize) {
+                        editor.edit(|element| element.justify = justify);
+                    }
                 }
             }
         });
@@ -568,38 +633,52 @@ impl Editor {
         sensitivity(element.bar, element.show_text);
 
         bar.connect_active_notify({
-            let editor = self.clone();
+            let weak = Rc::downgrade(self);
             let (sensitivity, update) = (sensitivity.clone(), update.clone());
             move |row| {
-                editor.edit(|element| element.bar = row.is_active());
-                let show_text = editor.draft.borrow().as_ref().is_some_and(|draft| draft.element.show_text);
-                sensitivity(row.is_active(), show_text);
-                update();
+                if let Some(editor) = weak.upgrade() {
+                    editor.edit(|element| element.bar = row.is_active());
+                    let show_text = editor.draft.borrow().as_ref().is_some_and(|draft| draft.element.show_text);
+                    sensitivity(row.is_active(), show_text);
+                    update();
+                }
             }
         });
         text.connect_active_notify({
-            let editor = self.clone();
+            let weak = Rc::downgrade(self);
             let (sensitivity, update) = (sensitivity.clone(), update.clone());
             move |row| {
-                editor.edit(|element| element.show_text = row.is_active());
-                let has_bar = editor.draft.borrow().as_ref().is_some_and(|draft| draft.element.bar);
-                sensitivity(has_bar, row.is_active());
-                update();
+                if let Some(editor) = weak.upgrade() {
+                    editor.edit(|element| element.show_text = row.is_active());
+                    let has_bar = editor.draft.borrow().as_ref().is_some_and(|draft| draft.element.bar);
+                    sensitivity(has_bar, row.is_active());
+                    update();
+                }
             }
         });
         upright.connect_selected_notify({
-            let editor = self.clone();
-            move |row| editor.edit(|element| element.bar_vertical = row.selected() == 1)
+            let weak = Rc::downgrade(self);
+            move |row| {
+                if let Some(editor) = weak.upgrade() {
+                    editor.edit(|element| element.bar_vertical = row.selected() == 1)
+                }
+            }
         });
         length.connect_value_notify({
-            let editor = self.clone();
-            move |row| editor.edit(|element| element.bar_width = row.value() as i32)
+            let weak = Rc::downgrade(self);
+            move |row| {
+                if let Some(editor) = weak.upgrade() {
+                    editor.edit(|element| element.bar_width = row.value() as i32)
+                }
+            }
         });
         position.connect_selected_notify({
-            let editor = self.clone();
+            let weak = Rc::downgrade(self);
             move |row| {
-                if let Some(&position) = TextPosition::ALL.get(row.selected() as usize) {
-                    editor.edit(|element| element.text_position = position);
+                if let Some(editor) = weak.upgrade() {
+                    if let Some(&position) = TextPosition::ALL.get(row.selected() as usize) {
+                        editor.edit(|element| element.text_position = position);
+                    }
                 }
             }
         });
@@ -632,10 +711,12 @@ impl Editor {
         let shape = adw::ComboRow::builder().title("Shape").model(&gtk::StringList::new(&titles)).build();
         shape.set_selected(CountdownShape::ALL.iter().position(|candidate| *candidate == element.countdown_shape).unwrap_or(0) as u32);
         shape.connect_selected_notify({
-            let editor = self.clone();
+            let weak = Rc::downgrade(self);
             move |row| {
-                if let Some(&shape) = CountdownShape::ALL.get(row.selected() as usize) {
-                    editor.edit(|element| element.countdown_shape = shape);
+                if let Some(editor) = weak.upgrade() {
+                    if let Some(&shape) = CountdownShape::ALL.get(row.selected() as usize) {
+                        editor.edit(|element| element.countdown_shape = shape);
+                    }
                 }
             }
         });
@@ -646,8 +727,12 @@ impl Editor {
         size.set_subtitle("The width of the circle, in pixels");
         size.set_value(f64::from(element.ring_size));
         size.connect_value_notify({
-            let editor = self.clone();
-            move |row| editor.edit(|element| element.ring_size = row.value() as i32)
+            let weak = Rc::downgrade(self);
+            move |row| {
+                if let Some(editor) = weak.upgrade() {
+                    editor.edit(|element| element.ring_size = row.value() as i32)
+                }
+            }
         });
         graphic.add(&size);
 
@@ -656,25 +741,35 @@ impl Editor {
         thickness.set_subtitle("The width of its ring, in pixels");
         thickness.set_value(f64::from(element.ring_width));
         thickness.connect_value_notify({
-            let editor = self.clone();
-            move |row| editor.edit(|element| element.ring_width = row.value() as i32)
+            let weak = Rc::downgrade(self);
+            move |row| {
+                if let Some(editor) = weak.upgrade() {
+                    editor.edit(|element| element.ring_width = row.value() as i32)
+                }
+            }
         });
         graphic.add(&thickness);
 
         let fill = adw::SwitchRow::builder().title("Fill up").subtitle("Grows as the time passes, rather than emptying").active(element.fill_up).build();
         fill.connect_active_notify({
-            let editor = self.clone();
-            move |row| editor.edit(|element| element.fill_up = row.is_active())
+            let weak = Rc::downgrade(self);
+            move |row| {
+                if let Some(editor) = weak.upgrade() {
+                    editor.edit(|element| element.fill_up = row.is_active())
+                }
+            }
         });
         graphic.add(&fill);
 
         let template = adw::EntryRow::builder().title("Text template").text(element.template.as_str()).build();
         template.connect_changed({
-            let editor = self.clone();
+            let weak = Rc::downgrade(self);
             move |row| {
-                let text = row.text().to_string();
-                editor.edit(|element| element.template = text);
-                update();
+                if let Some(editor) = weak.upgrade() {
+                    let text = row.text().to_string();
+                    editor.edit(|element| element.template = text);
+                    update();
+                }
             }
         });
         text.add(&template);
@@ -705,11 +800,13 @@ impl Editor {
         format.set_selected(SpeedFormat::ALL.iter().position(|candidate| *candidate == element.speed_format).unwrap_or(0) as u32);
         let (preview, update) = self.preview_row();
         format.connect_selected_notify({
-            let editor = self.clone();
+            let weak = Rc::downgrade(self);
             move |row| {
-                if let Some(&format) = SpeedFormat::ALL.get(row.selected() as usize) {
-                    editor.edit(|element| element.speed_format = format);
-                    update();
+                if let Some(editor) = weak.upgrade() {
+                    if let Some(&format) = SpeedFormat::ALL.get(row.selected() as usize) {
+                        editor.edit(|element| element.speed_format = format);
+                        update();
+                    }
                 }
             }
         });
@@ -728,11 +825,13 @@ impl Editor {
         format.set_selected(RotationFormat::ALL.iter().position(|candidate| *candidate == element.rotation_format).unwrap_or(0) as u32);
         let (preview, update) = self.preview_row();
         format.connect_selected_notify({
-            let editor = self.clone();
+            let weak = Rc::downgrade(self);
             move |row| {
-                if let Some(&format) = RotationFormat::ALL.get(row.selected() as usize) {
-                    editor.edit(|element| element.rotation_format = format);
-                    update();
+                if let Some(editor) = weak.upgrade() {
+                    if let Some(&format) = RotationFormat::ALL.get(row.selected() as usize) {
+                        editor.edit(|element| element.rotation_format = format);
+                        update();
+                    }
                 }
             }
         });
@@ -761,16 +860,18 @@ impl Editor {
         for (part, title) in STATUS_PARTS {
             let row = adw::SwitchRow::builder().title(*title).active(element.parts.iter().any(|shown| shown == part)).build();
             row.connect_active_notify({
-                let editor = self.clone();
+                let weak = Rc::downgrade(self);
                 let update = update.clone();
                 move |row| {
-                    editor.edit(|element| {
-                        element.parts.retain(|shown| shown != part);
-                        if row.is_active() {
-                            element.parts.push((*part).to_owned());
-                        }
-                    });
-                    update();
+                    if let Some(editor) = weak.upgrade() {
+                        editor.edit(|element| {
+                            element.parts.retain(|shown| shown != part);
+                            if row.is_active() {
+                                element.parts.push((*part).to_owned());
+                            }
+                        });
+                        update();
+                    }
                 }
             });
             group.add(&row);
@@ -783,8 +884,12 @@ impl Editor {
             .build();
         icons.set_selected(u32::from(element.icon_style == IconStyle::Characters));
         icons.connect_selected_notify({
-            let editor = self.clone();
-            move |row| editor.edit(|element| element.icon_style = if row.selected() == 1 { IconStyle::Characters } else { IconStyle::Emoji })
+            let weak = Rc::downgrade(self);
+            move |row| {
+                if let Some(editor) = weak.upgrade() {
+                    editor.edit(|element| element.icon_style = if row.selected() == 1 { IconStyle::Characters } else { IconStyle::Emoji })
+                }
+            }
         });
         let layout = adw::PreferencesGroup::new();
         layout.set_title("Icons and layout");
@@ -803,8 +908,12 @@ impl Editor {
 
         let template = adw::EntryRow::builder().title("Filename template").text(element.filename_template.as_str()).build();
         template.connect_changed({
-            let editor = self.clone();
-            move |row| editor.edit(|element| element.filename_template = row.text().to_string())
+            let weak = Rc::downgrade(self);
+            move |row| {
+                if let Some(editor) = weak.upgrade() {
+                    editor.edit(|element| element.filename_template = row.text().to_string())
+                }
+            }
         });
         group.add(&template);
 
@@ -817,18 +926,24 @@ impl Editor {
         chars.set_value(f64::from(element.filename_chars));
         chars.set_sensitive(element.filename_wrap != FilenameWrap::SingleLine);
         wrap.connect_selected_notify({
-            let editor = self.clone();
+            let weak = Rc::downgrade(self);
             let chars = chars.clone();
             move |row| {
-                if let Some(&wrap) = FilenameWrap::ALL.get(row.selected() as usize) {
-                    chars.set_sensitive(wrap != FilenameWrap::SingleLine);
-                    editor.edit(|element| element.filename_wrap = wrap);
+                if let Some(editor) = weak.upgrade() {
+                    if let Some(&wrap) = FilenameWrap::ALL.get(row.selected() as usize) {
+                        chars.set_sensitive(wrap != FilenameWrap::SingleLine);
+                        editor.edit(|element| element.filename_wrap = wrap);
+                    }
                 }
             }
         });
         chars.connect_value_notify({
-            let editor = self.clone();
-            move |row| editor.edit(|element| element.filename_chars = row.value() as i32)
+            let weak = Rc::downgrade(self);
+            move |row| {
+                if let Some(editor) = weak.upgrade() {
+                    editor.edit(|element| element.filename_chars = row.value() as i32)
+                }
+            }
         });
         group.add(&wrap);
         group.add(&chars);
@@ -841,8 +956,12 @@ impl Editor {
         size.set_subtitle("In points, or 0 for a little smaller than the text above");
         size.set_value(element.filename_font_size);
         size.connect_value_notify({
-            let editor = self.clone();
-            move |row| editor.edit(|element| element.filename_font_size = row.value())
+            let weak = Rc::downgrade(self);
+            move |row| {
+                if let Some(editor) = weak.upgrade() {
+                    editor.edit(|element| element.filename_font_size = row.value())
+                }
+            }
         });
         look.add(&size);
 
@@ -851,13 +970,15 @@ impl Editor {
         let color = self.color_row("Filename colour", if element.filename_color.is_empty() { &element.style.text_color } else { &element.filename_color }, |element, color| element.filename_color = color);
         color.set_sensitive(own.is_active());
         own.connect_active_notify({
-            let editor = self.clone();
+            let weak = Rc::downgrade(self);
             let color = color.clone();
             move |row| {
-                color.set_sensitive(row.is_active());
-                editor.edit(|element| {
-                    element.filename_color = if row.is_active() { element.style.text_color.clone() } else { String::new() };
-                });
+                if let Some(editor) = weak.upgrade() {
+                    color.set_sensitive(row.is_active());
+                    editor.edit(|element| {
+                        element.filename_color = if row.is_active() { element.style.text_color.clone() } else { String::new() };
+                    });
+                }
             }
         });
         look.add(&own);
@@ -868,8 +989,12 @@ impl Editor {
         opacity.set_subtitle("In percent");
         opacity.set_value((element.filename_opacity * 100.0).round());
         opacity.connect_value_notify({
-            let editor = self.clone();
-            move |row| editor.edit(|element| element.filename_opacity = row.value() / 100.0)
+            let weak = Rc::downgrade(self);
+            move |row| {
+                if let Some(editor) = weak.upgrade() {
+                    editor.edit(|element| element.filename_opacity = row.value() / 100.0)
+                }
+            }
         });
         look.add(&opacity);
         page.add(&look);
@@ -883,8 +1008,12 @@ impl Editor {
         most.set_subtitle("Notifications stack up, the newest nearest the edge, to this many");
         most.set_value(f64::from(element.max_notifications));
         most.connect_value_notify({
-            let editor = self.clone();
-            move |row| editor.edit(|element| element.max_notifications = row.value() as i32)
+            let weak = Rc::downgrade(self);
+            move |row| {
+                if let Some(editor) = weak.upgrade() {
+                    editor.edit(|element| element.max_notifications = row.value() as i32)
+                }
+            }
         });
         group.add(&most);
 
@@ -894,8 +1023,12 @@ impl Editor {
             .build();
         overflow.set_selected(u32::from(element.overflow == Overflow::Wait));
         overflow.connect_selected_notify({
-            let editor = self.clone();
-            move |row| editor.edit(|element| element.overflow = if row.selected() == 1 { Overflow::Wait } else { Overflow::PushOut })
+            let weak = Rc::downgrade(self);
+            move |row| {
+                if let Some(editor) = weak.upgrade() {
+                    editor.edit(|element| element.overflow = if row.selected() == 1 { Overflow::Wait } else { Overflow::PushOut })
+                }
+            }
         });
         group.add(&overflow);
     }
@@ -918,21 +1051,27 @@ impl Editor {
         seconds.set_value(element.seconds);
         seconds.set_sensitive(element.visibility == Visibility::Seek);
         visibility.connect_selected_notify({
-            let editor = self.clone();
+            let weak = Rc::downgrade(self);
             let seconds = seconds.clone();
             move |row| {
-                let visibility = match row.selected() {
-                    1 => Visibility::Seek,
-                    2 => Visibility::Paused,
-                    _ => Visibility::Always,
-                };
-                seconds.set_sensitive(visibility == Visibility::Seek);
-                editor.edit(|element| element.visibility = visibility);
+                if let Some(editor) = weak.upgrade() {
+                    let visibility = match row.selected() {
+                        1 => Visibility::Seek,
+                        2 => Visibility::Paused,
+                        _ => Visibility::Always,
+                    };
+                    seconds.set_sensitive(visibility == Visibility::Seek);
+                    editor.edit(|element| element.visibility = visibility);
+                }
             }
         });
         seconds.connect_value_notify({
-            let editor = self.clone();
-            move |row| editor.edit(|element| element.seconds = row.value())
+            let weak = Rc::downgrade(self);
+            move |row| {
+                if let Some(editor) = weak.upgrade() {
+                    editor.edit(|element| element.seconds = row.value())
+                }
+            }
         });
         // A countdown is up while the slideshow waits, whatever else is asked.
         if element.kind != Kind::Countdown {
@@ -947,22 +1086,28 @@ impl Editor {
             Items::Pictures => 2,
         });
         items.connect_selected_notify({
-            let editor = self.clone();
+            let weak = Rc::downgrade(self);
             move |row| {
-                let items = match row.selected() {
-                    1 => Items::Videos,
-                    2 => Items::Pictures,
-                    _ => Items::All,
-                };
-                editor.edit(|element| element.items = items);
+                if let Some(editor) = weak.upgrade() {
+                    let items = match row.selected() {
+                        1 => Items::Videos,
+                        2 => Items::Pictures,
+                        _ => Items::All,
+                    };
+                    editor.edit(|element| element.items = items);
+                }
             }
         });
         group.add(&items);
 
         let fullscreen = adw::SwitchRow::builder().title("Only in fullscreen").active(element.fullscreen_only).build();
         fullscreen.connect_active_notify({
-            let editor = self.clone();
-            move |row| editor.edit(|element| element.fullscreen_only = row.is_active())
+            let weak = Rc::downgrade(self);
+            move |row| {
+                if let Some(editor) = weak.upgrade() {
+                    editor.edit(|element| element.fullscreen_only = row.is_active())
+                }
+            }
         });
         group.add(&fullscreen);
     }
@@ -986,31 +1131,45 @@ impl Editor {
             font.set_font_desc(&gtk::pango::FontDescription::from_string(&style.font_family));
         }
         font.connect_font_desc_notify({
-            let editor = self.clone();
+            let weak = Rc::downgrade(self);
             move |button| {
-                let family = button.font_desc().and_then(|desc| desc.family()).map(|family| family.to_string()).unwrap_or_default();
-                editor.edit(|element| element.style.font_family = family);
+                if let Some(editor) = weak.upgrade() {
+                    let family = button.font_desc().and_then(|desc| desc.family()).map(|family| family.to_string()).unwrap_or_default();
+                    editor.edit(|element| element.style.font_family = family);
+                }
             }
         });
         family.add_suffix(&font);
         text.add(&family);
         let font_size = spin("Text size", "The size of the font, in points", FONT_SIZE_RANGE, 1.0, style.font_size);
         font_size.connect_value_notify({
-            let editor = self.clone();
-            move |row| editor.edit(|element| element.style.font_size = row.value())
+            let weak = Rc::downgrade(self);
+            move |row| {
+                if let Some(editor) = weak.upgrade() {
+                    editor.edit(|element| element.style.font_size = row.value())
+                }
+            }
         });
         text.add(&font_size);
         text.add(&self.color_row("Text colour", &style.text_color, |element, color| element.style.text_color = color));
         let text_opacity = percent("Text opacity", "In percent", style.text_opacity);
         text_opacity.connect_value_notify({
-            let editor = self.clone();
-            move |row| editor.edit(|element| element.style.text_opacity = row.value() / 100.0)
+            let weak = Rc::downgrade(self);
+            move |row| {
+                if let Some(editor) = weak.upgrade() {
+                    editor.edit(|element| element.style.text_opacity = row.value() / 100.0)
+                }
+            }
         });
         text.add(&text_opacity);
         let rotation = spin("Text rotation", "In degrees clockwise. Turned text is one line", TEXT_ROTATION_RANGE, 5.0, element.text_rotation);
         rotation.connect_value_notify({
-            let editor = self.clone();
-            move |row| editor.edit(|element| element.text_rotation = row.value())
+            let weak = Rc::downgrade(self);
+            move |row| {
+                if let Some(editor) = weak.upgrade() {
+                    editor.edit(|element| element.text_rotation = row.value())
+                }
+            }
         });
         text.add(&rotation);
 
@@ -1020,8 +1179,12 @@ impl Editor {
         boxed.add(&background_color);
         let background_opacity = percent("Background opacity", "In percent", style.background_opacity);
         background_opacity.connect_value_notify({
-            let editor = self.clone();
-            move |row| editor.edit(|element| element.style.background_opacity = row.value() / 100.0)
+            let weak = Rc::downgrade(self);
+            move |row| {
+                if let Some(editor) = weak.upgrade() {
+                    editor.edit(|element| element.style.background_opacity = row.value() / 100.0)
+                }
+            }
         });
         boxed.add(&background_opacity);
         let background_rows = [background_color.upcast::<gtk::Widget>(), background_opacity.clone().upcast()];
@@ -1029,44 +1192,66 @@ impl Editor {
             row.set_sensitive(style.background_on);
         }
         background_on.connect_active_notify({
-            let editor = self.clone();
+            let weak = Rc::downgrade(self);
             move |row| {
-                for widget in &background_rows {
-                    widget.set_sensitive(row.is_active());
+                if let Some(editor) = weak.upgrade() {
+                    for widget in &background_rows {
+                        widget.set_sensitive(row.is_active());
+                    }
+                    editor.edit(|element| element.style.background_on = row.is_active());
                 }
-                editor.edit(|element| element.style.background_on = row.is_active());
             }
         });
         let radius = spin("Corner radius", "In pixels", (f64::from(RADIUS_RANGE.0), f64::from(RADIUS_RANGE.1)), 1.0, f64::from(style.radius));
         radius.connect_value_notify({
-            let editor = self.clone();
-            move |row| editor.edit(|element| element.style.radius = row.value() as i32)
+            let weak = Rc::downgrade(self);
+            move |row| {
+                if let Some(editor) = weak.upgrade() {
+                    editor.edit(|element| element.style.radius = row.value() as i32)
+                }
+            }
         });
         boxed.add(&radius);
         let padding = spin("Padding", "In pixels", (f64::from(PADDING_RANGE.0), f64::from(PADDING_RANGE.1)), 1.0, f64::from(style.padding));
         padding.connect_value_notify({
-            let editor = self.clone();
-            move |row| editor.edit(|element| element.style.padding = row.value() as i32)
+            let weak = Rc::downgrade(self);
+            move |row| {
+                if let Some(editor) = weak.upgrade() {
+                    editor.edit(|element| element.style.padding = row.value() as i32)
+                }
+            }
         });
         boxed.add(&padding);
 
         let opacity = spin("Opacity", "Of the whole element, in percent", (10.0, 100.0), 5.0, style.opacity * 100.0);
         opacity.connect_value_notify({
-            let editor = self.clone();
-            move |row| editor.edit(|element| element.style.opacity = row.value() / 100.0)
+            let weak = Rc::downgrade(self);
+            move |row| {
+                if let Some(editor) = weak.upgrade() {
+                    editor.edit(|element| element.style.opacity = row.value() / 100.0)
+                }
+            }
         });
         whole.add(&opacity);
         let size_range = (f64::from(MIN_SIZE_RANGE.0), f64::from(MIN_SIZE_RANGE.1));
         let min_width = spin("Minimum width", "In pixels; 0 for as wide as it needs", size_range, 10.0, f64::from(style.min_width));
         min_width.connect_value_notify({
-            let editor = self.clone();
-            move |row| editor.edit(|element| element.style.min_width = row.value() as i32)
+            let weak = Rc::downgrade(self);
+            move |row| {
+                if let Some(editor) = weak.upgrade() {
+                    editor.edit(|element| element.style.min_width = row.value() as i32)
+                }
+            }
         });
         whole.add(&min_width);
         let min_height = spin("Minimum height", "In pixels; 0 for as tall as it needs", size_range, 10.0, f64::from(style.min_height));
         min_height.connect_value_notify({
-            let editor = self.clone();
-            move |row| editor.edit(|element| element.style.min_height = row.value() as i32)
+            let weak = Rc::downgrade(self);
+            move |row| {
+                if let Some(editor) = weak.upgrade() {
+                    editor.edit(|element| element.style.min_height = row.value() as i32)
+                }
+            }
         });
         whole.add(&min_height);
 
@@ -1087,8 +1272,12 @@ impl Editor {
         let stroke = spin("Stroke width", "In pixels", STROKE_RANGE, 0.5, style.stroke_width);
         stroke.set_digits(1);
         stroke.connect_value_notify({
-            let editor = self.clone();
-            move |row| editor.edit(|element| element.style.stroke_width = row.value())
+            let weak = Rc::downgrade(self);
+            move |row| {
+                if let Some(editor) = weak.upgrade() {
+                    editor.edit(|element| element.style.stroke_width = row.value())
+                }
+            }
         });
         outline.add(&stroke);
         let stroke_color = self.color_row("Stroke colour", &style.stroke_color, |element, color| element.style.stroke_color = color);
@@ -1098,12 +1287,14 @@ impl Editor {
             row.set_sensitive(style.stroke_on);
         }
         stroke_on.connect_active_notify({
-            let editor = self.clone();
+            let weak = Rc::downgrade(self);
             move |row| {
-                for widget in &stroke_rows {
-                    widget.set_sensitive(row.is_active());
+                if let Some(editor) = weak.upgrade() {
+                    for widget in &stroke_rows {
+                        widget.set_sensitive(row.is_active());
+                    }
+                    editor.edit(|element| element.style.stroke_on = row.is_active());
                 }
-                editor.edit(|element| element.style.stroke_on = row.is_active());
             }
         });
         let shadow = adw::PreferencesGroup::new();
@@ -1113,40 +1304,64 @@ impl Editor {
 
         let text_shadow = adw::SwitchRow::builder().title("Shadow under the text").active(style.text_shadow).build();
         text_shadow.connect_active_notify({
-            let editor = self.clone();
-            move |row| editor.edit(|element| element.style.text_shadow = row.is_active())
+            let weak = Rc::downgrade(self);
+            move |row| {
+                if let Some(editor) = weak.upgrade() {
+                    editor.edit(|element| element.style.text_shadow = row.is_active())
+                }
+            }
         });
         shadow.add(&text_shadow);
         let box_shadow = adw::SwitchRow::builder().title("Shadow under the background").active(style.box_shadow).build();
         box_shadow.connect_active_notify({
-            let editor = self.clone();
-            move |row| editor.edit(|element| element.style.box_shadow = row.is_active())
+            let weak = Rc::downgrade(self);
+            move |row| {
+                if let Some(editor) = weak.upgrade() {
+                    editor.edit(|element| element.style.box_shadow = row.is_active())
+                }
+            }
         });
         shadow.add(&box_shadow);
         let shadow_x = spin("Shadow across", "How far right it falls, in pixels", SHADOW_OFFSET_RANGE, 1.0, style.shadow_x);
         shadow_x.connect_value_notify({
-            let editor = self.clone();
-            move |row| editor.edit(|element| element.style.shadow_x = row.value())
+            let weak = Rc::downgrade(self);
+            move |row| {
+                if let Some(editor) = weak.upgrade() {
+                    editor.edit(|element| element.style.shadow_x = row.value())
+                }
+            }
         });
         shadow.add(&shadow_x);
         let shadow_y = spin("Shadow down", "How far down it falls, in pixels", SHADOW_OFFSET_RANGE, 1.0, style.shadow_y);
         shadow_y.connect_value_notify({
-            let editor = self.clone();
-            move |row| editor.edit(|element| element.style.shadow_y = row.value())
+            let weak = Rc::downgrade(self);
+            move |row| {
+                if let Some(editor) = weak.upgrade() {
+                    editor.edit(|element| element.style.shadow_y = row.value())
+                }
+            }
         });
         shadow.add(&shadow_y);
         let shadow_blur = spin("Shadow blur", "In pixels", SHADOW_BLUR_RANGE, 1.0, style.shadow_blur);
         shadow_blur.connect_value_notify({
-            let editor = self.clone();
-            move |row| editor.edit(|element| element.style.shadow_blur = row.value())
+            let weak = Rc::downgrade(self);
+            move |row| {
+                if let Some(editor) = weak.upgrade() {
+                    editor.edit(|element| element.style.shadow_blur = row.value())
+                }
+            }
         });
         shadow.add(&shadow_blur);
         let shadow_color = self.color_row("Shadow colour", &style.shadow_color, |element, color| element.style.shadow_color = color);
         shadow.add(&shadow_color);
         let shadow_opacity = percent("Shadow opacity", "In percent", style.shadow_opacity);
         shadow_opacity.connect_value_notify({
-            let editor = self.clone();
-            move |row| editor.edit(|element| element.style.shadow_opacity = row.value() / 100.0)
+            let weak = Rc::downgrade(self);
+            move |row| {
+                if let Some(editor) = weak.upgrade() {
+                    editor.edit(|element| element.style.shadow_opacity = row.value() / 100.0)
+                }
+            }
         });
         shadow.add(&shadow_opacity);
         let shadow_rows = [
@@ -1162,12 +1377,14 @@ impl Editor {
             row.set_sensitive(style.shadow_on);
         }
         shadow_on.connect_active_notify({
-            let editor = self.clone();
+            let weak = Rc::downgrade(self);
             move |row| {
-                for widget in &shadow_rows {
-                    widget.set_sensitive(row.is_active());
+                if let Some(editor) = weak.upgrade() {
+                    for widget in &shadow_rows {
+                        widget.set_sensitive(row.is_active());
+                    }
+                    editor.edit(|element| element.style.shadow_on = row.is_active());
                 }
-                editor.edit(|element| element.style.shadow_on = row.is_active());
             }
         });
 
@@ -1179,16 +1396,22 @@ impl Editor {
         let fade_time = spin("Fade time", "In milliseconds", (f64::from(FADE_RANGE.0), f64::from(FADE_RANGE.1)), 50.0, f64::from(element.fade_ms));
         fade_time.set_sensitive(element.fade);
         fade.connect_active_notify({
-            let editor = self.clone();
+            let weak = Rc::downgrade(self);
             let fade_time = fade_time.clone();
             move |row| {
-                fade_time.set_sensitive(row.is_active());
-                editor.edit(|element| element.fade = row.is_active());
+                if let Some(editor) = weak.upgrade() {
+                    fade_time.set_sensitive(row.is_active());
+                    editor.edit(|element| element.fade = row.is_active());
+                }
             }
         });
         fade_time.connect_value_notify({
-            let editor = self.clone();
-            move |row| editor.edit(|element| element.fade_ms = row.value() as i32)
+            let weak = Rc::downgrade(self);
+            move |row| {
+                if let Some(editor) = weak.upgrade() {
+                    editor.edit(|element| element.fade_ms = row.value() as i32)
+                }
+            }
         });
         fading.add(&fade);
         fading.add(&fade_time);
@@ -1203,10 +1426,12 @@ impl Editor {
         button.set_valign(gtk::Align::Center);
         button.set_rgba(&gdk::RGBA::parse(current).unwrap_or(gdk::RGBA::BLACK));
         button.connect_rgba_notify({
-            let editor = self.clone();
+            let weak = Rc::downgrade(self);
             move |button| {
-                let color = button.rgba().to_str().to_string();
-                editor.edit(|element| set(element, color));
+                if let Some(editor) = weak.upgrade() {
+                    let color = button.rgba().to_str().to_string();
+                    editor.edit(|element| set(element, color));
+                }
             }
         });
         row.add_suffix(&button);
