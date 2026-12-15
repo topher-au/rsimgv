@@ -56,7 +56,7 @@ data/
 build-aux/           build helpers that run cargo and build open-svpflow from Meson
 clients/open-webui/  an Open WebUI tool that speaks the remote control interface
 scripts/             build, install, dist and test helpers
-packaging/           arch/ (PKGBUILD), appimage/ and flatpak/ build recipes
+packaging/           arch/ (PKGBUILD) and appimage/ build recipes
 .github/workflows/   release builds and GitHub Pages
 site/                this website and its build script
 third_party/         open-svpflow
@@ -80,7 +80,7 @@ scripts/test.sh   # the same, or only tests whose names contain an argument</cod
 </ul>
 
 <h2>Releases</h2>
-<p>Pushing a tag that starts with <code>v</code> runs three GitHub workflows in parallel: <code>release.yml</code> checks that the tag matches the <code>Cargo.toml</code> version and builds the source archive, <code>release-appimage.yml</code> builds the AppImage in an Arch Linux container, and <code>release-flatpak.yml</code> builds the Flatpak on the GNOME 50 runtime. Each attaches its file to the release, and whichever finishes first creates it. <code>packaging/appimage/build.sh</code> runs the AppImage build locally. Both packages are built with <code>-Dpython=disabled</code>.</p>
+<p>Pushing a tag that starts with <code>v</code> runs two GitHub workflows in parallel: <code>release.yml</code> checks that the tag matches the <code>Cargo.toml</code> version and builds the source archive, and <code>release-appimage.yml</code> builds the AppImage in a Debian 13 container. Each attaches its file to the release, and whichever finishes first creates it. <code>release-appimage.yml</code> also runs on pushes to <code>main</code> that touch the build, without attaching anything, so that its caches are saved in the default branch's scope where a tag build can restore them; caches saved by one tag are not visible to another. <code>packaging/appimage/build.sh</code> runs the AppImage build locally, with Python plugin support enabled.</p>
 
 <h2>This website</h2>
 <p>This site lives in the <code>site/</code> directory. Its pages are HTML fragments that a small Python script wraps in the site layout; the keybinding and settings references are generated from rsimgv's own source, so they cannot drift from the code.</p>
