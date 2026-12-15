@@ -13,7 +13,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{c_char, c_void, CStr, CString};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 
@@ -23,6 +23,7 @@ use glib::translate::{FromGlibPtrNone, IntoGlibPtr};
 use gtk::{gio, glib};
 
 use super::storage::{self, Document};
+use crate::storage::media_index::FileLock;
 
 extern "C" {
     /// Creates the GSettingsBackend object around `state`, which it releases with `state_destroy`.
@@ -35,12 +36,15 @@ extern "C" {
 /// The settings of one file, and what the backend needs to answer GSettings about them.
 pub struct State {
     file: PathBuf,
+    /// Whether the file was there when this state opened. A file that existed then and is missing at save time
+    /// is not silently recreated from the one change being saved (see `apply`); one that was always missing is.
+    existed_at_startup: bool,
     /// The key path that the top level of the file is at, ending in `/`.
     root: String,
     inner: Mutex<Inner>,
     /// The GSettingsBackend that notifications are sent through. Zero before it is attached and after it is released.
     backend: AtomicUsize,
-    /// Watches the file for outside edits. Dropped with the state, which cancels the watch.
+    /// Watches the file's parent directory for outside edits to the file. Dropped with the state, which cancels the watch.
     monitor: Mutex<Option<gio::FileMonitor>>,
 }
 
@@ -54,6 +58,7 @@ impl State {
     /// The state for the settings in `file`, whose top level is at the key path `root`. A file that cannot be read is
     /// kept as it is, and the settings are read-only.
     pub fn open(file: PathBuf, root: String) -> Self {
+        let existed_at_startup = file.exists();
         let (document, writable) = match storage::load(&file, &root) {
             Ok(document) => (document, true),
             Err(err) => {
@@ -63,6 +68,7 @@ impl State {
         };
         Self {
             file,
+            existed_at_startup,
             root,
             inner: Mutex::new(Inner { document, writable }),
             backend: AtomicUsize::new(0),
@@ -103,11 +109,25 @@ impl State {
     /// Saves `changes` as one write: each is a key with its new value, or `None` to remove it. Returns the keys whose value
     /// changed. The file is read again first, so settings that another instance saved since are kept.
     /// Nothing changes in memory unless the file is written.
+    ///
+    /// The whole load→merge→save runs under a cross-process lock on `<file>.lock`, with this state's in-memory
+    /// lock taken inside it, so another rsimgv process cannot save between the read and the write and have its
+    /// settings overwritten by this load. The single-write and batch entry points both come through here, and
+    /// neither notifies (a possible callback into the application) while either lock is held.
     fn apply(&self, changes: Vec<(String, Option<glib::Variant>)>) -> anyhow::Result<Vec<String>> {
+        let _lock = FileLock::acquire(&self.file);
         let mut inner = self.lock();
         anyhow::ensure!(
             inner.writable,
-            "the settings file could not be read when rsimgv started, so it is read-only until it is fixed and rsimgv restarts"
+            "the settings file could not be read, so it is read-only until it parses again"
+        );
+        // A file that was there at startup and has since gone missing is not recreated from this one change:
+        // that would silently drop every other setting the deleted file held. One that was missing at startup
+        // too is simply being created by this first save, as before.
+        anyhow::ensure!(
+            !self.existed_at_startup || self.file.exists(),
+            "the settings file {} existed when rsimgv started but is now missing, so the change was not saved",
+            self.file.display()
         );
         let mut next = storage::load(&self.file, &self.root)?;
         for (path, value) in changes {
@@ -132,6 +152,10 @@ impl State {
 
     /// Reads the file again and returns the keys whose value changed. A file that no longer parses leaves the
     /// settings as they are. A file that is gone leaves none, so every setting in it falls back to its default.
+    /// A successful read also makes the settings writable again: a file that did not parse when rsimgv started
+    /// (and was read-only for that reason) becomes writable once an outside edit makes it parse, without a
+    /// restart. The startup existence recorded in `open` is not revised here, so a file that existed at startup
+    /// and is now missing still fails `apply`'s check against being recreated from one change.
     fn refresh(&self) -> Vec<String> {
         let mut inner = self.lock();
         let fresh = match storage::load(&self.file, &self.root) {
@@ -143,6 +167,7 @@ impl State {
         };
         let changed = changed_paths(&inner.document, &fresh);
         inner.document = fresh;
+        inner.writable = true;
         changed
     }
 
@@ -187,12 +212,25 @@ fn changed_paths(old: &Document, new: &Document) -> Vec<String> {
 }
 
 /// Watches the file of `state`, so an edit made outside the application is picked up.
+///
+/// The parent directory is monitored, filtered to events naming the settings file, rather than the file
+/// itself: a save (ours or anyone else's) replaces the file by renaming a temporary over it, and a watch on
+/// the file follows the old inode, so every edit after the first save would go unseen. A directory watch
+/// sees each replacement whatever inode the new file has.
 pub fn watch(state: &Arc<State>) {
-    let file = gio::File::for_path(&state.file);
-    match file.monitor_file(gio::FileMonitorFlags::NONE, gio::Cancellable::NONE) {
+    let Some(name) = state.file.file_name().map(|name| name.to_os_string()) else {
+        eprintln!("rsimgv: outside edits to {} are not picked up: it has no file name", state.file.display());
+        return;
+    };
+    let parent = match state.file.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.to_path_buf(),
+        _ => PathBuf::from("."),
+    };
+    let folder = gio::File::for_path(&parent);
+    match folder.monitor_directory(gio::FileMonitorFlags::NONE, gio::Cancellable::NONE) {
         Ok(monitor) => {
             let weak: Weak<State> = Arc::downgrade(state);
-            monitor.connect_changed(move |_, _, _, event| {
+            monitor.connect_changed(move |_, child, other, event| {
                 // A write is read once it is finished, and a file that is gone or recreated is read as it is then.
                 let relevant = matches!(
                     event,
@@ -201,7 +239,13 @@ pub fn watch(state: &Arc<State>) {
                         | gio::FileMonitorEvent::Created
                         | gio::FileMonitorEvent::Deleted
                 );
-                if relevant {
+                if !relevant {
+                    return;
+                }
+                // Only the settings file itself counts: a save also creates and renames its temporary beside
+                // it, and either side of a move naming the file is the replacement being announced.
+                let named = |file: &gio::File| file.basename().as_deref() == Some(Path::new(&name));
+                if named(child) || other.is_some_and(|other| named(other)) {
                     if let Some(state) = weak.upgrade() {
                         state.reload();
                     }
@@ -373,6 +417,9 @@ pub extern "C" fn rsimgv_state_sync(_state: *mut c_void) {}
 /// its settings are used: the file is watched only while it is.
 pub struct YamlSettingsBackend {
     backend: gio::SettingsBackend,
+    /// The state behind `backend`, kept so a whole batch of changes can be applied through `apply_batch`
+    /// without going through a `gio::Settings` object per group.
+    state: Arc<State>,
 }
 
 impl YamlSettingsBackend {
@@ -387,7 +434,21 @@ impl YamlSettingsBackend {
         let state = Arc::new(State::open(file, root.to_owned()));
         let backend = create_backend(&state);
         watch(&state);
-        Ok(Self { backend })
+        Ok(Self { backend, state })
+    }
+
+    /// Saves `changes` — each a full key path with its new value, or `None` to remove it — as one write, and
+    /// tells GSettings about every key it changed. This is the batch behind the `write_tree` entry point,
+    /// exposed so a caller holding several settings at once (settings over IPC) can commit them together:
+    /// the file is loaded, merged and saved once under the cross-process lock, so either the whole batch is
+    /// saved or, if loading or saving fails, none of it is.
+    pub fn apply_batch(&self, changes: Vec<(String, Option<glib::Variant>)>) -> anyhow::Result<Vec<String>> {
+        if changes.is_empty() {
+            return Ok(Vec::new());
+        }
+        let changed = self.state.apply(changes)?;
+        self.state.notify(&changed, std::ptr::null_mut());
+        Ok(changed)
     }
 
     /// Settings for `schema`, saved in this backend's file. `path` overrides the schema's path, as for a relocatable

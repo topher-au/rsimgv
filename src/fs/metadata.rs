@@ -11,11 +11,13 @@ use std::path::Path;
 use std::process::Command;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use gtk::{gdk_pixbuf, gio, glib};
 use serde_json::Value;
 
 use super::thumbnail::run_program;
+use crate::search::query::Token;
 use crate::storage::file_settings::content_hash;
 use crate::storage::media_index::MediaIndex;
 use crate::storage::metadata_store::{MetadataStore, Stored};
@@ -52,7 +54,8 @@ impl MediaMetadata {
         let format = &probe["format"];
         Self {
             width: video.and_then(|stream| stream["width"].as_u64().map(|width| display_width(width, &stream["sample_aspect_ratio"]))),
-            height: video.and_then(|stream| stream["height"].as_u64()).map(|height| height as u32),
+            // A probe is file-controlled input: a size past `u32::MAX` saturates instead of wrapping to a small one.
+            height: video.and_then(|stream| stream["height"].as_u64()).map(u32_saturating_from_u64),
             duration: number(&format["duration"])
                 .or_else(|| video.and_then(|stream| number(&stream["duration"])))
                 .filter(|seconds| *seconds > 0.0),
@@ -63,7 +66,7 @@ impl MediaMetadata {
             bit_rate: video
                 .and_then(|stream| number(&stream["bit_rate"]))
                 .or_else(|| number(&format["bit_rate"]))
-                .map(|bits| bits as u64),
+                .map(u64_saturating_from_f64),
         }
     }
 }
@@ -79,14 +82,35 @@ fn number(value: &Value) -> Option<f64> {
     value.as_str().and_then(|text| text.parse().ok()).or_else(|| value.as_f64())
 }
 
+/// A `u64` a probe reported as a `u32` size, saturating at `u32::MAX` instead of wrapping.
+fn u32_saturating_from_u64(value: u64) -> u32 {
+    u32::try_from(value).unwrap_or(u32::MAX)
+}
+
+/// A probe's bit rate as a `u64`, saturating: a missing, negative or non-finite rate counts as none (0),
+/// and one past `u64::MAX` as the maximum.
+fn u64_saturating_from_f64(value: f64) -> u64 {
+    if value.is_nan() || value <= 0.0 {
+        0
+    } else if value >= u64::MAX as f64 {
+        u64::MAX
+    } else {
+        value as u64
+    }
+}
+
 /// A frame rate such as `30000/1001`, as frames a second. `0/0` means unknown.
 /// The width a picture `width` pixels wide is shown at, given its sample aspect ratio as `ffprobe` writes it (`4:3`). A
 /// ratio that is missing, unknown (`N/A`, `0:1`) or square leaves the width as it is.
 fn display_width(width: u64, sample_aspect_ratio: &Value) -> u32 {
     let ratio = sample_aspect_ratio.as_str().and_then(|text| text.split_once(':'));
     match ratio.and_then(|(numerator, denominator)| Some((numerator.parse::<f64>().ok()?, denominator.parse::<f64>().ok()?))) {
-        Some((numerator, denominator)) if numerator > 0.0 && denominator > 0.0 => (width as f64 * numerator / denominator).round() as u32,
-        _ => width as u32,
+        // The clamp keeps the float-to-int cast below from ever being the thing that decides the value:
+        // an infinite ratio saturates at `u32::MAX` here instead of relying on the cast's own saturation.
+        Some((numerator, denominator)) if numerator > 0.0 && denominator > 0.0 => {
+            (width as f64 * numerator / denominator).round().clamp(0.0, f64::from(u32::MAX)) as u32
+        }
+        _ => u32_saturating_from_u64(width),
     }
 }
 
@@ -117,9 +141,9 @@ struct Waiter {
 }
 
 struct Inner {
-    /// The database, opened the first time metadata is needed. `None` if it could not be opened, so metadata is read but
-    /// not kept between runs.
-    store: OnceCell<Option<Rc<dyn MetadataStore>>>,
+    /// The shared database, taken the first time it opens successfully. A failed open is not kept here, so
+    /// metadata is read but not kept between runs until the shared open succeeds on a later ask.
+    store: OnceCell<Rc<dyn MetadataStore>>,
     known: RefCell<HashMap<Location, Known>>,
     waiters: RefCell<HashMap<Key, Vec<Waiter>>>,
     queue: RefCell<VecDeque<Key>>,
@@ -154,20 +178,17 @@ impl MediaInfo {
         }
     }
 
-    /// The database metadata is kept in. A database that cannot be opened is reported once, and metadata is then read
-    /// without being kept.
+    /// The database metadata is kept in: the one shared connection (see `media_index::shared`). While it cannot
+    /// be opened, metadata is read without being kept; the failure is reported (and throttled) there, and the
+    /// next ask tries again rather than giving up for the life of this thread's `MediaInfo`.
     fn store(&self) -> Rc<dyn MetadataStore> {
-        self.inner
-            .store
-            .get_or_init(|| match MediaIndex::open(&MediaIndex::file()) {
-                Ok(index) => Some(Rc::new(index) as Rc<dyn MetadataStore>),
-                Err(err) => {
-                    eprintln!("rsimgv: the metadata database cannot be opened, so metadata is not kept: {err:#}");
-                    None
-                }
-            })
-            .clone()
-            .unwrap_or_else(|| Rc::new(NoStore))
+        if let Some(store) = self.inner.store.get() {
+            return store.clone();
+        }
+        match crate::storage::media_index::shared() {
+            Some(index) => self.inner.store.get_or_init(|| Rc::new(SharedStore { index }) as Rc<dyn MetadataStore>).clone(),
+            None => Rc::new(NoStore),
+        }
     }
 
     /// The metadata of the file at `path`, if it is known for this modification time and size: from memory, or else from
@@ -374,6 +395,41 @@ fn size_from_header(metadata: &mut MediaMetadata, path: &Path) {
     }
 }
 
+/// The shared media index as a [`MetadataStore`]: every operation takes the one connection's lock and passes
+/// the call on, so metadata shares the database (and its single connection) with the other stores.
+struct SharedStore {
+    index: Arc<Mutex<MediaIndex>>,
+}
+
+impl SharedStore {
+    fn lock(&self) -> MutexGuard<'_, MediaIndex> {
+        self.index.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+}
+
+impl MetadataStore for SharedStore {
+    fn lookup(&self, path: &Location, mtime: i64, size: u64) -> Option<Stored> {
+        // The index's own lookup forgets a stale row through the index itself, so no second lock is taken here.
+        self.lock().lookup(path, mtime, size)
+    }
+
+    fn record(&self, path: &Location, mtime: i64, size: u64, stored: &Stored) -> std::io::Result<()> {
+        self.lock().record(path, mtime, size, stored)
+    }
+
+    fn forget(&self, path: &Location) -> std::io::Result<()> {
+        self.lock().forget(path)
+    }
+
+    fn keeps_hash(&self) -> bool {
+        self.lock().keeps_hash()
+    }
+
+    fn search(&self, tokens: &[Token]) -> Option<Vec<Location>> {
+        self.lock().search(tokens)
+    }
+}
+
 /// A store for when the database cannot be opened: it keeps nothing, so metadata is read again when it is needed.
 struct NoStore;
 
@@ -516,6 +572,22 @@ mod tests {
     #[test]
     fn no_probe_gives_nothing() {
         assert_eq!(MediaMetadata::from_probe(&Value::Null), MediaMetadata::default());
+    }
+
+    #[test]
+    fn sizes_and_rates_past_their_types_saturate_instead_of_wrapping() {
+        // A probe is file-controlled input: dimensions and rates past the stored types pin at the maximum
+        // rather than wrapping to a small, plausible-looking value.
+        let probe = json!({
+            "streams": [{"codec_type": "video", "width": u64::MAX, "height": u64::from(u32::MAX) + 1, "bit_rate": "1e30"}],
+            "format": {}
+        });
+        let metadata = MediaMetadata::from_probe(&probe);
+        assert_eq!(metadata.width, Some(u32::MAX));
+        assert_eq!(metadata.height, Some(u32::MAX));
+        assert_eq!(metadata.bit_rate, Some(u64::MAX));
+        assert_eq!(u64_saturating_from_f64(-5.0), 0);
+        assert_eq!(u64_saturating_from_f64(f64::NAN), 0);
     }
 
     #[test]

@@ -4,7 +4,7 @@
 
 use std::collections::HashMap;
 use std::path::Path;
-use std::sync::{Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 use crate::vfs::Location;
 
@@ -12,27 +12,27 @@ use super::media_index::{MediaIndex, StoredRemote};
 
 /// What other systems are known to say of the files asked about.
 pub struct RemoteInfo {
-    index: Mutex<MediaIndex>,
+    index: Arc<Mutex<MediaIndex>>,
 }
 
 impl RemoteInfo {
     /// Opens the store in `file`, creating the database if it does not exist.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn open(file: &Path) -> anyhow::Result<Self> {
-        Ok(Self { index: Mutex::new(MediaIndex::open(file)?) })
+        Ok(Self { index: Arc::new(Mutex::new(MediaIndex::open(file)?)) })
     }
 
-    /// The store of this app, opened the first time one is asked for. `None` if the database cannot be opened.
+    /// The store of this app, on the one shared database connection (see `media_index::shared`), opened the first
+    /// time one is asked for. `None` if the database cannot be opened right now. A failure is not cached: the
+    /// shared open is retried on a later call (throttled by `media_index::shared`), so a transient failure does
+    /// not turn this store off for the whole run.
     pub fn shared() -> Option<&'static Self> {
-        static SHARED: OnceLock<Option<RemoteInfo>> = OnceLock::new();
-        SHARED
-            .get_or_init(|| match Self::open(&MediaIndex::file()) {
-                Ok(store) => Some(store),
-                Err(err) => {
-                    eprintln!("rsimgv: what other systems know of files is unavailable: {err:#}");
-                    None
-                }
-            })
-            .as_ref()
+        static SHARED: OnceLock<RemoteInfo> = OnceLock::new();
+        if let Some(store) = SHARED.get() {
+            return Some(store);
+        }
+        let index = super::media_index::shared()?;
+        Some(SHARED.get_or_init(|| Self { index }))
     }
 
     fn lock(&self) -> MutexGuard<'_, MediaIndex> {

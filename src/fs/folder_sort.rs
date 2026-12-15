@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 use serde_yaml_ng::{Mapping, Value};
 
 use crate::settings::config_path;
+use crate::storage::media_index::FileLock;
 use crate::vfs::Location;
 
 /// How a folder is sorted, as the values of the `browse.sort.by` and `browse.sort.order` settings.
@@ -36,18 +37,32 @@ pub fn remember(folder: &Location, sort: &FolderSort) -> std::io::Result<()> {
     write_entry(&sort_file(), folder, sort)
 }
 
-/// The mapping in `file`, or none if it is missing or does not parse.
-fn read_mapping(file: &Path) -> Mapping {
-    std::fs::read_to_string(file)
-        .ok()
-        .and_then(|text| serde_yaml_ng::from_str::<Value>(&text).ok())
-        .and_then(|value| value.as_mapping().cloned())
-        .unwrap_or_default()
+/// The mapping in `file`. A missing file is an empty mapping, but a file that cannot be read, does not
+/// parse as YAML, or whose top level is not a mapping is an error: a caller about to merge and overwrite it
+/// must not mistake an unreadable file for an empty one and discard the other folders' sorts it holds.
+fn read_mapping(file: &Path) -> std::io::Result<Mapping> {
+    let text = match std::fs::read_to_string(file) {
+        Ok(text) => text,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Mapping::new()),
+        Err(err) => return Err(err),
+    };
+    let value: Value = serde_yaml_ng::from_str(&text)
+        .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err.to_string()))?;
+    value.as_mapping().cloned().ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::InvalidData, format!("{} is not a mapping of folder sorts", file.display()))
+    })
 }
 
-/// The entry for `folder` in `file`. An entry the settings would not accept is taken as no entry.
+/// The entry for `folder` in `file`. An entry the settings would not accept is taken as no entry, and so is
+/// a file that cannot be read at all (the failure is logged).
 fn read_entry(file: &Path, folder: &Location) -> Option<FolderSort> {
-    let entries = read_mapping(file);
+    let entries = match read_mapping(file) {
+        Ok(entries) => entries,
+        Err(err) => {
+            eprintln!("rsimgv: could not read {}: {err}", file.display());
+            return None;
+        }
+    };
     let entry = entries.get(folder.to_stored().as_str())?;
     let by = entry.get("by")?.as_str()?;
     let order = entry.get("order")?.as_str()?;
@@ -56,11 +71,16 @@ fn read_entry(file: &Path, folder: &Location) -> Option<FolderSort> {
 }
 
 /// Sets the entry for `folder` in `file`, onto what the file holds now, since another window may have saved others.
+///
+/// The read-merge-write runs under a cross-process lock on `<file>.lock`, so another process remembering a
+/// sort cannot interleave between the read and the write and lose (or be lost by) this one. A file that is on
+/// disk but cannot be read aborts the write with that error, leaving the file as it is.
 fn write_entry(file: &Path, folder: &Location, sort: &FolderSort) -> std::io::Result<()> {
+    let _lock = FileLock::acquire(file);
     let mut entry = Mapping::new();
     entry.insert("by".into(), sort.by.as_str().into());
     entry.insert("order".into(), sort.order.as_str().into());
-    let mut entries = read_mapping(file);
+    let mut entries = read_mapping(file)?;
     entries.insert(folder.to_stored().into(), Value::Mapping(entry));
     if let Some(parent) = file.parent() {
         std::fs::create_dir_all(parent)?;
@@ -99,5 +119,18 @@ mod tests {
         assert_eq!(read_entry(&file, &Location::local("/a")), None);
         assert_eq!(read_entry(&file, &Location::local("/b")), None);
         let _ = std::fs::remove_file(&file);
+    }
+
+    #[test]
+    fn a_write_aborts_rather_than_overwrite_a_file_it_cannot_read() {
+        let file = std::env::temp_dir().join(format!("rsimgv-folder-sort-corrupt-{}.yaml", std::process::id()));
+        let _ = std::fs::remove_file(&file);
+        assert!(read_mapping(&file).unwrap().is_empty(), "a missing file holds no sorts");
+        write_entry(&file, &Location::local("/a"), &sort("size", "ascending")).unwrap();
+        std::fs::write(&file, "- not\n- a mapping\n").unwrap();
+        assert!(write_entry(&file, &Location::local("/b"), &sort("name", "ascending")).is_err(), "the write is refused");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "- not\n- a mapping\n", "the unreadable file is untouched");
+        let _ = std::fs::remove_file(&file);
+        let _ = std::fs::remove_file(format!("{}.lock", file.display()));
     }
 }

@@ -250,6 +250,61 @@ fn two_backends_on_one_file_keep_each_others_writes() {
 }
 
 #[test]
+fn interleaved_batches_from_two_backends_keep_each_others_writes() {
+    let fixture = Fixture::new("interleaved");
+    let first = YamlSettingsBackend::new(fixture.file(), ROOT).unwrap();
+    let second = YamlSettingsBackend::new(fixture.file(), ROOT).unwrap();
+    let schema = fixture.schema("test.rsimgv");
+    // Both batches are prepared before either commits: each apply reloads the file under the cross-process
+    // lock, so the second batch merges onto the first instead of overwriting it from a stale load.
+    let first_settings = first.settings(&schema, None);
+    first_settings.delay();
+    first_settings.set_int("window-width", 1).unwrap();
+    first_settings.set_boolean("show-hidden", true).unwrap();
+    let second_settings = second.settings(&schema, None);
+    second_settings.delay();
+    second_settings.set_string("title", "second").unwrap();
+    second_settings.set_strv("recent-files", ["/tmp/a"]).unwrap();
+
+    first_settings.apply();
+    second_settings.apply();
+
+    let reopened = YamlSettingsBackend::new(fixture.file(), ROOT).unwrap();
+    let settings = reopened.settings(&schema, None);
+    assert_eq!(settings.int("window-width"), 1, "the first batch is kept");
+    assert!(settings.boolean("show-hidden"));
+    assert_eq!(settings.string("title"), "second", "the second batch is kept");
+    assert_eq!(settings.strv("recent-files"), ["/tmp/a"][..]);
+}
+
+#[test]
+fn a_batch_with_a_key_outside_the_root_saves_nothing() {
+    use glib::variant::ToVariant;
+
+    let fixture = Fixture::new("batch-atomic");
+    let backend = YamlSettingsBackend::new(fixture.file(), ROOT).unwrap();
+    // One valid change and one the file cannot hold: the load-merge-save fails as a whole, so the valid
+    // change is not saved either.
+    let failed = backend.apply_batch(vec![
+        ("/test/rsimgv/window-width".to_owned(), Some(1200i32.to_variant())),
+        ("/elsewhere/key".to_owned(), Some(true.to_variant())),
+    ]);
+    assert!(failed.is_err(), "a key outside the root cannot be written: {failed:?}");
+    assert!(!fixture.file().exists(), "nothing of the failed batch was saved");
+
+    backend
+        .apply_batch(vec![
+            ("/test/rsimgv/window-width".to_owned(), Some(1200i32.to_variant())),
+            ("/test/rsimgv/title".to_owned(), Some("batched".to_variant())),
+        ])
+        .unwrap();
+    let reopened = YamlSettingsBackend::new(fixture.file(), ROOT).unwrap();
+    let settings = reopened.settings(&fixture.schema("test.rsimgv"), None);
+    assert_eq!(settings.int("window-width"), 1200);
+    assert_eq!(settings.string("title"), "batched");
+}
+
+#[test]
 fn an_outside_edit_is_read_and_notified() {
     in_context(|| {
         let fixture = Fixture::new("outside-edit");
@@ -271,6 +326,24 @@ fn an_outside_edit_is_read_and_notified() {
 }
 
 #[test]
+fn an_outside_edit_made_by_renaming_over_the_file_is_read() {
+    in_context(|| {
+        let fixture = Fixture::new("outside-edit-rename");
+        let backend = YamlSettingsBackend::new(fixture.file(), ROOT).unwrap();
+        let settings = backend.settings(&fixture.schema("test.rsimgv"), None);
+        // An in-app save first, which replaces the file by renaming a temporary over it...
+        settings.set_int("window-width", 1200).unwrap();
+        // ...then an outside edit made the same way: a watch on the file itself would follow the replaced
+        // inode and miss this, while the parent-directory watch sees the new file arrive.
+        let temporary = fixture.dir.join("settings.yaml.edit-tmp");
+        fs::write(&temporary, "window-width: 1500\n").unwrap();
+        fs::rename(&temporary, fixture.file()).unwrap();
+        pump_until(|| settings.int("window-width") == 1500);
+        assert_eq!(settings.int("window-width"), 1500, "the renamed-in edit is announced");
+    });
+}
+
+#[test]
 fn a_malformed_file_is_read_only_and_left_as_it_is() {
     let fixture = Fixture::new("malformed");
     fs::write(fixture.file(), "window: [").unwrap();
@@ -279,6 +352,37 @@ fn a_malformed_file_is_read_only_and_left_as_it_is() {
     assert!(!settings.is_writable("window-width"));
     assert!(settings.set_int("window-width", 1).is_err(), "the write is refused");
     assert_eq!(fs::read_to_string(fixture.file()).unwrap(), "window: [");
+}
+
+#[test]
+fn a_file_fixed_outside_becomes_writable_again_without_a_restart() {
+    in_context(|| {
+        let fixture = Fixture::new("fixed");
+        fs::write(fixture.file(), "window: [").unwrap();
+        let backend = YamlSettingsBackend::new(fixture.file(), ROOT).unwrap();
+        let settings = backend.settings(&fixture.schema("test.rsimgv"), None);
+        assert!(!settings.is_writable("window-width"), "an unparseable file starts read-only");
+
+        fs::write(fixture.file(), "window-width: 1500\n").unwrap();
+        pump_until(|| settings.is_writable("window-width"));
+        assert!(settings.is_writable("window-width"), "the outside fix is picked up and the settings are writable");
+        settings.set_int("window-width", 1200).unwrap();
+        assert_eq!(settings.int("window-width"), 1200);
+    });
+}
+
+#[test]
+fn a_file_that_existed_at_startup_and_is_now_missing_is_not_recreated_by_one_change() {
+    let fixture = Fixture::new("deleted-at-startup");
+    fs::write(fixture.file(), "window-width: 1200\ntitle: kept\n").unwrap();
+    let backend = YamlSettingsBackend::new(fixture.file(), ROOT).unwrap();
+    let settings = backend.settings(&fixture.schema("test.rsimgv"), None);
+    fs::remove_file(fixture.file()).unwrap();
+
+    // Saving one change must not resurrect the file holding only that change, silently dropping the rest of
+    // what the deleted file held.
+    assert!(settings.set_int("window-width", 5).is_err(), "the write is refused");
+    assert!(!fixture.file().exists(), "the deleted file stays deleted");
 }
 
 #[test]

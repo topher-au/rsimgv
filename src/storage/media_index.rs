@@ -10,7 +10,8 @@
 
 use std::io;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::Context;
 use rusqlite::types::{FromSql, FromSqlError, FromSqlResult, ToSql, ToSqlOutput, Value as SqlValue, ValueRef};
@@ -43,6 +44,75 @@ const DELETE_ORPHAN_PROBE_WORDS: &str = "
 fn delete_orphan_probe_words(connection: &Connection) -> rusqlite::Result<()> {
     connection.execute(DELETE_ORPHAN_PROBE_WORDS, [])?;
     Ok(())
+}
+
+/// A cross-process lock on the file `<file>.lock` beside `file`, held by this guard until it is dropped.
+///
+/// The YAML stores that several processes can write at once (the settings backend, per-file settings and the
+/// folder sorts) hold this around their load→merge→save section, with any process-local mutex taken inside it,
+/// so two writers cannot read the same starting document and lose each other's changes. The lock file itself is
+/// left behind afterwards: unlinking it while holding the lock would let another process open a fresh lock file
+/// and lock that instead, defeating the serialisation.
+///
+/// If the lock file cannot be created or locked, the failure is logged and the guard proceeds *unlocked* rather
+/// than failing every save over a lock file that cannot be made (for example beside a file in a directory that
+/// has just become unwritable, where the write itself will report the real problem). The save then keeps the
+/// best-effort behaviour from before this lock existed, instead of losing settings outright.
+pub(crate) struct FileLock {
+    // Held only for its drop, which closes the descriptor and so releases the lock.
+    _file: Option<std::fs::File>,
+}
+
+impl FileLock {
+    /// Locks `<file>.lock` exclusively, blocking until another process lets go. See the struct documentation
+    /// for what happens when the lock cannot be taken.
+    pub(crate) fn acquire(file: &Path) -> Self {
+        #[cfg(unix)]
+        return Self::acquire_unix(file);
+        #[cfg(not(unix))]
+        {
+            let _ = file;
+            Self { _file: None }
+        }
+    }
+
+    #[cfg(unix)]
+    fn acquire_unix(file: &Path) -> Self {
+        use std::os::unix::fs::OpenOptionsExt;
+        use std::os::unix::io::AsRawFd;
+
+        let mut lock_name = file.as_os_str().to_os_string();
+        lock_name.push(".lock");
+        let lock_path = PathBuf::from(lock_name);
+        if let Some(parent) = lock_path.parent().filter(|parent| !parent.as_os_str().is_empty()) {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        // The lock file sits beside private configuration, so it is made with the same narrow mode.
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create(true).mode(0o600);
+        let handle = match options.open(&lock_path) {
+            Ok(handle) => handle,
+            Err(err) => {
+                eprintln!(
+                    "rsimgv: could not open the lock file {} for {}, saving without the cross-process lock: {err}",
+                    lock_path.display(),
+                    file.display()
+                );
+                return Self { _file: None };
+            }
+        };
+        // Dropping the handle closes its descriptor, which releases the lock; no explicit unlock is needed.
+        if unsafe { libc::flock(handle.as_raw_fd(), libc::LOCK_EX) } != 0 {
+            eprintln!(
+                "rsimgv: could not lock {} for {}, saving without the cross-process lock: {}",
+                lock_path.display(),
+                file.display(),
+                io::Error::last_os_error()
+            );
+            return Self { _file: None };
+        }
+        Self { _file: Some(handle) }
+    }
 }
 
 const SCHEMA: &str = "
@@ -245,35 +315,71 @@ impl MediaIndex {
     }
 
     /// Opens the index in `file`, creating it if it does not exist. Several windows, or processes, may share it.
+    ///
+    /// A database made by a newer build (`user_version` above this build's [`VERSION`]) is refused rather than
+    /// rebuilt, since rebuilding would drop history this build does not understand how to read back.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn open(file: &Path) -> anyhow::Result<Self> {
-        if let Some(dir) = file.parent() {
-            std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+        Self::open_inner(file).map_err(|failure| match failure {
+            OpenFailure::NewerVersion(message) => anyhow::anyhow!(message),
+            OpenFailure::Other(err) => err,
+        })
+    }
+
+    /// Opens the index, keeping a too-new database distinct from a transient failure: only the former may be
+    /// cached by [`shared`], so the caller can decide whether to retry later.
+    fn open_inner(file: &Path) -> Result<Self, OpenFailure> {
+        if let Some(dir) = file.parent().filter(|dir| !dir.as_os_str().is_empty()) {
+            std::fs::create_dir_all(dir)
+                .with_context(|| format!("creating {}", dir.display()))
+                .map_err(OpenFailure::Other)?;
         }
-        let connection = Connection::open(file).with_context(|| format!("opening {}", file.display()))?;
+        let mut connection =
+            Connection::open(file).with_context(|| format!("opening {}", file.display())).map_err(OpenFailure::Other)?;
+        // At least five seconds, so a writer in another process that is only migrating or saving does not make
+        // this open (or a later write on the shared connection) fail with "database is locked".
         connection.busy_timeout(Duration::from_secs(5))?;
         connection.pragma_update(None, "journal_mode", "WAL")?;
         // WAL is durable enough with NORMAL, and each commit is cheaper than with FULL.
         connection.pragma_update(None, "synchronous", "NORMAL")?;
         // Deleting a file removes its probe too, which needs the foreign key to be enforced.
         connection.pragma_update(None, "foreign_keys", "ON")?;
-        let version: i64 = connection.query_row("PRAGMA user_version", [], |row| row.get(0))?;
-        if version < VERSION {
-            // The metadata is a cache of what is read from the files, so an older layout is dropped. The files are read
-            // again as they are needed, and recorded in the new layout. The viewing history is not metadata: it is kept.
-            connection.execute_batch(
-                "DROP VIEW IF EXISTS probe_property; DROP VIEW IF EXISTS probe_text; DROP TABLE IF EXISTS probe_node; DROP TABLE IF EXISTS probe_word; \
-                 DROP TABLE IF EXISTS probe_key; \
-                 DROP TABLE IF EXISTS file; DROP TABLE IF EXISTS probe_field; DROP TABLE IF EXISTS media;",
-            )?;
-            // Freed pages are given back to the file as they are freed, rather than kept for the next write. The setting
-            // applies to a file only when it is rebuilt, so the VACUUM comes first, and before any tables are made.
-            connection.pragma_update(None, "auto_vacuum", "INCREMENTAL")?;
+        // The version check and any rebuild happen inside one IMMEDIATE transaction, so another process cannot
+        // rebuild the metadata tables between the check and the replacement, or begin from a half-rebuilt
+        // layout. VACUUM cannot run inside a transaction, so it waits for the commit below.
+        let rebuilt = {
+            let transaction = connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            let version: i64 = transaction.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+            if version > VERSION {
+                return Err(OpenFailure::NewerVersion(format!(
+                    "the media index database {} is newer than this build (user_version {version} > {VERSION}); \
+                     it was made by a newer rsimgv and was left unchanged",
+                    file.display()
+                )));
+            }
+            let rebuilt = version < VERSION;
+            if rebuilt {
+                // The metadata is a cache of what is read from the files, so an older layout is dropped. The files are read
+                // again as they are needed, and recorded in the new layout. The viewing history is not metadata: it is kept.
+                transaction.execute_batch(
+                    "DROP VIEW IF EXISTS probe_property; DROP VIEW IF EXISTS probe_text; DROP TABLE IF EXISTS probe_node; DROP TABLE IF EXISTS probe_word; \
+                     DROP TABLE IF EXISTS probe_key; \
+                     DROP TABLE IF EXISTS file; DROP TABLE IF EXISTS probe_field; DROP TABLE IF EXISTS media;",
+                )?;
+                // Freed pages are given back to the file as they are freed, rather than kept for the next write. The setting
+                // applies to a file only when it is rebuilt by the VACUUM after this transaction commits.
+                transaction.pragma_update(None, "auto_vacuum", "INCREMENTAL")?;
+                transaction.execute_batch(SCHEMA)?;
+                transaction.pragma_update(None, "user_version", VERSION)?;
+            }
+            // The history table is made whatever the version, so it is there even when the metadata needs no rebuilding.
+            transaction.execute_batch(WATCH_SCHEMA)?;
+            transaction.commit()?;
+            rebuilt
+        };
+        if rebuilt {
             connection.execute_batch("VACUUM")?;
-            connection.execute_batch(SCHEMA)?;
-            connection.pragma_update(None, "user_version", VERSION)?;
         }
-        // The history table is made whatever the version, so it is there even when the metadata needs no rebuilding.
-        connection.execute_batch(WATCH_SCHEMA)?;
         delete_orphan_probe_words(&connection)?;
         connection.execute_batch("PRAGMA incremental_vacuum")?;
         Ok(Self { connection })
@@ -357,6 +463,80 @@ impl MediaIndex {
                 _ => Value::Null,
             },
         })
+    }
+}
+
+/// Why opening the index failed. A database newer than this build is the one failure worth caching: retrying
+/// cannot succeed until the user runs that newer build (or removes the database), whereas every other failure
+/// (a directory that does not exist yet, a busy or briefly unavailable file) may well clear on its own.
+enum OpenFailure {
+    /// The database's `user_version` is above this build's [`VERSION`], with the message to report it by.
+    NewerVersion(String),
+    /// Any other failure to open or migrate the database.
+    Other(anyhow::Error),
+}
+
+impl From<rusqlite::Error> for OpenFailure {
+    fn from(err: rusqlite::Error) -> Self {
+        Self::Other(anyhow::Error::new(err))
+    }
+}
+
+/// How long after a failed shared open before the next attempt is made. Asking again sooner returns `None`
+/// at once, so a caller that probes the index on every file does not keep reopening a failing database.
+const SHARED_RETRY_BACKOFF: Duration = Duration::from_secs(5);
+
+/// What [`shared`] has cached: the one connection, a too-new database's refusal, and when the last open was
+/// tried (so a transient failure is retried after [`SHARED_RETRY_BACKOFF`], not never, and not on every ask).
+struct SharedCache {
+    handle: Option<Arc<Mutex<MediaIndex>>>,
+    newer_than_build: Option<String>,
+    last_attempt: Option<Instant>,
+}
+
+static SHARED_INDEX: Mutex<SharedCache> = Mutex::new(SharedCache { handle: None, newer_than_build: None, last_attempt: None });
+
+/// The media index of this app, opened and migrated once and shared by every subsystem that keeps state in it
+/// (watch history, favourites, crops, thumbnail frames, remote info and the metadata store), so the app holds
+/// a single SQLite connection instead of one per subsystem racing over the same file.
+///
+/// `None` when the database cannot be opened right now. A database newer than this build is refused for good,
+/// with the reason logged once; any other failure is logged and retried on a later call, throttled to at most
+/// one attempt every [`SHARED_RETRY_BACKOFF`], so a transient failure does not turn the index off for the
+/// whole run.
+pub fn shared() -> Option<Arc<Mutex<MediaIndex>>> {
+    let mut cache = SHARED_INDEX.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    shared_with(&mut cache, &MediaIndex::file(), Instant::now())
+}
+
+/// [`shared`]'s opening step, over an explicit cache, file and moment, so the caching and throttling can be
+/// tested without touching the one process-wide handle.
+fn shared_with(cache: &mut SharedCache, file: &Path, now: Instant) -> Option<Arc<Mutex<MediaIndex>>> {
+    if let Some(handle) = &cache.handle {
+        return Some(handle.clone());
+    }
+    if cache.newer_than_build.is_some() {
+        return None;
+    }
+    if cache.last_attempt.is_some_and(|attempt| now.saturating_duration_since(attempt) < SHARED_RETRY_BACKOFF) {
+        return None;
+    }
+    cache.last_attempt = Some(now);
+    match MediaIndex::open_inner(file) {
+        Ok(index) => {
+            let handle = Arc::new(Mutex::new(index));
+            cache.handle = Some(handle.clone());
+            Some(handle)
+        }
+        Err(OpenFailure::NewerVersion(message)) => {
+            eprintln!("rsimgv: the media index is unavailable: {message}");
+            cache.newer_than_build = Some(message);
+            None
+        }
+        Err(OpenFailure::Other(err)) => {
+            eprintln!("rsimgv: the media index cannot be opened and will be retried: {err:#}");
+            None
+        }
     }
 }
 
@@ -592,7 +772,7 @@ impl MediaIndex {
                  ON CONFLICT (hash) DO UPDATE SET
                      path = excluded.path, views = excluded.views, watched_seconds = excluded.watched_seconds,
                      first_viewed = excluded.first_viewed, last_viewed = excluded.last_viewed",
-                params![hash, path.key_bytes(), views as i64, watched_seconds.max(0.0), first, last],
+                params![hash, path.key_bytes(), i64_from_u64(views), watched_seconds.max(0.0), first, last],
             )?;
         }
         transaction.commit()
@@ -618,7 +798,7 @@ impl MediaIndex {
             params![key],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )?;
-        let views = views as u64;
+        let views = u64_from_i64(views);
         if views > 0 || seconds >= 0.5 { Ok(Some((views, seconds))) } else { Ok(None) }
     }
 
@@ -650,7 +830,7 @@ impl MediaIndex {
             "SELECT hash, path, views, watched_seconds, first_viewed, last_viewed
              FROM watch ORDER BY last_viewed DESC, hash LIMIT ?1",
         )?;
-        let entries = statement.query_map(params![limit as i64], watch_entry_row)?.collect();
+        let entries = statement.query_map(params![i64::try_from(limit).unwrap_or(i64::MAX)], watch_entry_row)?.collect();
         entries
     }
 
@@ -719,7 +899,7 @@ impl MediaIndex {
         performers: &[String],
         rating: Option<u8>,
     ) -> rusqlite::Result<()> {
-        let fetched_at = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |when| when.as_secs() as i64);
+        let fetched_at = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |when| i64_from_u64(when.as_secs()));
         self.connection.execute(
             "INSERT INTO remote_info (path, found, title, tags, performers, rating, fetched_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
              ON CONFLICT (path) DO UPDATE SET found = excluded.found, title = excluded.title, tags = excluded.tags,
@@ -740,7 +920,7 @@ impl MediaIndex {
     /// Gives the file at `path` this remote title where one was kept for it, fetched now, keeping the rest
     /// as it was: a title changed through the editor, whose other facts are not known here.
     pub fn set_remote_title(&self, path: &Location, title: Option<&str>) -> rusqlite::Result<()> {
-        let fetched_at = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |when| when.as_secs() as i64);
+        let fetched_at = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |when| i64_from_u64(when.as_secs()));
         self.connection.execute(
             "UPDATE remote_info SET title = ?2, fetched_at = ?3 WHERE path = ?1",
             params![path.key_bytes(), title, fetched_at],
@@ -828,6 +1008,41 @@ impl MediaIndex {
         }
         Ok(())
     }
+
+    /// Makes each of `items` a favourite, or takes it back, in one transaction: either every change is kept
+    /// or none is, so a batch write (such as `favourites.set` over IPC) cannot stop halfway through its list.
+    pub fn set_favourites(&self, items: &[(Location, bool)]) -> rusqlite::Result<()> {
+        let transaction = self.connection.unchecked_transaction()?;
+        for (path, favourite) in items {
+            let key = path.key_bytes();
+            if *favourite {
+                transaction.execute("INSERT OR IGNORE INTO favourite (path) VALUES (?1)", params![key])?;
+            } else {
+                transaction.execute("DELETE FROM favourite WHERE path = ?1", params![key])?;
+            }
+        }
+        transaction.commit()
+    }
+}
+
+/// A database integer as a `u64`, saturating: a negative value kept by a corrupt row counts as none, rather
+/// than wrapping to an enormous count.
+fn u64_from_i64(value: i64) -> u64 {
+    u64::try_from(value).unwrap_or(0)
+}
+
+/// A `u64` the database holds as an `i64`, saturating at the largest `i64` instead of wrapping negative.
+fn i64_from_u64(value: u64) -> i64 {
+    i64::try_from(value).unwrap_or(i64::MAX)
+}
+
+/// A database integer as a `u32`, saturating: below zero counts as none, past `u32::MAX` as the maximum.
+fn u32_from_i64(value: i64) -> u32 {
+    match u32::try_from(value) {
+        Ok(value) => value,
+        Err(_) if value < 0 => 0,
+        Err(_) => u32::MAX,
+    }
 }
 
 /// One row of `watch`, as a `WatchEntry`.
@@ -836,7 +1051,7 @@ fn watch_entry_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<WatchEntry> {
     Ok(WatchEntry {
         hash: row.get(0)?,
         path: Location::from_key_bytes(&path),
-        views: row.get::<_, i64>(2)? as u64,
+        views: u64_from_i64(row.get(2)?),
         watched_seconds: row.get(3)?,
         first_viewed: row.get(4)?,
         last_viewed: row.get(5)?,
@@ -845,7 +1060,7 @@ fn watch_entry_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<WatchEntry> {
 
 /// The current time in Unix seconds.
 pub fn now_secs() -> i64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |time| time.as_secs() as i64)
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |time| i64_from_u64(time.as_secs()))
 }
 
 impl MetadataStore for MediaIndex {
@@ -859,13 +1074,13 @@ impl MetadataStore for MediaIndex {
                 |row| {
                     let stored = Stored {
                         metadata: MediaMetadata {
-                            width: row.get::<_, Option<i64>>(4)?.map(|width| width as u32),
-                            height: row.get::<_, Option<i64>>(5)?.map(|height| height as u32),
+                            width: row.get::<_, Option<i64>>(4)?.map(u32_from_i64),
+                            height: row.get::<_, Option<i64>>(5)?.map(u32_from_i64),
                             duration: row.get(6)?,
                             frame_rate: row.get(7)?,
                             codec: row.get(8)?,
                             audio_codec: row.get(9)?,
-                            bit_rate: row.get::<_, Option<i64>>(10)?.map(|bits| bits as u64),
+                            bit_rate: row.get::<_, Option<i64>>(10)?.map(u64_from_i64),
                         },
                         hash: row.get(2)?,
                         file_type: row.get(3)?,
@@ -876,7 +1091,7 @@ impl MetadataStore for MediaIndex {
             )
             .optional();
         match row {
-            Ok(Some((row_mtime, row_size, stored))) if row_mtime == mtime && row_size as u64 == size => Some(stored),
+            Ok(Some((row_mtime, row_size, stored))) if row_mtime == mtime && u64_from_i64(row_size) == size => Some(stored),
             Ok(Some(_)) => {
                 self.forget_or_log(path);
                 None
@@ -906,7 +1121,7 @@ impl MetadataStore for MediaIndex {
                 params![
                     key,
                     mtime,
-                    size as i64,
+                    i64_from_u64(size),
                     stored.hash,
                     stored.file_type,
                     metadata.width.map(i64::from),
@@ -915,7 +1130,7 @@ impl MetadataStore for MediaIndex {
                     metadata.frame_rate,
                     metadata.codec,
                     metadata.audio_codec,
-                    metadata.bit_rate.map(|bits| bits as i64),
+                    metadata.bit_rate.map(i64_from_u64),
                 ],
             )
             .map_err(io::Error::other)?;
@@ -959,10 +1174,10 @@ impl MetadataStore for MediaIndex {
                         let facts = Facts {
                             name: String::new(),
                             content_type: row.get::<_, Option<String>>(3)?.unwrap_or_default(),
-                            size: row.get::<_, i64>(2)? as u64,
+                            size: u64_from_i64(row.get(2)?),
                             modified: row.get(1)?,
-                            width: row.get::<_, Option<i64>>(4)?.map(|width| width as u32),
-                            height: row.get::<_, Option<i64>>(5)?.map(|height| height as u32),
+                            width: row.get::<_, Option<i64>>(4)?.map(u32_from_i64),
+                            height: row.get::<_, Option<i64>>(5)?.map(u32_from_i64),
                             duration: row.get(6)?,
                             fps: row.get(7)?,
                         };
@@ -1138,5 +1353,91 @@ mod tests {
         let reopened = MediaIndex::open(&file).unwrap();
         assert_eq!(words(&reopened), 0, "an orphan left behind is collected when the index opens");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An empty shared cache, as [`shared`] starts with.
+    fn shared_cache() -> SharedCache {
+        SharedCache { handle: None, newer_than_build: None, last_attempt: None }
+    }
+
+    #[test]
+    fn a_database_newer_than_this_build_is_rejected_and_left_alone() {
+        let dir = std::env::temp_dir().join(format!("rsimgv-index-newer-{}-{:?}", std::process::id(), std::thread::current().id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let file = dir.join("index.sqlite3");
+        std::fs::create_dir_all(&dir).unwrap();
+        rusqlite::Connection::open(&file).unwrap().pragma_update(None, "user_version", VERSION + 1).unwrap();
+        match MediaIndex::open(&file) {
+            Ok(_) => panic!("a database from a newer build must not be opened, let alone rebuilt"),
+            Err(err) => assert!(format!("{err:#}").contains("newer than this build"), "{err:#}"),
+        }
+        let version: i64 = rusqlite::Connection::open(&file).unwrap().query_row("PRAGMA user_version", [], |row| row.get(0)).unwrap();
+        assert_eq!(version, VERSION + 1, "the refusal leaves the database as it was");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_shared_index_opens_once_and_every_clone_is_the_same_connection() {
+        let dir = std::env::temp_dir().join(format!("rsimgv-index-shared-{}-{:?}", std::process::id(), std::thread::current().id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let file = dir.join("index.sqlite3");
+        let path = dir.join("clip.mp4");
+        let mut cache = shared_cache();
+        let now = Instant::now();
+        let first = shared_with(&mut cache, &file, now).expect("the shared index opens");
+        let second = shared_with(&mut cache, &file, now).expect("the shared index is still there");
+        assert!(Arc::ptr_eq(&first, &second), "asking again gives the one connection, not a new open");
+        first.lock().unwrap().record_watch("abc", &crate::vfs::Location::local(&path), true, 3.0).unwrap();
+        assert_eq!(second.lock().unwrap().watch_entry("abc").unwrap().unwrap().views, 1, "a write through one clone is read through the other");
+        drop((first, second));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_failed_shared_open_is_throttled_but_retried_not_cached_forever() {
+        let dir = std::env::temp_dir().join(format!("rsimgv-index-retry-{}-{:?}", std::process::id(), std::thread::current().id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // A regular file where the bad database's directory would be: opening through it always fails.
+        let blocker = dir.join("blocker");
+        std::fs::write(&blocker, b"not a directory").unwrap();
+        let bad = blocker.join("index.sqlite3");
+        let good = dir.join("index.sqlite3");
+        let mut cache = shared_cache();
+        let now = Instant::now();
+        assert!(shared_with(&mut cache, &bad, now).is_none(), "the bad path fails to open");
+        assert!(shared_with(&mut cache, &good, now).is_none(), "an immediate retry is throttled, not another open");
+        let retry = shared_with(&mut cache, &good, now + Duration::from_secs(6)).expect("after the backoff the good path opens");
+        drop(retry);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_newer_database_is_the_one_shared_failure_that_stays_cached() {
+        let dir = std::env::temp_dir().join(format!("rsimgv-index-newer-shared-{}-{:?}", std::process::id(), std::thread::current().id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let file = dir.join("index.sqlite3");
+        std::fs::create_dir_all(&dir).unwrap();
+        rusqlite::Connection::open(&file).unwrap().pragma_update(None, "user_version", VERSION + 1).unwrap();
+        let mut cache = shared_cache();
+        let now = Instant::now();
+        assert!(shared_with(&mut cache, &file, now).is_none());
+        assert!(cache.newer_than_build.is_some(), "the refusal is remembered");
+        // Even after the backoff, and even once the version is lowered by hand, the cached refusal stands:
+        // this build has already decided the database is not its to open.
+        rusqlite::Connection::open(&file).unwrap().pragma_update(None, "user_version", VERSION).unwrap();
+        assert!(shared_with(&mut cache, &file, now + Duration::from_secs(3600)).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_batch_of_favourites_is_applied_together() {
+        let (index, path) = index();
+        let other = crate::vfs::Location::local(path.parent().unwrap().join("other.mp4"));
+        let clip = crate::vfs::Location::local(&path);
+        index.set_favourites(&[(clip.clone(), true), (other.clone(), true)]).unwrap();
+        assert!(index.is_favourite(&clip).unwrap() && index.is_favourite(&other).unwrap());
+        index.set_favourites(&[(clip, false), (other.clone(), false)]).unwrap();
+        assert!(index.favourites().unwrap().is_empty(), "the batch takes them both back");
     }
 }

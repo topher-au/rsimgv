@@ -4,33 +4,32 @@
 use std::path::Path;
 
 use crate::vfs::Location;
-use std::sync::{Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 use super::media_index::MediaIndex;
 
 /// The chosen thumbnail frames of every video.
 pub struct ThumbnailFrames {
-    index: Mutex<MediaIndex>,
+    index: Arc<Mutex<MediaIndex>>,
 }
 
 impl ThumbnailFrames {
     /// Opens the frames in `file`, creating the database if it does not exist.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn open(file: &Path) -> anyhow::Result<Self> {
-        Ok(Self { index: Mutex::new(MediaIndex::open(file)?) })
+        Ok(Self { index: Arc::new(Mutex::new(MediaIndex::open(file)?)) })
     }
 
-    /// The frames of this app, opened the first time one is asked for. `None` if the database cannot be opened.
+    /// The frames of this app, on the one shared database connection (see `media_index::shared`), opened the first
+    /// time one is asked for. `None` if the database cannot be opened right now. A failure is not cached: the
+    /// shared open is retried on a later call (throttled by `media_index::shared`).
     pub fn shared() -> Option<&'static Self> {
-        static SHARED: OnceLock<Option<ThumbnailFrames>> = OnceLock::new();
-        SHARED
-            .get_or_init(|| match Self::open(&MediaIndex::file()) {
-                Ok(frames) => Some(frames),
-                Err(err) => {
-                    eprintln!("rsimgv: the chosen thumbnail frames are unavailable: {err:#}");
-                    None
-                }
-            })
-            .as_ref()
+        static SHARED: OnceLock<ThumbnailFrames> = OnceLock::new();
+        if let Some(frames) = SHARED.get() {
+            return Some(frames);
+        }
+        let index = super::media_index::shared()?;
+        Some(SHARED.get_or_init(|| Self { index }))
     }
 
     fn lock(&self) -> MutexGuard<'_, MediaIndex> {

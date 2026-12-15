@@ -363,17 +363,32 @@ pub fn handle(window: &Window, method: &str, params: &Value) -> Result<Value, Er
             };
             let wanted = optional_bool(params, "favourite")?;
             let store = favourites_store()?;
-            let mut result = Vec::new();
+            // The whole batch is worked out before any of it is written: each path located, and for a toggle
+            // each file's current state read, so nothing is applied from a half-validated request. A file
+            // named twice toggles twice, as applying the list in order would: the planned state is tracked
+            // here instead of being read back from the store mid-batch.
+            let mut planned: Vec<(String, Location, bool)> = Vec::with_capacity(paths.len());
+            let mut planned_state: std::collections::HashMap<Location, bool> = std::collections::HashMap::new();
             for path in paths {
                 let file = location(path);
                 let favourite = match wanted {
                     Some(favourite) => favourite,
-                    None => !store.contains(&file).unwrap_or(false),
+                    None => {
+                        let current = planned_state.get(&file).copied().unwrap_or_else(|| store.contains(&file).unwrap_or(false));
+                        !current
+                    }
                 };
-                store
-                    .set(&file, favourite)
-                    .map_err(|err| Error::new("file_error", format!("could not save the favourite {path}: {err}")))?;
-                favourite_changed(&file, favourite);
+                planned_state.insert(file.clone(), favourite);
+                planned.push((path.to_owned(), file, favourite));
+            }
+            // One transaction for the lot: either every favourite in the batch is saved or none is.
+            let items: Vec<(Location, bool)> = planned.iter().map(|(_, file, favourite)| (file.clone(), *favourite)).collect();
+            store
+                .set_many(&items)
+                .map_err(|err| Error::new("file_error", format!("could not save the favourites: {err}")))?;
+            let mut result = Vec::with_capacity(planned.len());
+            for (path, file, favourite) in &planned {
+                favourite_changed(file, *favourite);
                 result.push(json!({"path": path, "favourite": favourite}));
             }
             window.refresh_favourites();
@@ -451,22 +466,20 @@ pub fn handle(window: &Window, method: &str, params: &Value) -> Result<Value, Er
                 .get("values")
                 .and_then(Value::as_object)
                 .ok_or_else(|| Error::new("invalid_params", "the parameter values must be an object of settings"))?;
+            // Every key and value is validated (known key, writable over IPC, type and range) before any of
+            // them is saved, so an invalid entry anywhere in the batch leaves every setting unchanged.
             let mut prepared = Vec::with_capacity(values.len());
             for (key, value) in values {
                 let change = prepare_setting(&settings, key, value)?;
-                prepared.push((key.as_str(), change));
+                prepared.push((key.clone(), change));
             }
+            // The batch then commits as one write through the settings backend: the file is loaded, merged
+            // and saved once, so a failure to save leaves none of the batch applied.
+            crate::settings::apply_settings_batch(prepared)
+                .map_err(|err| Error::new("invalid_params", err.to_string()))?;
             let mut saved = Map::new();
-            for (key, change) in prepared {
-                match change {
-                    Some(value) => set_variant(&settings, key, &value)?,
-                    None => {
-                        if !settings.reset_key(key) {
-                            return Err(no_setting(key));
-                        }
-                    }
-                }
-                saved.insert(key.to_owned(), variant_json(&settings.value(key)));
+            for key in values.keys() {
+                saved.insert(key.clone(), variant_json(&settings.value(key)));
             }
             Ok(json!({"settings": saved}))
         }
@@ -486,14 +499,18 @@ pub fn handle(window: &Window, method: &str, params: &Value) -> Result<Value, Er
                     .collect::<Result<_, _>>()?,
                 Some(_) => return Err(Error::new("invalid_params", "the parameter keys must be a list of settings")),
             };
+            // Every key is checked before any is reset, and the resets then commit as one batch write, so an
+            // unknown or forbidden key anywhere in the list leaves every setting unchanged.
             for key in &keys {
                 check_ipc_writable(key)?;
             }
             for key in &keys {
-                if !settings.reset_key(key) {
+                if !settings.has(key) {
                     return Err(no_setting(key));
                 }
             }
+            let changes: Vec<(String, Option<glib::Variant>)> = keys.into_iter().map(|key| (key, None)).collect();
+            crate::settings::apply_settings_batch(changes).map_err(|err| Error::new("invalid_params", err.to_string()))?;
             Ok(json!({}))
         }
         "settings.describe" => {
@@ -905,42 +922,77 @@ fn history_list_json() -> Result<Value, Error> {
     Ok(json!({"history": items}))
 }
 
-/// Applies what `history.set` is given.
+/// What `history.set` was given, as far as it was given. `rating` is the outer `Some` when the parameter was
+/// present at all; its `None` then means a null rating, which takes the rating away.
+struct HistoryWrite {
+    rating: Option<Option<u8>>,
+    views: Option<u64>,
+    watched_seconds: Option<f64>,
+    plays: Option<Vec<i64>>,
+}
+
+/// Validates everything `history.set` was given — the rating's, views', watched seconds' and plays' ranges —
+/// without touching the history, so a request is rejected whole instead of applying the parts that were
+/// valid before the invalid one was reached.
+fn parse_history_write(params: &Value) -> Result<HistoryWrite, Error> {
+    let rating = match params.get("rating") {
+        None => None,
+        Some(rating) if rating.is_null() => Some(None),
+        Some(rating) => {
+            let value = rating.as_u64().filter(|value| (1..=100).contains(value));
+            Some(Some(value.ok_or_else(|| Error::new("invalid_params", "the parameter rating must be from 1 to 100, or null"))? as u8))
+        }
+    };
+    // Views are held in the database as an `i64`, so a count past that is out of range here rather than
+    // wrapping negative there.
+    let views = match params.get("views") {
+        None => None,
+        Some(views) => Some(
+            views
+                .as_u64()
+                .filter(|views| *views <= i64::MAX as u64)
+                .ok_or_else(|| Error::new("invalid_params", "the parameter views must be a whole number"))?,
+        ),
+    };
+    let watched_seconds = match params.get("watched_seconds") {
+        None => None,
+        Some(seconds) => Some(
+            seconds
+                .as_f64()
+                .filter(|seconds| seconds.is_finite() && *seconds >= 0.0)
+                .ok_or_else(|| Error::new("invalid_params", "the parameter watched_seconds must be a number of seconds"))?,
+        ),
+    };
+    let plays = match params.get("plays") {
+        None => None,
+        Some(plays) => Some(
+            plays
+                .as_array()
+                .and_then(|plays| plays.iter().map(|play| play.as_i64().filter(|play| *play >= 0)).collect::<Option<Vec<_>>>())
+                .ok_or_else(|| Error::new("invalid_params", "the parameter plays must be a list of times in seconds"))?,
+        ),
+    };
+    Ok(HistoryWrite { rating, views, watched_seconds, plays })
+}
+
+/// Applies what `history.set` is given. Everything is validated first (see `parse_history_write`); the parts
+/// of the history that were not given keep the values they already have.
 fn set_history(path: &str, params: &Value) -> Result<(), Error> {
+    let write = parse_history_write(params)?;
     let hash = history_hash(path)?;
     let history = WatchHistory::shared().ok_or_else(|| Error::new("unavailable", "the viewing history is off"))?;
     let failed = |err: rusqlite::Error| Error::new("file_error", format!("could not save the history of {path}: {err}"));
-    if let Some(rating) = params.get("rating") {
-        let rating = if rating.is_null() {
-            None
-        } else {
-            let value = rating.as_u64().filter(|value| (1..=100).contains(value));
-            Some(value.ok_or_else(|| Error::new("invalid_params", "the parameter rating must be from 1 to 100, or null"))? as u8)
-        };
+    if let Some(rating) = write.rating {
         history.set_rating(&hash, rating).map_err(failed)?;
     }
-    if ["views", "watched_seconds", "plays"].iter().any(|key| params.get(key).is_some()) {
+    if write.views.is_some() || write.watched_seconds.is_some() || write.plays.is_some() {
         let held = history.entry(&hash).ok().flatten();
-        let plays = match params.get("plays") {
-            Some(plays) => plays
-                .as_array()
-                .and_then(|plays| plays.iter().map(Value::as_i64).collect::<Option<Vec<_>>>())
-                .ok_or_else(|| Error::new("invalid_params", "the parameter plays must be a list of times in seconds"))?,
+        let plays = match write.plays {
+            Some(plays) => plays,
             None => history.plays(&hash).map_err(failed)?,
         };
-        let views = match params.get("views") {
-            Some(views) => views
-                .as_u64()
-                .ok_or_else(|| Error::new("invalid_params", "the parameter views must be a whole number"))?,
-            None => held.as_ref().map_or(0, |entry| entry.views),
-        };
-        let seconds = match params.get("watched_seconds") {
-            Some(seconds) => seconds
-                .as_f64()
-                .filter(|seconds| *seconds >= 0.0)
-                .ok_or_else(|| Error::new("invalid_params", "the parameter watched_seconds must be a number of seconds"))?,
-            None => held.as_ref().map_or(0.0, |entry| entry.watched_seconds),
-        };
+        let views = write.views.unwrap_or_else(|| held.as_ref().map_or(0, |entry| entry.views));
+        let seconds = write.watched_seconds.unwrap_or_else(|| held.as_ref().map_or(0.0, |entry| entry.watched_seconds));
         history.replace(&hash, &location(path), views, seconds, &plays).map_err(failed)?;
     }
     crate::plugins::queue_event("history.changed", history_value(path, &hash));
@@ -1394,5 +1446,30 @@ mod tests {
         }
         assert!(check_ipc_writable("browse.item-size").is_ok());
         assert!(check_ipc_writable("remote").is_ok());
+    }
+
+    #[test]
+    fn a_history_write_is_validated_whole_before_any_of_it_is_applied() {
+        // Each of these pairs a valid rating with an out-of-range companion: parsing must refuse the lot, so
+        // `set_history` never writes the rating and then discovers the rest was invalid.
+        for params in [
+            json!({"rating": 50, "views": -1}),
+            json!({"rating": 50, "views": u64::MAX}),
+            json!({"rating": 50, "watched_seconds": -1.0}),
+            json!({"rating": 50, "plays": [100, -1]}),
+            json!({"rating": 0, "views": 1}),
+            json!({"rating": 101, "views": 1}),
+        ] {
+            let error = parse_history_write(&params).unwrap_err();
+            assert_eq!(error.code, "invalid_params", "{params}");
+        }
+        let write = parse_history_write(&json!({"rating": null, "views": 3, "watched_seconds": 12.5, "plays": [100, 200]})).unwrap();
+        assert_eq!(write.rating, Some(None), "a null rating takes the rating away");
+        assert_eq!(write.views, Some(3));
+        assert_eq!(write.watched_seconds, Some(12.5));
+        assert_eq!(write.plays, Some(vec![100, 200]));
+        let write = parse_history_write(&json!({"rating": 80})).unwrap();
+        assert_eq!(write.rating, Some(Some(80)));
+        assert_eq!((write.views, write.watched_seconds, write.plays.as_deref()), (None, None, None), "what was not given stays given-out");
     }
 }

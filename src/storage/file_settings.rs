@@ -23,6 +23,8 @@ use xxhash_rust::xxh3::xxh3_128;
 use crate::vfs::{blocking, Location};
 use crate::settings::config_path;
 
+use super::media_index::FileLock;
+
 /// How many bytes are hashed from each end of the file, for the movie hash.
 const CHUNK: u64 = 65536;
 
@@ -126,7 +128,9 @@ fn migrate_file(old: &Path, new: &Path) -> std::io::Result<()> {
         Err(err) => return Err(err),
     };
     let old_values = serde_yaml_ng::from_str::<Value>(&text).ok().and_then(|value| value.as_mapping().cloned()).unwrap_or_default();
-    let mut merged = read_mapping(new);
+    // A new file that cannot be read is not merged into blindly: the error reaches `at_migrated`'s fallback,
+    // which reads the new file as it is, and any later save refuses to overwrite it (see `save`).
+    let mut merged = read_mapping(new)?;
     let before = merged.clone();
     for (key, value) in old_values {
         if !merged.contains_key(&key) {
@@ -180,9 +184,17 @@ impl FileSettings {
         }
     }
 
-    /// The settings kept in `file`. A missing or unreadable file gives none.
+    /// The settings kept in `file`. A missing file gives none. A file that cannot be read also gives none for
+    /// now (the failure is logged), but it is not overwritten: `save` reads it again and refuses while it
+    /// stays unreadable, so its settings survive until it is fixed by hand.
     fn at(file: PathBuf) -> Self {
-        let values = read_mapping(&file);
+        let values = match read_mapping(&file) {
+            Ok(values) => values,
+            Err(err) => {
+                eprintln!("rsimgv: could not read {}: {err}", file.display());
+                Mapping::new()
+            }
+        };
         Self { base: values.clone(), file, values }
     }
 
@@ -254,8 +266,14 @@ impl FileSettings {
     /// Writes the settings through a temporary file, so a crash never leaves them half-written. With none left,
     /// the file is removed instead. Another window may have saved other keys of the file since this one read it, so
     /// only the keys this instance changed are written onto what the file holds now.
+    ///
+    /// The read-merge-write runs under a cross-process lock on `<file>.lock`, so another process saving the
+    /// same file cannot interleave between the read and the write and lose (or be lost by) this save. A file
+    /// that is on disk but cannot be read aborts the save with that error, leaving the file as it is, rather
+    /// than being treated as empty and overwritten with only this instance's keys.
     fn save(&mut self) -> std::io::Result<()> {
-        let mut merged = read_mapping(&self.file);
+        let _lock = FileLock::acquire(&self.file);
+        let mut merged = read_mapping(&self.file)?;
         let keys: Vec<Value> = self.values.keys().chain(self.base.keys()).cloned().collect();
         for key in keys {
             if self.values.get(&key) == self.base.get(&key) {
@@ -286,13 +304,23 @@ impl FileSettings {
     }
 }
 
-/// The mapping in the settings `file`, or none if it is missing or does not parse.
-fn read_mapping(file: &Path) -> Mapping {
-    std::fs::read_to_string(file)
-        .ok()
-        .and_then(|text| serde_yaml_ng::from_str::<Value>(&text).ok())
-        .and_then(|value| value.as_mapping().cloned())
-        .unwrap_or_default()
+/// The mapping in the settings `file`. A missing file is an empty mapping, but a file that cannot be read,
+/// does not parse as YAML, or whose top level is not a mapping is an error: a caller that is about to merge
+/// and overwrite it must not mistake an unreadable file for an empty one and discard what it holds.
+fn read_mapping(file: &Path) -> std::io::Result<Mapping> {
+    let text = match std::fs::read_to_string(file) {
+        Ok(text) => text,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Mapping::new()),
+        Err(err) => return Err(err),
+    };
+    let value: Value = serde_yaml_ng::from_str(&text)
+        .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err.to_string()))?;
+    value.as_mapping().cloned().ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("{} is not a mapping of settings", file.display()),
+        )
+    })
 }
 
 #[cfg(test)]
@@ -429,6 +457,40 @@ mod tests {
         assert!(old.exists(), "the old file is left where it is");
         assert!(!new.exists(), "nothing was moved into the unwritable directory");
         std::fs::set_permissions(new.parent().unwrap(), permissions).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_missing_file_is_empty_but_a_corrupt_one_is_an_error() {
+        let dir = migration_dir("read-mapping");
+        let missing = dir.join("missing.yaml");
+        assert!(read_mapping(&missing).unwrap().is_empty(), "a missing file holds no settings");
+        let corrupt = dir.join("corrupt.yaml");
+        std::fs::write(&corrupt, "- not\n- a mapping\n").unwrap();
+        assert!(read_mapping(&corrupt).is_err(), "a top level that is not a mapping is corrupt, not empty");
+        std::fs::write(&corrupt, "position: [\n").unwrap();
+        assert!(read_mapping(&corrupt).is_err(), "YAML that does not parse is corrupt, not empty");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_save_aborts_rather_than_overwrite_a_file_it_cannot_read() {
+        let dir = migration_dir("corrupt-save");
+        let file = dir.join("ab.yaml");
+        let mut settings = FileSettings::at(file.clone());
+        settings.set("position", 93.5).unwrap();
+        // Another hand leaves the file unreadable: the next save must fail and leave it exactly as it is,
+        // instead of treating it as empty and writing only this instance's keys over it.
+        std::fs::write(&file, "position: [\n").unwrap();
+        assert!(settings.set("speed", 1.5).is_err(), "the save is refused");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "position: [\n", "the unreadable file is untouched");
+        // Once it parses again the same instance saves: the attempted key kept in memory joins the file's own.
+        std::fs::write(&file, "position: 93.5\n").unwrap();
+        settings.set("note", "kept").unwrap();
+        let loaded = FileSettings::at(file.clone());
+        assert_eq!(loaded.get_f64("position"), Some(93.5));
+        assert_eq!(loaded.get_f64("speed"), Some(1.5), "the key whose save was refused is not lost");
+        assert_eq!(loaded.get_str("note"), Some("kept"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

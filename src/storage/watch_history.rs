@@ -16,7 +16,7 @@
 use std::path::Path;
 
 use crate::vfs::Location;
-use std::sync::{Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 pub use super::media_index::WatchEntry;
 
@@ -24,28 +24,27 @@ use super::media_index::MediaIndex;
 
 /// The viewing history of every file, in the metadata database.
 pub struct WatchHistory {
-    index: Mutex<MediaIndex>,
+    index: Arc<Mutex<MediaIndex>>,
 }
 
 impl WatchHistory {
     /// Opens the history in `file`, creating it if it does not exist. Several windows, or processes, may share it.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn open(file: &Path) -> anyhow::Result<Self> {
-        Ok(Self { index: Mutex::new(MediaIndex::open(file)?) })
+        Ok(Self { index: Arc::new(Mutex::new(MediaIndex::open(file)?)) })
     }
 
-    /// The history of this app, opened the first time it is asked for. `None` if the database cannot be opened, which
-    /// is not worth failing the application over.
+    /// The history of this app, on the one shared database connection (see `media_index::shared`), opened the first
+    /// time it is asked for. `None` if the database cannot be opened right now, which is not worth failing the
+    /// application over. A failure here is not cached: the shared open is retried on a later call (throttled by
+    /// `media_index::shared`), so a transient failure does not turn the history off for the whole run.
     pub fn shared() -> Option<&'static Self> {
-        static SHARED: OnceLock<Option<WatchHistory>> = OnceLock::new();
-        SHARED
-            .get_or_init(|| match Self::open(&MediaIndex::file()) {
-                Ok(history) => Some(history),
-                Err(err) => {
-                    eprintln!("rsimgv: viewing history is off: {err:#}");
-                    None
-                }
-            })
-            .as_ref()
+        static SHARED: OnceLock<WatchHistory> = OnceLock::new();
+        if let Some(history) = SHARED.get() {
+            return Some(history);
+        }
+        let index = super::media_index::shared()?;
+        Some(SHARED.get_or_init(|| Self { index }))
     }
 
     fn lock(&self) -> MutexGuard<'_, MediaIndex> {
@@ -480,5 +479,15 @@ mod tests {
         assert_eq!(format_duration(3600.0), "1h");
         assert_eq!(format_duration(7500.0), "2h 05m");
         assert_eq!(format_duration(86_400.0 + 4.0 * 3600.0), "1d 4h");
+    }
+
+    #[test]
+    fn histories_on_one_shared_index_see_each_others_writes() {
+        let (_, path, file) = history();
+        let index = std::sync::Arc::new(std::sync::Mutex::new(MediaIndex::open(&file).unwrap()));
+        let first = WatchHistory { index: index.clone() };
+        let second = WatchHistory { index };
+        first.record("abc", &crate::vfs::Location::local(&path), true, 10.0).unwrap();
+        assert_eq!(second.entry("abc").unwrap().unwrap().views, 1, "the second history reads what the first wrote, on the same connection");
     }
 }

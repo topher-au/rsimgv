@@ -2,7 +2,7 @@
 //! reading its content hash.
 
 use std::path::Path;
-use std::sync::{Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 use crate::vfs::{favourite_target as target, Location};
 
@@ -10,27 +10,26 @@ use super::media_index::MediaIndex;
 
 /// The favourite files.
 pub struct Favourites {
-    index: Mutex<MediaIndex>,
+    index: Arc<Mutex<MediaIndex>>,
 }
 
 impl Favourites {
     /// Opens the favourites in `file`, creating the database if it does not exist.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn open(file: &Path) -> anyhow::Result<Self> {
-        Ok(Self { index: Mutex::new(MediaIndex::open(file)?) })
+        Ok(Self { index: Arc::new(Mutex::new(MediaIndex::open(file)?)) })
     }
 
-    /// The favourites of this app, opened the first time they are asked for. `None` if the database cannot be opened.
+    /// The favourites of this app, on the one shared database connection (see `media_index::shared`), opened the
+    /// first time they are asked for. `None` if the database cannot be opened right now. A failure is not cached:
+    /// the shared open is retried on a later call (throttled by `media_index::shared`).
     pub fn shared() -> Option<&'static Self> {
-        static SHARED: OnceLock<Option<Favourites>> = OnceLock::new();
-        SHARED
-            .get_or_init(|| match Self::open(&MediaIndex::file()) {
-                Ok(favourites) => Some(favourites),
-                Err(err) => {
-                    eprintln!("rsimgv: the favourites are unavailable: {err:#}");
-                    None
-                }
-            })
-            .as_ref()
+        static SHARED: OnceLock<Favourites> = OnceLock::new();
+        if let Some(favourites) = SHARED.get() {
+            return Some(favourites);
+        }
+        let index = super::media_index::shared()?;
+        Some(SHARED.get_or_init(|| Self { index }))
     }
 
     fn lock(&self) -> MutexGuard<'_, MediaIndex> {
@@ -49,6 +48,14 @@ impl Favourites {
     pub fn set(&self, path: &Location, favourite: bool) -> rusqlite::Result<()> {
         let file = target(path);
         self.lock().set_favourite(&file, favourite)
+    }
+
+    /// Makes each of `items` a favourite, or takes it back, as one transaction: either every change is kept or
+    /// none is. A file in the favourites folder is the favourite it stands for, as in [`set`](Self::set).
+    pub fn set_many(&self, items: &[(Location, bool)]) -> rusqlite::Result<()> {
+        // Resolved before the lock is taken, as in `contains`: resolving reads the favourites, which takes the lock itself.
+        let resolved: Vec<(Location, bool)> = items.iter().map(|(path, favourite)| (target(path), *favourite)).collect();
+        self.lock().set_favourites(&resolved)
     }
 
     /// Every favourite, in the order they were made.
@@ -79,6 +86,19 @@ mod tests {
         assert_eq!(favourites.all().unwrap(), [path.clone()]);
         favourites.set(&path, false).unwrap();
         assert!(!favourites.contains(&path).unwrap());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_batch_of_favourites_is_made_and_taken_back_together() {
+        let dir = std::env::temp_dir().join(format!("rsimgv-favourites-batch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let favourites = Favourites::open(&dir.join("media-index.sqlite3")).unwrap();
+        let (first, second) = (Location::local(&dir.join("one.mp4")), Location::local(&dir.join("two.mp4")));
+        favourites.set_many(&[(first.clone(), true), (second.clone(), true)]).unwrap();
+        assert!(favourites.contains(&first).unwrap() && favourites.contains(&second).unwrap());
+        favourites.set_many(&[(first.clone(), false), (second.clone(), false)]).unwrap();
+        assert!(!favourites.contains(&first).unwrap() && !favourites.contains(&second).unwrap());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

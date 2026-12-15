@@ -38,6 +38,9 @@ pub fn config_path() -> PathBuf {
 struct App {
     backend: YamlSettingsBackend,
     schema: gio::SettingsSchema,
+    /// The top-level key path of the schema, kept to turn dotted setting names into the full key paths the
+    /// backend saves by.
+    root: String,
 }
 
 thread_local! {
@@ -54,7 +57,7 @@ pub fn open() -> anyhow::Result<Settings> {
     let backend = YamlSettingsBackend::new(config_path(), &root)?;
     let settings = Settings::new(backend.settings(&schema, None));
     check_schemas(&settings, &root)?;
-    APP.with(|app| *app.borrow_mut() = Some(App { backend, schema }));
+    APP.with(|app| *app.borrow_mut() = Some(App { backend, schema, root: root.to_string() }));
     Ok(settings)
 }
 
@@ -104,5 +107,27 @@ pub fn app_settings() -> Settings {
         let app = app.borrow();
         let app = app.as_ref().expect("settings::open runs before any settings are used");
         Settings::new(app.backend.settings(&app.schema, None))
+    })
+}
+
+/// Saves `changes` — each a dotted setting name with its new value, or `None` to reset it — as one write to
+/// the application's settings file, and returns the full key paths whose value changed.
+///
+/// The caller validates every key and value first; the backend then loads, merges and saves the file once, so
+/// a failure to load or save leaves every setting in the batch unsaved rather than some of them saved.
+///
+/// Panics if `open` has not been called on this thread.
+pub fn apply_settings_batch(changes: Vec<(String, Option<glib::Variant>)>) -> anyhow::Result<Vec<String>> {
+    APP.with(|app| {
+        let app = app.borrow();
+        let app = app.as_ref().expect("settings::open runs before any settings are used");
+        // A dotted name is its group path and key joined by `.`, and the group path is the key path below the
+        // schema's root with `/` for `.` (see `tree`'s naming), so the full path is the root plus the name
+        // with every `.` as `/`. A key part itself never holds a `.`.
+        let changes = changes
+            .into_iter()
+            .map(|(key, value)| (format!("{}{}", app.root, key.replace('.', "/")), value))
+            .collect();
+        app.backend.apply_batch(changes)
     })
 }
