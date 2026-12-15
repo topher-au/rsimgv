@@ -1,18 +1,19 @@
-"""Keeps what rsimgv holds of how a file was watched in step with the scene of a Stash server.
+"""Sends what rsimgv holds of how a file was watched to the scene of a Stash server.
+
+What rsimgv holds is the truth. A file's rating, the time of each of its views, the time spent watching it and whether
+it is a favourite are sent to the scene that is the file, replacing whatever the server holds: a rating the server has
+and rsimgv does not is taken away there, a play the server has and rsimgv does not is taken away there, and the time
+watched on the server becomes the time rsimgv holds. Nothing is ever read back into rsimgv, so a change made in Stash
+is replaced by rsimgv's next time the file is opened, watched, rated or favourited, or at the next polling of the file in
+the viewer. A favourite is held on a scene as a tag named ``Favourite``, created in Stash if the server has none, as
+scenes have no favourite flag of their own.
 
 A file is matched to a scene by its oshash. If the server has none with that hash, the scene whose file is at the same
 path, and the same size, is taken. If several scenes share the hash, the one with the file's path is taken, and then
 the one with its MD5. A file that is still not told apart is left alone.
-
-Three things are kept in step: the rating, the time each view happened, and the time spent watching. Each is merged
-from three versions: what rsimgv holds, what the server holds, and what both held when they were last in step, which is
-kept in ``sync.json`` beside the plugin's settings. So a change made on one side reaches the other, a play added on
-either side is on both, and a play taken away on one is taken away on the other. When both sides rated a scene
-differently since they were last in step, the server's rating is kept.
 """
 
 import hashlib
-import json
 import os
 import struct
 import threading
@@ -24,10 +25,12 @@ import rsimgv
 HASH_CHUNK = 64 * 1024
 # The longest a lookup of the files that are not on the server is remembered, in files.
 MAX_KNOWN = 10_000
-# Less than this much watched time is not worth sending.
+# Less than this much of a difference in watched time is not worth sending.
 MIN_SECONDS = 0.5
+# The tag a favourite scene carries in Stash.
+FAVOURITE_TAG = "Favourite"
 
-SCENE_FIELDS = "id rating100 play_duration play_history files { path size fingerprints { type value } }"
+SCENE_FIELDS = "id rating100 play_duration play_history tags { id name } files { path size fingerprints { type value } }"
 
 
 def oshash_of(file, size):
@@ -64,65 +67,14 @@ def to_stamp(seconds):
     return datetime.fromtimestamp(seconds, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def merge_rating(base, local, server):
-    """The rating once both sides are in step. A side that did not change since ``base`` follows the other, and if both
-    changed, the server's is kept."""
-    if local == server or local == base:
-        return server
-    if server == base:
-        return local
-    return server
-
-
-def merge_plays(base, local, server):
-    """The set of times of plays once both sides are in step: every play either side added, less every play either side
-    took away since ``base``."""
-    base, local, server = set(base or ()), set(local), set(server)
-    removed = (base - local) | (base - server)
-    return (base | local | server) - removed
-
-
-def merge_seconds(base, local, server):
-    """The time watched once both sides are in step: what it was, plus what each side added since."""
-    base = base or 0.0
-    return base + max(local - base, 0.0) + max(server - base, 0.0)
-
-
-def merge(base, local, server):
-    """The state each side is brought to. ``local`` and ``server`` are dictionaries with ``rating``, ``plays`` (a
-    collection of times in whole seconds) and ``seconds``; ``base`` is the same, or None for two sides never in step."""
-    base = base or {}
-    return {
-        "rating": merge_rating(base.get("rating"), local["rating"], server["rating"]),
-        "plays": sorted(merge_plays(base.get("plays"), local["plays"], server["plays"])),
-        "seconds": merge_seconds(base.get("seconds"), local["seconds"], server["seconds"]),
-    }
-
-
-def changes_for(local, merged, views):
-    """The ``history.set`` parameters that bring rsimgv from ``local`` to ``merged``, or {} if it is there already.
-    ``views`` is how many views rsimgv counts, some of which may have no time to show."""
-    changes = {}
-    if merged["rating"] != local["rating"]:
-        changes["rating"] = merged["rating"]
-    if set(merged["plays"]) != set(local["plays"]):
-        # A view with no time recorded, from before times were kept, stays counted.
-        untimed = max(views - len(local["plays"]), 0)
-        changes["plays"] = merged["plays"]
-        changes["views"] = len(merged["plays"]) + untimed
-    if abs(merged["seconds"] - local["seconds"]) >= MIN_SECONDS:
-        changes["watched_seconds"] = merged["seconds"]
-    return changes
-
-
 class StashSync:
-    """Brings the history of the file the viewer shows, and of each file that is watched, in step with the server."""
+    """Sends the history of the file the viewer shows, of each file that is watched, rated or favourited, and on
+    request of every file rsimgv holds history or a favourite for, to its scene on the server."""
 
-    def __init__(self, server, config, state_path, scene_of_uri):
+    def __init__(self, server, config, scene_of_uri):
         self.server = server
         self.enabled = bool(config.get("sync", True)) and bool(server.base)
         self.poll_seconds = int(config.get("poll_seconds") or 0)
-        self.state_path = state_path
         # Finds the scene a ``stash:///`` address is, as ``(kind, id)``, or None for another address.
         self.scene_of_uri = scene_of_uri
         self.lock = threading.Lock()
@@ -130,10 +82,13 @@ class StashSync:
         self.again = set()
         # The scene each file is, by its place and size and time, with None for a file the server does not know.
         self.known = {}
+        # The id of the ``Favourite`` tag on the server, once it has been looked up or made.
+        self.tag_lock = threading.Lock()
+        self.favourite_tag = None
+        self.exporting = False
         self.shown = None
         self.timer = None
         self.stopped = False
-        self.base = self.load()
         self.warned = False
 
     # ---- Starting and stopping
@@ -164,18 +119,35 @@ class StashSync:
         elif name == "viewer.closed":
             self.shown = None
             return
-        if where and name in ("viewer.item_changed", "viewer.opened", "history.changed"):
+        if where and name in ("viewer.item_changed", "viewer.opened", "history.changed", "favourites.changed"):
             self.request(where)
 
+    def snapshot(self, where):
+        """What rsimgv holds of the file at ``where``: its rating, plays, seconds watched and favourite. Runs on the
+        main thread, as ``host.call`` does."""
+        history = rsimgv.host.call("history.get", {"path": where})
+        favourites = rsimgv.host.call("favourites.get", {"paths": [where]}).get("favourites") or []
+        favourite = bool(favourites and favourites[0].get("favourite"))
+        return self.state_of(history, favourite)
+
+    @staticmethod
+    def state_of(history, favourite=False):
+        return {
+            "rating": history.get("rating"),
+            "plays": set(history.get("plays") or ()),
+            "seconds": float(history.get("watched_seconds") or 0),
+            "favourite": favourite,
+        }
+
     def request(self, where):
-        """Starts bringing the file at ``where`` in step, or does so again when the one under way is done."""
+        """Starts sending the file at ``where`` to its scene, or does so again when the one under way is done."""
         with self.lock:
             if where in self.busy:
                 self.again.add(where)
                 return
             self.busy.add(where)
         try:
-            local = rsimgv.host.call("history.get", {"path": where})
+            local = self.snapshot(where)
         except Exception:
             # Not a file with a history, such as a folder.
             self.release(where)
@@ -193,28 +165,21 @@ class StashSync:
 
     def work(self, where, local):
         try:
-            outcome = self.sync(where, local)
+            self.sync(where, local)
         except Exception as exc:
-            outcome = None
             self.warn(exc)
-        rsimgv.ui.idle_add(lambda: self.finish(where, local, outcome))
+        rsimgv.ui.idle_add(lambda: self.finish(where, local))
 
-    def finish(self, where, local, outcome):
-        """Applies to rsimgv what the server brought, on the main thread."""
-        if outcome is not None and not self.stopped:
+    def finish(self, where, local):
+        """Starts another round if the file changed while it was being sent, so what is sent last is what rsimgv holds
+        now."""
+        if not self.stopped:
             try:
-                now = rsimgv.host.call("history.get", {"path": where})
-                if self.state_of(now) != self.state_of(local):
-                    # Watched or rated meanwhile: the next round starts from what it is now.
+                if self.snapshot(where) != local:
                     with self.lock:
                         self.again.add(where)
-                else:
-                    if outcome["changes"]:
-                        rsimgv.host.call("history.set", {"path": where, **outcome["changes"]})
-                    self.base[outcome["key"]] = outcome["state"]
-                    self.save()
-            except Exception as exc:
-                self.warn(exc)
+            except Exception:
+                pass
         self.release(where)
 
     def warn(self, exc):
@@ -223,53 +188,159 @@ class StashSync:
             self.warned = True
             rsimgv.ui.idle_add(lambda: rsimgv.notify(f"Stash sync: {exc}", level="warning"))
 
-    # ---- Syncing
+    # ---- Exporting everything
 
-    @staticmethod
-    def state_of(history):
-        return {"rating": history["rating"], "plays": set(history["plays"]), "seconds": float(history["watched_seconds"])}
+    def export_all(self):
+        """Starts sending everything rsimgv holds — the history of every watched file and every favourite — to the
+        scene that matches each file. Runs on the main thread, and does its work on a worker."""
+        if self.stopped or not self.server.base:
+            rsimgv.notify("Stash sync: no Stash server is set", level="warning")
+            return
+        with self.lock:
+            if self.exporting:
+                rsimgv.notify("Stash export: already exporting")
+                return
+            self.exporting = True
+        try:
+            histories = rsimgv.host.call("history.list").get("history") or []
+            favourites = set(rsimgv.host.call("favourites.list").get("paths") or ())
+            candidates = {}
+            for history in histories:
+                where = history.get("path")
+                if where:
+                    candidates[where] = self.state_of(history, where in favourites)
+            for where in favourites:
+                if where not in candidates:
+                    # A favourite of a file never watched has no history to list: ask for what little it has.
+                    try:
+                        candidates[where] = self.snapshot(where)
+                    except Exception:
+                        candidates[where] = {"rating": None, "plays": set(), "seconds": 0.0, "favourite": True}
+        except Exception as exc:
+            with self.lock:
+                self.exporting = False
+            self.warn(exc)
+            return
+        rsimgv.notify(f"Stash export: sending {len(candidates)} files to {self.server.base}")
+        threading.Thread(target=self.export_work, args=(candidates,), daemon=True).start()
 
-    def sync(self, where, history):
-        """Merges the file's history with its scene's, sends what the server lacks, and gives what rsimgv lacks as
-        ``{"key", "state", "changes"}``. None if the server has no scene for the file. Runs on a worker thread."""
-        scene_id = self.find_scene(where)
+    def export_work(self, candidates):
+        sent = skipped = failed = 0
+        done = set()
+        total = len(candidates)
+        for index, (where, local) in enumerate(candidates.items()):
+            if self.stopped:
+                break
+            try:
+                scene_id = self.find_scene(where)
+            except Exception as exc:
+                failed += 1
+                rsimgv.host.log("warning", f"Stash export: {where}: {exc}")
+                scene_id = None
+            if scene_id is None:
+                skipped += 1
+            elif str(scene_id) in done:
+                # Another path for the same scene, such as a copy of the same file, was already sent.
+                skipped += 1
+            else:
+                try:
+                    if self.sync(where, local, scene_id):
+                        sent += 1
+                        done.add(str(scene_id))
+                    else:
+                        skipped += 1
+                except Exception as exc:
+                    failed += 1
+                    rsimgv.host.log("warning", f"Stash export: {where}: {exc}")
+            if (index + 1) % 100 == 0:
+                rsimgv.ui.idle_add(
+                    lambda index=index + 1: rsimgv.notify(f"Stash export: {index} of {total} files looked at")
+                )
+        with self.lock:
+            self.exporting = False
+        message = f"Stash export: sent {sent} of {total} files to {self.server.base}"
+        if skipped:
+            message += f", {skipped} with no matching scene or already sent"
+        if failed:
+            message += f", {failed} failed"
+        rsimgv.ui.idle_add(lambda: rsimgv.notify(message, level="error" if failed else "info", seconds=10))
+
+    # ---- Sending one file
+
+    def sync(self, where, local, scene_id=None):
+        """Brings the scene that is the file at ``where`` to ``local``. True if the server has such a scene. Runs on a
+        worker thread."""
         if scene_id is None:
-            return None
+            scene_id = self.find_scene(where)
+        if scene_id is None:
+            return False
         scene = self.server.query(
             f"query($id: ID) {{ findScene(id: $id) {{ {SCENE_FIELDS} }} }}", {"id": scene_id})["findScene"]
         if scene is None:
-            return None
-        stamps = {to_seconds(time): time for time in scene.get("play_history") or []}
-        server = {"rating": scene.get("rating100") or None, "plays": set(stamps), "seconds": float(scene.get("play_duration") or 0)}
-        local = self.state_of(history)
-        key = f"{self.server.base}|{scene_id}"
-        merged = merge(self.base.get(key), local, server)
-        self.send(scene_id, server, merged, stamps)
-        state = {"rating": merged["rating"], "plays": merged["plays"], "seconds": merged["seconds"]}
-        return {"key": key, "state": state, "changes": changes_for(local, merged, history["views"])}
+            return False
+        self.push(scene_id, scene, local)
+        return True
 
-    def send(self, scene_id, server, merged, stamps):
-        """Brings the scene on the server to ``merged``."""
-        if merged["rating"] != server["rating"]:
+    def push(self, scene_id, scene, local):
+        """Brings the scene ``scene`` on the server to ``local``: its rating and time watched as one update, its plays
+        play by play, and its ``Favourite`` tag if it is a favourite here."""
+        stamps = {to_seconds(time): time for time in scene.get("play_history") or []}
+        update = {"id": scene_id}
+        if local["rating"] != (scene.get("rating100") or None):
+            update["rating100"] = local["rating"]
+        if abs(local["seconds"] - float(scene.get("play_duration") or 0)) >= MIN_SECONDS:
+            update["play_duration"] = local["seconds"]
+        if len(update) > 1:
             self.server.query(
                 "mutation($input: SceneUpdateInput!) { sceneUpdate(input: $input) { id } }",
-                {"input": {"id": scene_id, "rating100": merged["rating"]}})
-        added = sorted(set(merged["plays"]) - server["plays"])
+                {"input": update})
+        added = sorted(local["plays"] - set(stamps))
         if added:
             self.server.query(
                 "mutation($id: ID!, $times: [Timestamp!]) { sceneAddPlay(id: $id, times: $times) { count } }",
                 {"id": scene_id, "times": [to_stamp(time) for time in added]})
-        taken = sorted(server["plays"] - set(merged["plays"]))
+        taken = sorted(set(stamps) - local["plays"])
         if taken:
             # The server is given its own spelling of each time.
             self.server.query(
                 "mutation($id: ID!, $times: [Timestamp!]) { sceneDeletePlay(id: $id, times: $times) { count } }",
                 {"id": scene_id, "times": [stamps[time] for time in taken]})
-        more = merged["seconds"] - server["seconds"]
-        if more >= MIN_SECONDS:
-            self.server.query(
-                "mutation($id: ID!, $duration: Float) { sceneSaveActivity(id: $id, playDuration: $duration) }",
-                {"id": scene_id, "duration": more})
+        self.push_favourite(scene_id, scene, local["favourite"])
+
+    def push_favourite(self, scene_id, scene, favourite):
+        """Adds or takes away the ``Favourite`` tag on the scene, as ``favourite`` here says. Only that tag is
+        touched: the scene's other tags stay as they are."""
+        tags = scene.get("tags") or []
+        present = next((tag for tag in tags if str(tag.get("name") or "").casefold() == FAVOURITE_TAG.casefold()), None)
+        if present is None and self.favourite_tag is not None:
+            present = next((tag for tag in tags if str(tag.get("id")) == str(self.favourite_tag)), None)
+        if favourite and present is None:
+            mode, tag_id = "ADD", self.favourite_tag_id()
+        elif not favourite and present is not None:
+            mode, tag_id = "REMOVE", str(present.get("id"))
+        else:
+            return
+        self.server.query(
+            "mutation($input: BulkSceneUpdateInput!) { bulkSceneUpdate(input: $input) { id } }",
+            {"input": {"ids": [scene_id], "tag_ids": {"ids": [tag_id], "mode": mode}}})
+
+    def favourite_tag_id(self):
+        """The id of the server's ``Favourite`` tag, made there if it has none."""
+        with self.tag_lock:
+            if self.favourite_tag is not None:
+                return self.favourite_tag
+            found = self.server.query(
+                "query($filter: FindFilterType, $criteria: TagFilterType) { findTags(filter: $filter, tag_filter: $criteria) { tags { id name } } }",
+                {"filter": {"per_page": 25},
+                 "criteria": {"name": {"value": FAVOURITE_TAG, "modifier": "EQUALS"}}})["findTags"]["tags"]
+            match = next((tag for tag in found if tag.get("name") == FAVOURITE_TAG), None) or next(
+                (tag for tag in found if str(tag.get("name") or "").casefold() == FAVOURITE_TAG.casefold()), None)
+            if match is None:
+                match = self.server.query(
+                    "mutation($input: TagCreateInput!) { tagCreate(input: $input) { id name } }",
+                    {"input": {"name": FAVOURITE_TAG}})["tagCreate"]
+            self.favourite_tag = str(match["id"])
+            return self.favourite_tag
 
     # ---- Finding the scene
 
@@ -333,21 +404,3 @@ class StashSync:
         return [scene for scene in candidates
                 if any(print_.get("type") == "md5" and print_.get("value") == digest
                        for held in scene["files"] for print_ in held.get("fingerprints") or [])]
-
-    # ---- What was last in step
-
-    def load(self):
-        try:
-            with open(self.state_path, encoding="utf-8") as file:
-                return json.load(file)
-        except FileNotFoundError:
-            return {}
-        except (OSError, ValueError) as exc:
-            rsimgv.host.log("warning", f"Stash sync: could not read {self.state_path}: {exc}")
-            return {}
-
-    def save(self):
-        temporary = f"{self.state_path}.tmp"
-        with open(temporary, "w", encoding="utf-8") as file:
-            json.dump(self.base, file)
-        os.replace(temporary, self.state_path)

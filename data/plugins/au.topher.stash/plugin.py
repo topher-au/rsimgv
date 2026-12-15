@@ -15,8 +15,10 @@ that is needed to find the file again, so bookmarks and playlists keep working w
 The files are read only. Stash is asked through its GraphQL interface, and files are read over HTTP, unless the file
 Stash names is also on this computer with the same oshash, in which case it is read from the disk. A file's
 properties show everything the server says of it, which ``stash_details.py`` works out. What is changed in Stash is the
-rating, the plays and the time watched of a scene, which ``stash_sync.py`` keeps in step with rsimgv's own history of the
-file, whether the file is read from Stash or is a copy on this computer.
+rating, the plays, the time watched and the ``Favourite`` tag of a scene, which ``stash_sync.py`` brings to what
+rsimgv holds of the file — rsimgv is the truth, and nothing is read back — whether the file is read from Stash or is a
+copy on this computer. Its **Export all data to Stash** action, and the button of the same name in its settings, sends
+everything rsimgv holds at once.
 """
 
 import importlib
@@ -506,9 +508,12 @@ class Plugin:
     def activate(self, host):
         config = read_config()
         self.filesystem = StashFilesystem(Server(config))
-        state = os.path.join(os.path.dirname(rsimgv.host.config_path()), "sync.json")
-        self.sync = stash_sync.StashSync(self.filesystem.server, config, state, scene_of)
+        self.sync = stash_sync.StashSync(self.filesystem.server, config, scene_of)
         self.sync.start()
+
+    def invoke_action(self, action, context):
+        if action == "export-all" and self.sync is not None:
+            self.sync.export_all()
 
     def deactivate(self):
         if self.sync is not None:

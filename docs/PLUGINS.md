@@ -152,9 +152,10 @@ contributes:
   open while a panel in it is shown, so a plugin shows or hides its panel with `container.set_visible`. A `viewer.overlay` panel is a card over the viewer's picture, in the
   corner given by `position` (`top-left`, `top-right`, `bottom-left` or `bottom-right`; `top-right` by default).
   The plugin sizes it and can hide it with `container.set_visible`.
-- Setting kinds: `string`, `text`, `int`, `bool`, `choice`. Settings are written to the plugin's own
+- Setting kinds: `string`, `text`, `int`, `bool`, `choice`, `button`. Settings are written to the plugin's own
   `config.json` and shown on the Plugins page. `choice` settings also take `choices`; `int` settings can
-  take `min` and `max`.
+  take `min` and `max`. A `button` setting has no value: its row carries a button, labelled `button_label` (or "Run"),
+  that runs the action its `action` names, which must be one of the plugin's own. It is left out of `config.json`.
 
 ## Python contract
 
@@ -178,6 +179,10 @@ otherwise.
 `history.changed` is sent when a file's rating or viewing history changes, whether in the viewer or by `history.set`.
 Unlike the other events it names the file by `path` alone, in the form `history.get` takes (a local path or a URI), and
 holds what `history.get` answers: `hash`, `rating`, `views`, `watched_seconds`, `plays`, `heat` and `heat_part_seconds`.
+
+`favourites.changed` is sent when a file becomes a favourite or stops being one, whether in the viewer, while browsing
+or by `favourites.set`. It names the file by `path` alone, in the stored form `favourites.get` takes (the file a
+favourites-folder entry stands for), and holds `favourite`, whether it is now one.
 
 ## Filesystems
 
@@ -291,7 +296,9 @@ does not wait; it reports errors as window notifications.
 
 `au.topher.stash` serves a [Stash](https://github.com/stashapp/stash) server's scenes, images, galleries,
 performers, studios and tags under `stash:///`, listed under Locations in the sidebar. Set the server address and API
-key in its settings. A file that is also on this computer, at the server's path and with the same oshash, is read from disk.
+key in its settings. What rsimgv holds of a file — its rating, views, time watched and favourite — is the truth and is
+sent to the matching scene, replacing what the server holds, a favourite as a `Favourite` tag; the **Export all data to
+Stash** button in its settings sends everything at once. A file that is also on this computer, at the server's path and with the same oshash, is read from disk.
 Other videos play from the server directly, with the key in the address given to the player and
 `ffmpeg`. See the plugin's README for the layout and limits.
 

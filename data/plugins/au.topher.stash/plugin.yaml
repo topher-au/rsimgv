@@ -1,15 +1,20 @@
 api: 1
 id: au.topher.stash
 name: Stash
-version: 0.2.0
-description: Browse and play the scenes and images of a Stash server, and keep their ratings and play history in step with rsimgv.
+version: 0.3.0
+description: Browse and play the scenes and images of a Stash server, and send rsimgv's ratings, play history and favourites to it.
 runtime: python
 entry: plugin.py
 startup: on-demand
 
-events: [viewer.opened, viewer.item_changed, viewer.closed, history.changed]
+events: [viewer.opened, viewer.item_changed, viewer.closed, history.changed, favourites.changed]
 
 contributes:
+  actions:
+    - id: export-all
+      label: Export all data to Stash
+      description: Send the rating, views, time watched and favourite rsimgv holds for every file to the scene on the server that matches it, replacing what the server holds. Files the server does not have are left alone.
+      scope: global
   filesystems:
     - scheme: stash
       label: Stash
@@ -40,14 +45,20 @@ contributes:
       min: 5
       max: 600
     - key: sync
-      label: Sync ratings and play history
-      description: Keep the rating, the plays and the time watched of each scene in step with the server, for scenes opened from Stash and for files on this computer that the server also has.
+      label: Send ratings, play history and favourites to Stash
+      description: What rsimgv holds of a file is the truth, and is sent to its scene, replacing what the server holds, for scenes opened from Stash and for files on this computer that the server also has. A favourite is held in Stash as a Favourite tag.
       kind: bool
       default: true
     - key: poll_seconds
-      label: Check the server every (seconds)
-      description: How often the server is asked about the item in the viewer, to pick up changes made there. 0 turns it off.
+      label: Re-send the item in the viewer every (seconds)
+      description: How often what rsimgv holds of the item in the viewer is sent to the server again, restoring it there if it was changed in Stash. 0 turns it off.
       kind: int
       default: 30
       min: 0
       max: 3600
+    - key: export_all
+      label: Export all data to Stash
+      description: Send the rating, views, time watched and favourite rsimgv holds for every file to the scene on the server that matches it, replacing what the server holds. Files the server does not have are left alone.
+      kind: button
+      action: export-all
+      button_label: Export
