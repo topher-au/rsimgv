@@ -1839,8 +1839,11 @@ pub(crate) fn run_program(command: &mut Command) -> std::io::Result<Option<Vec<u
 fn run_within(command: &mut Command, timeout: Duration) -> std::io::Result<Option<Vec<u8>>> {
     let too_large = || std::io::Error::new(std::io::ErrorKind::InvalidData, "the program's output was too large");
     // In its own process group, so stopping it stops everything it started as well: a shell that launched the tool
-    // must not leave the tool behind, running on and holding the output pipe after the shell is killed.
-    let mut child = command.stdout(Stdio::piped()).stderr(Stdio::null()).process_group(0).spawn()?;
+    // must not leave the tool behind, running on and holding the output pipe after the shell is killed. Its stdin
+    // is /dev/null, not the terminal it inherits: alone in its group the tool is a background group, and one that
+    // touches the terminal — ffmpeg polls stdin for commands — is stopped by the kernel (SIGTTIN/SIGTTOU) before
+    // it does any work, and sits stopped until the timeout above kills it.
+    let mut child = command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).process_group(0).spawn()?;
     let mut stdout = child.stdout.take().ok_or(std::io::ErrorKind::BrokenPipe)?;
     let (sender, receiver) = mpsc::channel();
     let overflow = Arc::new(AtomicBool::new(false));
