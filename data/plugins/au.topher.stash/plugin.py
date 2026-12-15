@@ -21,9 +21,14 @@ rating, the plays, the time watched and the ``Favourite`` tag of a scene, which 
 rsimgv holds of the file — rsimgv is the truth, and nothing is read back — whether the file is read from Stash or is a
 copy on this computer. Its **Export all data to Stash** action, and the button of the same name in its settings, sends
 everything rsimgv holds at once. A scene's or image's tags are among what rsimgv shows of it, and can be changed
-there: the **Edit Tags** action offers every tag on the server.
+there: the **Edit Tags** action offers every tag on the server. Its title is shown for a file on this computer that
+the server also has, where rsimgv is asked to show remote titles, and its other properties — code, details, date and
+so on — can be changed through the **Edit Properties** action. A scene's cover image is shown as its thumbnail where
+no frame was chosen for it locally, and a frame chosen locally is sent to the server as its cover.
 """
 
+import base64
+import hashlib
 import importlib
 import io
 import json
@@ -252,6 +257,15 @@ def oshash(path, size):
         return stash_sync.oshash_of(file, size)
 
 
+def given_title(item, extension=""):
+    """The title the server gives an item, as one line for showing, or None where it gives none. A title is often
+    the file's own name, whose extension would otherwise appear twice."""
+    title = clean(item.get("title"))
+    if title and extension and title.lower().endswith(extension.lower()):
+        title = title[: -len(extension)].rstrip()
+    return title or None
+
+
 def file_entry(kind, item):
     """The dictionary for a scene or an image, or None for one with no file."""
     files = item.get("files" if kind == "s" else "visual_files") or []
@@ -259,13 +273,11 @@ def file_entry(kind, item):
     if file is None:
         return None
     stem, extension = os.path.splitext(basename(file["path"]))
-    title = clean(item.get("title")) or clean(stem) or ("Scene" if kind == "s" else "Image")
-    # A title is often the file's own name, whose extension would otherwise appear twice.
-    if extension and title.lower().endswith(extension.lower()):
-        title = title[: -len(extension)].rstrip() or title
+    title = given_title(item, extension)
     fingerprints = file.get("fingerprints") or []
     return {
-        "name": f"{title} [{kind}{item['id']}]{extension.lower()}",
+        "name": f"{title or clean(stem) or ('Scene' if kind == 's' else 'Image')} [{kind}{item['id']}]{extension.lower()}",
+        "title": title,
         "size": int(file.get("size") or 0),
         "modified": timestamp(file.get("mod_time")),
         # Where the server keeps the file, and its hash, to find the same file on this computer.
@@ -329,6 +341,16 @@ class StashFilesystem:
         self.hashes = {}
         # What was looked up of each scene and image for a file elsewhere, by kind and id, with when.
         self.enriched = {}
+        # Places a file elsewhere was looked up at and the server was not found to have, by address, with when, so
+        # asking after every file in a folder does not ask the server again for each one it does not have.
+        self.misses = {}
+        # The cover image of each scene, by kind and id, with when it was fetched. Its bytes may be None, where
+        # the scene has none.
+        self.covers = {}
+        # The picture the server gives for a scene with no cover, fetched once.
+        self.default_cover = None
+        # The hash of the cover image last sent to each scene, so sending the same one again is skipped.
+        self.pushed_covers = {}
         # The sync that matches a file on this computer to its scene, set by the plugin once it is made.
         self.sync = None
         # The saved filters the server holds, by id, with when they were asked for.
@@ -554,11 +576,26 @@ class StashFilesystem:
             groups.append(("Stash could not give everything", [("Error", error) for error in errors]))
         return groups
 
+    def missed(self, uri):
+        """Whether the server was recently not found to have the file at ``uri``."""
+        with self.lock:
+            when = self.misses.get(uri)
+        return when is not None and time.monotonic() - when < FRESH_SECONDS
+
+    def miss(self, uri):
+        """Notes that the server was not found to have the file at ``uri``, so it is not asked again for a while."""
+        with self.lock:
+            if len(self.misses) >= MAX_REMEMBERED:
+                self.misses.clear()
+            self.misses[uri] = time.monotonic()
+
     def enrich(self, uri):
-        """What the server knows of the file at ``uri``, wherever it is: its tags, performers, rating, plays and
-        time watched, as a dictionary, or None if the server has no scene or image that is this file. A file on
-        this computer is matched to its scene by its oshash, as syncing matches it. Asked for the item in
-        front of the user, so what was found is believed for a while."""
+        """What the server knows of the file at ``uri``, wherever it is: its title, tags, performers, rating, plays
+        and time watched, as a dictionary, or None if the server has no scene or image that is this file. A file on
+        this computer is matched to its scene by its oshash, as syncing matches it. Asked for the items shown, so
+        what was found — and what was not, where the server cannot be reached either — is believed for a while."""
+        if self.missed(uri):
+            return None
         named = scene_of(uri)
         if named is not None:
             kind, number = named
@@ -566,8 +603,10 @@ class StashFilesystem:
             try:
                 scene_id = self.sync.find_scene(uri)
             except Exception:
+                self.miss(uri)
                 return None
             if scene_id is None:
+                self.miss(uri)
                 return None
             kind, number = "s", scene_id
         else:
@@ -579,15 +618,24 @@ class StashFilesystem:
             return dict(known[1])
         if kind == "s":
             operation = "findScene"
-            fields = "id rating100 play_count play_duration play_history tags { id name } performers { id name }"
+            fields = ("id title rating100 play_count play_duration play_history tags { id name } "
+                      "performers { id name } files { path }")
         else:
             operation = "findImage"
-            fields = "id rating100 tags { id name } performers { id name }"
-        item = self.server.query(f"query($id: ID) {{ {operation}(id: $id) {{ {fields} }} }}", {"id": number})[operation]
+            fields = "id title rating100 tags { id name } performers { id name } visual_files { ... on ImageFile { path } ... on VideoFile { path } }"
+        try:
+            item = self.server.query(f"query($id: ID) {{ {operation}(id: $id) {{ {fields} }} }}", {"id": number})[operation]
+        except Exception:
+            self.miss(uri)
+            return None
         if item is None:
+            self.miss(uri)
             return None
         history = item.get("play_history") or []
+        files = item.get("files" if kind == "s" else "visual_files") or []
+        extension = os.path.splitext(basename(files[0].get("path")))[1] if files else ""
         found = {
+            "title": given_title(item, extension),
             "tags": [tag["name"] for tag in item.get("tags") or [] if tag.get("name")],
             "performers": [p["name"] for p in item.get("performers") or [] if p.get("name")],
             "rating": item.get("rating100"),
@@ -695,6 +743,140 @@ class StashFilesystem:
     def set_performers(self, uri, performers):
         """Gives the scene or image at ``uri`` exactly ``performers``. See `set_named`."""
         self.set_named(uri, performers, "findPerformers", "performers", "performerCreate", "PerformerCreateInput", "performers")
+
+    # The properties of a scene or image that can be changed on the server, in the order they are shown: each
+    # entry is the key the server knows it by, its label, whether it takes several lines, and whether it is a
+    # choice of on or off. Rating is left out, as what rsimgv holds of it is the truth and syncing sends it.
+    EDITABLE = {
+        "s": [("title", "Title", False, False), ("code", "Code", False, False), ("details", "Details", True, False),
+              ("director", "Director", False, False), ("date", "Date", False, False),
+              ("urls", "URLs", True, False), ("organized", "Organized", False, True)],
+        "i": [("title", "Title", False, False), ("code", "Code", False, False), ("details", "Details", True, False),
+              ("photographer", "Photographer", False, False), ("date", "Date", False, False),
+              ("urls", "URLs", True, False), ("organized", "Organized", False, True)],
+    }
+
+    def editable_properties(self, uri):
+        """The properties of the scene or image at ``uri`` that can be changed on the server, with their values
+        now, as dictionaries with a key, a label, a value and a kind: ``text``, ``multiline`` or ``bool``."""
+        kind, number = self.resolve_named(uri)
+        operation = "findScene" if kind == "s" else "findImage"
+        fields = " ".join(key for key, _, _, _ in self.EDITABLE[kind])
+        try:
+            item = self.server.query(f"query($id: ID) {{ {operation}(id: $id) {{ id {fields} }} }}", {"id": number})[operation]
+        except OSError:
+            # A server too old for some field, such as ``urls``, is asked for the rest without it.
+            fields = " ".join(key for key, _, _, _ in self.EDITABLE[kind] if key != "urls")
+            item = self.server.query(f"query($id: ID) {{ {operation}(id: $id) {{ id {fields} }} }}", {"id": number})[operation]
+        if item is None:
+            raise FileNotFoundError(uri)
+        shown = []
+        for key, label, multiline, boolean in self.EDITABLE[kind]:
+            if key not in item:
+                continue
+            held = item.get(key)
+            if boolean:
+                value, kind = bool(held), "bool"
+            elif key == "urls":
+                value, kind = "\n".join(held or []), "multiline"
+            else:
+                value, kind = "" if held is None else str(held), ("multiline" if multiline else "text")
+            shown.append({"key": key, "label": label, "value": value, "kind": kind})
+        return shown
+
+    def set_properties(self, uri, properties):
+        """Gives the scene or image at ``uri`` the given properties, a dictionary of keys to new values as text:
+        only the properties named are changed. What was remembered of the item is forgotten, and its folder is
+        told it changed."""
+        kind, number = self.resolve_named(uri)
+        update = {"id": number}
+        for key, value in (properties or {}).items():
+            if key not in {known for known, _, _, _ in self.EDITABLE[kind]}:
+                continue
+            if key == "date":
+                update[key] = str(value).strip() or None
+            elif key == "urls":
+                update[key] = [line.strip() for line in str(value).splitlines() if line.strip()]
+            elif key == "organized":
+                update[key] = value in (True, "true", "True", "1")
+            else:
+                update[key] = "" if value is None else str(value)
+        type_name = "Scene" if kind == "s" else "Image"
+        mutation = f"{type_name.lower()}Update"
+        self.server.query(f"mutation($input: {type_name}UpdateInput!) {{ {mutation}(input: $input) {{ id }} }}", {"input": update})
+        with self.lock:
+            self.files.pop((kind, str(number)), None)
+            self.enriched.pop((kind, str(number)), None)
+            self.misses.pop(uri, None)
+        rsimgv.vfs.notify(uri, "changed")
+
+    def scene_screenshot(self, number):
+        """The bytes of a scene's screenshot address: its cover image where it has one, a picture generated for
+        it before covers were held, and otherwise the server's own placeholder picture."""
+        with self.server.request(f"{self.server.base}/scene/{number}/screenshot") as response:
+            return response.read()
+
+    def remote_cover(self, uri):
+        """The cover image of the scene that is the file at ``uri``, as image bytes, or None where the scene has
+        none. A file on this computer is matched to its scene by its oshash, as syncing matches it, and the
+        server's placeholder for a scene with no cover is told apart from a cover by asking for it directly."""
+        named = scene_of(uri)
+        if named is not None:
+            kind, number = named
+        elif self.sync is not None:
+            try:
+                scene_id = self.sync.find_scene(uri)
+            except Exception:
+                return None
+            if scene_id is None:
+                return None
+            kind, number = "s", scene_id
+        else:
+            return None
+        if kind != "s":
+            return None
+        key = (kind, str(number))
+        with self.lock:
+            known = self.covers.get(key)
+        if known and time.monotonic() - known[0] < FRESH_SECONDS:
+            return known[1]
+        try:
+            data = self.scene_screenshot(number)
+        except Exception:
+            return None
+        try:
+            if self.default_cover is None:
+                with self.server.request(f"{self.server.base}/scene/{number}/screenshot?default=true") as response:
+                    self.default_cover = response.read()
+            if data == self.default_cover:
+                data = None
+        except Exception:
+            pass
+        with self.lock:
+            if len(self.covers) >= MAX_REMEMBERED:
+                self.covers.clear()
+            self.covers[key] = (time.monotonic(), data)
+        return data
+
+    def set_remote_cover(self, uri, data):
+        """Makes ``data``, the encoded bytes of an image, the cover image of the scene that is the file at
+        ``uri`` on the server, unless that scene already has it as its cover. What was remembered of the
+        scene's cover is replaced by it, so it is shown at once."""
+        kind, number = self.resolve_named(uri)
+        if kind != "s":
+            raise OSError("Only a scene has a cover image")
+        digest = hashlib.sha256(bytes(data)).hexdigest()
+        with self.lock:
+            already = self.pushed_covers.get((kind, str(number))) == digest
+        if already:
+            return
+        encoded = "data:image/jpeg;base64," + base64.b64encode(bytes(data)).decode()
+        self.server.query(
+            "mutation($input: SceneUpdateInput!) { sceneUpdate(input: $input) { id } }",
+            {"input": {"id": number, "cover_image": encoded}})
+        with self.lock:
+            self.pushed_covers[(kind, str(number))] = digest
+            self.covers[(kind, str(number))] = (time.monotonic(), bytes(data))
 
     def local_path(self, uri):
         """Where the player and ffmpeg read a file from: the same file on this computer if there is one, and otherwise
