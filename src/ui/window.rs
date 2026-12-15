@@ -1523,6 +1523,7 @@ impl Window {
             "video.set-thumbnail-frame" => viewer.set_thumbnail_frame(),
             "item.toggle-favourite" => self.toggle_favourite(),
             "item.edit-tags" => self.edit_tags(),
+            "item.edit-performers" => self.edit_performers(),
             "item.rate" => {
                 viewer.set_rating(target.parse::<u8>().ok().filter(|stars| (1..=5).contains(stars)).map(|stars| stars * 20));
                 self.refresh_favourites();
@@ -1979,6 +1980,36 @@ impl Window {
             return;
         }
         super::tag_editor::present(self, path);
+    }
+
+    /// Opens the performer editor for the item in front of the user, as `edit_tags` is for tags.
+    fn edit_performers(&self) {
+        let Some(path) = self.viewer_item().map(|item| item.path).or_else(|| self.script_target()) else {
+            self.notify("Nothing is selected to change performers");
+            return;
+        };
+        let path = vfs::favourite_target(&path);
+        if crate::fs::known_dir(&path) == Some(true) {
+            self.notify("Folders have no performers to change");
+            return;
+        }
+        if !vfs::performers_editable(&path) {
+            self.notify_error("This item's performers cannot be changed");
+            return;
+        }
+        super::performer_editor::present(self, path);
+    }
+
+    /// Shows these performers for the item at `location` everywhere they are shown, as they were just changed.
+    pub fn performers_changed(&self, location: &Location, performers: Vec<String>) {
+        for window in self.app_windows() {
+            window.imp().viewer.refresh_item_status();
+            for page in window.imp().tab_view.pages().iter::<adw::TabPage>().flatten() {
+                if let Ok(browse) = page.child().downcast::<BrowseView>() {
+                    browse.set_entry_performers(location, performers.clone());
+                }
+            }
+        }
     }
 
     /// Shows these tags for the item at `location` everywhere they are shown, as they were just changed.

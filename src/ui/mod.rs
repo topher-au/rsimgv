@@ -27,6 +27,7 @@ mod history_dialog;
 mod overflow_box;
 mod overlay_split_view;
 mod path_bar;
+mod performer_editor;
 mod playlist_panel;
 mod playlist_toolbar;
 mod navigation_bar;

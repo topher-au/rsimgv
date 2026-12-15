@@ -1,9 +1,9 @@
-//! The tag editor: a modal over a window showing the tags the item in front of the user has and every tag its
-//! filesystem offers, with a search over the offered ones. The search has the focus when the dialog opens, its
-//! first result highlighted: pressing Enter gives that tag to the item — or, when the search names no tag there
-//! is, the `Add tag "…"` result makes a new one — and clears the search. Checking a tag likewise gives it, and
-//! unchecking or taking a chip away takes it off. Saving gives the item exactly the tags left checked, through
-//! its filesystem's `set_tags`.
+//! The editors for a file's tags and performers: a modal over a window showing what the item in front of the
+//! user has of them and every one its filesystem offers, with a search over the offered ones. The search has
+//! the focus when the dialog opens, its first result highlighted: pressing Enter gives that one to the item —
+//! or, when the search names none there is, the `Add … "…"` result makes a new one — and clears the search.
+//! Checking one likewise gives it, and unchecking or taking a chip away takes it off. Saving gives the item
+//! exactly the ones left checked, through its filesystem's `set_tags` or `set_performers`.
 
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeSet;
@@ -25,7 +25,7 @@ const ADD_PREFIX: &str = "\u{1}add:";
 /// The tags the item at `location` has and could be given, ready to be edited over `parent`. Asking the
 /// filesystem for them happens in the background, as a server may be slow to answer.
 pub fn present(parent: &Window, location: Location) {
-    let weak = parent.downgrade();
+    let (weak, parent_weak) = (parent.downgrade(), parent.downgrade());
     glib::spawn_future_local(async move {
         let stat = vfs::stat(&location).await;
         let available = vfs::available_tags(&location).await;
@@ -39,7 +39,39 @@ pub fn present(parent: &Window, location: Location) {
                 } else {
                     stat.tags
                 };
-                show(&window, location, current, available)
+                let save = {
+                    let (location, parent) = (location.clone(), parent_weak.clone());
+                    Rc::new(move |tags: Vec<String>, done: Rc<dyn Fn(Result<(), String>)>| {
+                        let (location, parent) = (location.clone(), parent.clone());
+                        glib::spawn_future_local(async move {
+                            match vfs::set_tags(&location, &tags).await {
+                                Ok(()) => {
+                                    if let Some(window) = parent.upgrade() {
+                                        window.tags_changed(&location, tags);
+                                    }
+                                    done(Ok(()));
+                                }
+                                Err(err) => done(Err(err.to_string())),
+                            }
+                        });
+                    }) as Rc<dyn Fn(Vec<String>, Rc<dyn Fn(Result<(), String>)>)>
+                };
+                show_string_editor(
+                    &window,
+                    location,
+                    current,
+                    available,
+                    StringListEditor {
+                        title: "Edit Tags",
+                        current_label: "Tags on this item",
+                        available_label: "All tags",
+                        search_placeholder: "Search tags",
+                        add_text: |name| format!("Add tag \"{name}\""),
+                        saved_message: "Tags updated",
+                        error_prefix: "Could not update the tags",
+                        save,
+                    },
+                )
             }
             (Err(err), _) | (_, Err(err)) => {
                 window.notify_error(&format!("Could not read the tags of this item: {err}"))
@@ -48,10 +80,32 @@ pub fn present(parent: &Window, location: Location) {
     });
 }
 
-/// The editor itself, over `parent`: the item's current tags as chips that can be taken away, every tag on
-/// offer as a checkable list filtered by the search — its first result highlighted, with an `Add tag "…"` last
+/// What one of these editors calls what it edits, and how saving it is done: the title and labels it shows,
+/// how its `Add … "…"` result reads, what it says when saved, and the saving itself, whose answer is given to
+/// the callback on the main loop.
+pub(crate) struct StringListEditor {
+    pub title: &'static str,
+    pub current_label: &'static str,
+    pub available_label: &'static str,
+    pub search_placeholder: &'static str,
+    pub add_text: fn(&str) -> String,
+    pub saved_message: &'static str,
+    pub error_prefix: &'static str,
+    pub save: Rc<dyn Fn(Vec<String>, Rc<dyn Fn(Result<(), String>)>)>,
+}
+
+/// The editor itself, over `parent`: the item's current ones as chips that can be taken away, every one on
+/// offer as a checkable list filtered by the search — its first result highlighted, with an `Add … "…"` last
 /// result naming none — and Save and Cancel.
-fn show(parent: &Window, location: Location, current: Vec<String>, available: Vec<String>) {
+pub(crate) fn show_string_editor(
+    parent: &Window,
+    location: Location,
+    current: Vec<String>,
+    available: Vec<String>,
+    editor: StringListEditor,
+) {
+    let StringListEditor { title, current_label, available_label, search_placeholder, add_text, saved_message, error_prefix, save: save_fn } =
+        editor;
     let initial: BTreeSet<String> = current.iter().cloned().collect();
     let selected: Rc<RefCell<BTreeSet<String>>> = Rc::new(RefCell::new(initial.clone()));
     // Every tag on offer: what the filesystem offers, and the item's own that it did not offer, sorted by name.
@@ -227,7 +281,7 @@ fn show(parent: &Window, location: Location, current: Vec<String>, available: Ve
             if let Some(name) = name.string().strip_prefix(ADD_PREFIX) {
                 icon.set_visible(true);
                 check.set_visible(false);
-                label.set_label(&format!("Add tag \"{name}\""));
+                label.set_label(&(add_text)(name));
             } else {
                 icon.set_visible(false);
                 check.set_visible(true);
@@ -240,7 +294,7 @@ fn show(parent: &Window, location: Location, current: Vec<String>, available: Ve
     list.set_factory(Some(&factory));
 
     let search_entry = gtk::SearchEntry::new();
-    search_entry.set_placeholder_text(Some("Search tags"));
+    search_entry.set_placeholder_text(Some(search_placeholder));
     search_entry.set_hexpand(true);
     search_entry.connect_search_changed({
         let (query, filter, update_sentinel) = (query.clone(), filter.clone(), update_sentinel.clone());
@@ -289,14 +343,14 @@ fn show(parent: &Window, location: Location, current: Vec<String>, available: Ve
     });
 
     let current_label = gtk::Label::builder()
-        .label("Tags on this item")
+        .label(current_label)
         .xalign(0.0)
         .css_classes(["title-4"])
         .margin_top(12)
         .margin_bottom(6)
         .build();
     let available_label = gtk::Label::builder()
-        .label("All tags")
+        .label(available_label)
         .xalign(0.0)
         .css_classes(["title-4"])
         .margin_top(12)
@@ -315,7 +369,7 @@ fn show(parent: &Window, location: Location, current: Vec<String>, available: Ve
 
     let filename = location.file_name().map_or_else(String::new, |name| name.to_string_lossy().into_owned());
     let header = adw::HeaderBar::new();
-    header.set_title_widget(Some(&adw::WindowTitle::new("Edit Tags", &filename)));
+    header.set_title_widget(Some(&adw::WindowTitle::new(title, &filename)));
     let cancel = gtk::Button::with_label("Cancel");
     header.pack_start(&cancel);
     header.pack_end(&save);
@@ -333,32 +387,31 @@ fn show(parent: &Window, location: Location, current: Vec<String>, available: Ve
         }
     });
     save.connect_clicked({
-        let (dialog, parent, location, selected, save, cancel) =
-            (dialog.clone(), parent.downgrade(), location.clone(), selected.clone(), save.clone(), cancel.clone());
+        let (dialog, parent, selected, save, cancel, save_fn) =
+            (dialog.clone(), parent.downgrade(), selected.clone(), save.clone(), cancel.clone(), save_fn.clone());
         move |_| {
-            let tags: Vec<String> = selected.borrow().iter().cloned().collect();
+            let chosen: Vec<String> = selected.borrow().iter().cloned().collect();
             save.set_sensitive(false);
             cancel.set_sensitive(false);
-            let (dialog, parent, location, save, cancel) =
-                (dialog.clone(), parent.clone(), location.clone(), save.clone(), cancel.clone());
-            glib::spawn_future_local(async move {
-                match vfs::set_tags(&location, &tags).await {
+            let (dialog, parent, save, cancel) = (dialog.clone(), parent.clone(), save.clone(), cancel.clone());
+            let done: Rc<dyn Fn(Result<(), String>)> = Rc::new(move |result| {
+                match result {
                     Ok(()) => {
                         if let Some(window) = parent.upgrade() {
-                            window.notify("Tags updated");
-                            window.tags_changed(&location, tags);
+                            window.notify(saved_message);
                         }
                         dialog.close();
                     }
                     Err(err) => {
                         if let Some(window) = parent.upgrade() {
-                            window.notify_error(&format!("Could not update the tags: {err}"));
+                            window.notify_error(&format!("{error_prefix}: {err}"));
                         }
                         save.set_sensitive(true);
                         cancel.set_sensitive(true);
                     }
                 }
             });
+            save_fn(chosen, done);
         }
     });
     dialog.present(Some(parent));
