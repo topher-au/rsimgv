@@ -759,6 +759,39 @@ fn config_dir(id: &str) -> PathBuf {
     glib::user_config_dir().join("rsimgv").join("plugins").join(id)
 }
 
+/// The directory plugin config lives under.
+fn plugins_config_base() -> PathBuf {
+    glib::user_config_dir().join("rsimgv").join("plugins")
+}
+
+/// Plugin `id`'s config directory under `base`, refusing any id that could name a path outside it.
+/// A valid id is a single path component (see `manifest::valid_id`: no slashes, no `..`), and the
+/// parent check keeps that true even if the id rules ever loosen.
+fn config_dir_under(base: &Path, id: &str) -> Result<PathBuf, String> {
+    if !manifest::valid_id(id) {
+        return Err(format!("invalid plugin id {id:?}"));
+    }
+    let dir = base.join(id);
+    if dir.parent() != Some(base) {
+        return Err(format!("invalid plugin id {id:?}"));
+    }
+    Ok(dir)
+}
+
+/// Refuses unless `dir` (already created) canonicalises to somewhere under `base`: a symlinked plugin
+/// directory must not redirect config writes outside the plugins' config tree.
+fn require_under(base: &Path, dir: &Path) -> Result<(), String> {
+    match (base.canonicalize(), dir.canonicalize()) {
+        (Ok(base), Ok(dir)) if dir.starts_with(&base) => Ok(()),
+        _ => Err(format!("plugin config directory {} escapes {}", dir.display(), base.display())),
+    }
+}
+
+/// Whether discovery found a plugin with this id.
+fn discovered_plugin(id: &str) -> bool {
+    MANAGER.with(|manager| manager.borrow().entries.iter().any(|entry| entry.manifest.id == id))
+}
+
 fn config_json_path(id: &str) -> PathBuf {
     config_dir(id).join("config.json")
 }
@@ -784,6 +817,10 @@ pub fn action_name(id: &str, action: &str) -> String {
 /// The current values of a plugin's settings: its declared defaults, overlaid with its `config.json`. A button
 /// setting has no value, so it is left out.
 pub fn plugin_config(id: &str) -> Value {
+    // An id that could escape the config tree reads nothing at all.
+    if !manifest::valid_id(id) {
+        return Value::Object(serde_json::Map::new());
+    }
     let mut values = serde_json::Map::new();
     for setting in plugin_settings(id) {
         if setting.kind != "button" {
@@ -801,16 +838,28 @@ pub fn plugin_config(id: &str) -> Value {
 }
 
 /// Writes one setting to the plugin's `config.json` and reloads the plugin so it reads the new value.
+/// The id must be a discovered plugin's, stay inside the plugins' config tree, and name one of the
+/// plugin's declared value settings: this is reachable over IPC, so an unchecked id or key would let a
+/// request write JSON to an arbitrary `config.json` path.
 pub fn set_plugin_setting(id: &str, key: &str, value: Value) -> Result<(), String> {
+    let base = plugins_config_base();
+    let directory = config_dir_under(&base, id)?;
+    if !discovered_plugin(id) {
+        return Err(format!("no plugin {id} is installed"));
+    }
+    if !plugin_settings(id).iter().any(|setting| setting.key == key && setting.kind != "button") {
+        return Err(format!("plugin {id} has no setting {key}"));
+    }
     let mut values = match plugin_config(id) {
         Value::Object(values) => values,
         _ => serde_json::Map::new(),
     };
     values.insert(key.to_owned(), value);
-    let directory = config_dir(id);
     std::fs::create_dir_all(&directory).map_err(|err| format!("cannot create {}: {err}", directory.display()))?;
+    require_under(&base, &directory)?;
+    let config_path = directory.join("config.json");
     let text = serde_json::to_vec_pretty(&Value::Object(values)).map_err(|err| err.to_string())?;
-    crate::storage::atomic_file::write(&config_json_path(id), &text).map_err(|err| err.to_string())?;
+    crate::storage::atomic_file::write(&config_path, &text).map_err(|err| err.to_string())?;
     reload(Some(id))
 }
 
@@ -1200,6 +1249,25 @@ fn remove_sources(plugin: &str) {
     });
     for id in sources {
         unsafe { gtk::glib::ffi::g_source_remove(id) };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn plugin_config_directories_stay_under_the_base() {
+        let base = Path::new("/cfg/rsimgv/plugins");
+        assert_eq!(config_dir_under(base, "my-plugin").unwrap(), base.join("my-plugin"));
+        assert_eq!(config_dir_under(base, "my.plugin").unwrap(), base.join("my.plugin"));
+        for id in ["../../tmp/x", "/etc/x", "a/b", "", "..", ".hidden", "UPPER", "a..b", "-lead", "trail-"] {
+            assert!(config_dir_under(base, id).is_err(), "{id}");
+        }
+        // An invalid id reads no config at all, and an undiscovered plugin cannot be set.
+        assert_eq!(plugin_config("../../tmp/x"), Value::Object(serde_json::Map::new()));
+        assert!(set_plugin_setting("../../tmp/x", "k", json!(1)).is_err());
+        assert!(set_plugin_setting("never.discovered", "k", json!(1)).is_err());
     }
 }
 
