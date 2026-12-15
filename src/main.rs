@@ -354,6 +354,12 @@ fn serve_ipc(app: &adw::Application, calls: mpsc::Receiver<ipc::Call>) {
     glib::timeout_add_local(Duration::from_millis(20), move || {
         let Some(app) = weak.upgrade() else { return glib::ControlFlow::Break };
         while let Ok(call) = calls.try_recv() {
+            if call.is_cancelled() {
+                // The transport timed out and already told its caller so; running the call now would land
+                // its side effects unpredictably late.
+                eprintln!("rsimgv: dropping IPC call {} that timed out before it could run", call.method);
+                continue;
+            }
             let answer = match app.active_window().and_downcast::<ui::Window>() {
                 Some(window) => remote::handle(&window, &call.method, &call.params),
                 None => Err(ipc::Error::new("no_window", "no window is open")),
