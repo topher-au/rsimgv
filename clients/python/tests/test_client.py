@@ -167,6 +167,19 @@ def fake_answer(request: dict) -> dict:
 class _LineHandler(socketserver.StreamRequestHandler):
     def handle(self):
         for line in self.rfile:
+            # A token transport's first line presents its token; it is not a request.
+            if line.strip() and not line.startswith(b"Authorization:"):
+                self.wfile.write(json.dumps(fake_answer(json.loads(line))).encode() + b"\n")
+
+
+class _RecordingLineHandler(socketserver.StreamRequestHandler):
+    """Records the first line a client sends, then answers requests like ``_LineHandler``."""
+
+    first_lines: list[bytes] = []
+
+    def handle(self):
+        type(self).first_lines.append(self.rfile.readline())
+        for line in self.rfile:
             if line.strip():
                 self.wfile.write(json.dumps(fake_answer(json.loads(line))).encode() + b"\n")
 
@@ -361,6 +374,33 @@ class TransportTests(unittest.TestCase):
         try:
             self._check_all(Client(HttpTransport(server.server_address[1], timeout=5)))
             self.assertIsInstance(Client(TcpTransport(1)).__dict__["_transport"], TcpTransport)
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_tcp_transport_presents_its_token_first(self):
+        server = _serve(socketserver.ThreadingTCPServer(("127.0.0.1", 0), _RecordingLineHandler))
+        try:
+            self.assertEqual(Client.from_tcp(server.server_address[1], timeout=5, token="sekrit").list_actions(),
+                             ["win.toggle-sidebar", "view.close"])
+            self.assertEqual(_RecordingLineHandler.first_lines[-1], b"Authorization: Bearer sekrit\n")
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_http_transport_sends_its_token_as_a_header(self):
+        presented = {}
+
+        class RecordingHttpHandler(_HttpHandler):
+            def do_POST(self):
+                presented["authorization"] = self.headers.get("Authorization")
+                super().do_POST()
+
+        server = _serve(ThreadingHTTPServer(("127.0.0.1", 0), RecordingHttpHandler))
+        try:
+            self.assertEqual(Client.from_http(server.server_address[1], timeout=5, token="sekrit").list_actions(),
+                             ["win.toggle-sidebar", "view.close"])
+            self.assertEqual(presented["authorization"], "Bearer sekrit")
         finally:
             server.shutdown()
             server.server_close()

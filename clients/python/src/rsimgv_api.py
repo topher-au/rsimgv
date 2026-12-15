@@ -16,6 +16,11 @@
     client.action.video.seek(-30)          # an action that takes a value
     client.screenshot().save("frame.png")  # what the viewer shows
 
+The TCP and HTTP transports require rsimgv's IPC token. A transport finds it in the ``RSIMGV_IPC_TOKEN``
+environment variable, or in the ``ipc-token`` file in rsimgv's config directory (generated the first time
+a TCP or HTTP transport is enabled); pass ``token=`` to a transport to use a specific one, or
+``token=""`` for none. The Unix socket needs no token.
+
 The application settings, the metadata of files, and the state kept for each file are available too:
 
     client.settings["browse.item-size"] = 160
@@ -129,6 +134,14 @@ class NoSuchSetting(IpcError):
     """The application has no setting with that name."""
 
 
+class ForbiddenSetting(IpcError):
+    """The setting cannot be changed over IPC (the ``remote.*`` transport settings); use Preferences."""
+
+
+class Unauthorized(IpcError):
+    """The IPC token presented was missing or wrong, so rsimgv refused the request."""
+
+
 class NoMedia(IpcError):
     """The viewer is not showing a picture or a video frame to capture."""
 
@@ -141,7 +154,28 @@ _ERRORS: dict[str, type[IpcError]] = {
     "not_a_folder": NotAFolder,
     "no_such_setting": NoSuchSetting,
     "no_media": NoMedia,
+    "forbidden_setting": ForbiddenSetting,
+    "unauthorized": Unauthorized,
 }
+
+
+def default_token() -> str | None:
+    """The IPC token rsimgv's TCP and HTTP transports require: ``RSIMGV_IPC_TOKEN`` when set, else the
+    ``ipc-token`` file in rsimgv's config directory, else None (no token found)."""
+    token = os.environ.get("RSIMGV_IPC_TOKEN", "").strip()
+    if token:
+        return token
+    config = os.environ.get("XDG_CONFIG_HOME") or str(Path.home() / ".config")
+    try:
+        token = (Path(config) / "rsimgv" / "ipc-token").read_text().strip()
+    except OSError:
+        return None
+    return token or None
+
+
+def _resolve_token(token: str | None) -> str | None:
+    """A transport's token argument: None finds the default, "" asks for none, anything else is used as is."""
+    return default_token() if token is None else (token or None)
 
 
 def default_socket_path() -> Path:
@@ -188,7 +222,9 @@ class _SocketTransport:
             sock = self._connect()
             with sock:
                 sock.settimeout(self.timeout)
-                sock.sendall(json.dumps(request).encode() + b"\n")
+                # A token transport (TCP) presents its token as the connection's first line.
+                prefix = f"Authorization: Bearer {self.token}\n".encode() if getattr(self, "token", None) else b""
+                sock.sendall(prefix + json.dumps(request).encode() + b"\n")
                 line = _read_line(sock)
         except OSError as error:
             raise ConnectionFailed(f"could not reach rsimgv: {error}") from error
@@ -215,29 +251,36 @@ class UnixTransport(_SocketTransport):
 
 
 class TcpTransport(_SocketTransport):
-    """Talks to rsimgv over a localhost TCP port."""
+    """Talks to rsimgv over a localhost TCP port, presenting the IPC token (found by default, see
+    :func:`default_token`) as the connection's first line."""
 
-    def __init__(self, port: int, host: str = DEFAULT_TCP_HOST, timeout: float = 10.0) -> None:
+    def __init__(self, port: int, host: str = DEFAULT_TCP_HOST, timeout: float = 10.0, token: str | None = None) -> None:
         super().__init__(timeout)
         self.address = (host, port)
+        self.token = _resolve_token(token)
 
     def _connect(self) -> socket.socket:
         return socket.create_connection(self.address, timeout=self.timeout)
 
 
 class HttpTransport:
-    """Talks to rsimgv over HTTP, posting each request as JSON to ``/ipc``."""
+    """Talks to rsimgv over HTTP, posting each request as JSON to ``/ipc`` with the IPC token
+    (found by default, see :func:`default_token`) as an ``Authorization: Bearer`` header."""
 
-    def __init__(self, port: int, host: str = DEFAULT_TCP_HOST, timeout: float = 10.0) -> None:
+    def __init__(self, port: int, host: str = DEFAULT_TCP_HOST, timeout: float = 10.0, token: str | None = None) -> None:
         self.url = f"http://{host}:{port}/ipc"
         self.timeout = timeout
+        self.token = _resolve_token(token)
 
     def exchange(self, request: dict) -> dict:
+        headers = {"Content-Type": "application/json"}
+        if self.token:
+            headers["Authorization"] = f"Bearer {self.token}"
         http_request = urllib.request.Request(
             self.url,
             data=json.dumps(request).encode(),
             method="POST",
-            headers={"Content-Type": "application/json"},
+            headers=headers,
         )
         try:
             with urllib.request.urlopen(http_request, timeout=self.timeout) as response:
@@ -922,14 +965,14 @@ class Client:
         return cls(UnixTransport(path, timeout))
 
     @classmethod
-    def from_tcp(cls, port: int, host: str = DEFAULT_TCP_HOST, timeout: float = 10.0) -> "Client":
-        """A client on rsimgv's localhost TCP port."""
-        return cls(TcpTransport(port, host, timeout))
+    def from_tcp(cls, port: int, host: str = DEFAULT_TCP_HOST, timeout: float = 10.0, token: str | None = None) -> "Client":
+        """A client on rsimgv's localhost TCP port. ``token`` overrides the IPC token found by default."""
+        return cls(TcpTransport(port, host, timeout, token))
 
     @classmethod
-    def from_http(cls, port: int, host: str = DEFAULT_TCP_HOST, timeout: float = 10.0) -> "Client":
-        """A client on rsimgv's localhost HTTP port."""
-        return cls(HttpTransport(port, host, timeout))
+    def from_http(cls, port: int, host: str = DEFAULT_TCP_HOST, timeout: float = 10.0, token: str | None = None) -> "Client":
+        """A client on rsimgv's localhost HTTP port. ``token`` overrides the IPC token found by default."""
+        return cls(HttpTransport(port, host, timeout, token))
 
     def call(self, method: str, **params: Any) -> dict:
         """Sends one request and returns its result. Raises ``IpcError`` (or a subclass) for an error answer."""
@@ -1049,6 +1092,7 @@ __all__ = [
     "FileMetadata",
     "FileState",
     "FilesNamespace",
+    "ForbiddenSetting",
     "HttpTransport",
     "IpcError",
     "MediaInfo",
@@ -1070,7 +1114,9 @@ __all__ = [
     "TabsNamespace",
     "TcpTransport",
     "Transport",
+    "Unauthorized",
     "UnixTransport",
     "UnknownAction",
     "default_socket_path",
+    "default_token",
 ]

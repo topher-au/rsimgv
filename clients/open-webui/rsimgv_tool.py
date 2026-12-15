@@ -1,7 +1,7 @@
 """
 title: rsimgv
 author: Topher Sheridan
-version: 0.2.0
+version: 0.2.1
 license: GPL-3.0-or-later
 description: Drive a running rsimgv over its HTTP IPC: browse folders and files, open and play media, manage tabs, bookmarks, favourites, messages, file state and the playlist, read and change application and plugin settings, fetch thumbnails and metadata, and describe pictures and video frames with a captioning model.
 requirements: aiohttp, pillow
@@ -40,6 +40,22 @@ BLOCKED_ACTIONS = {"app.quit"}
 
 # Each fit mode is the image.fit action's target; cycle steps through them.
 FIT_MODES = ("cycle", "window", "width", "height", "fill", "original")
+
+
+def _ipc_token(valve: str) -> str | None:
+    """The token for rsimgv's HTTP IPC: the valve when set, else ``RSIMGV_IPC_TOKEN``, else the
+    ``ipc-token`` file in rsimgv's config directory, else None."""
+    if valve.strip():
+        return valve.strip()
+    token = os.environ.get("RSIMGV_IPC_TOKEN", "").strip()
+    if token:
+        return token
+    config = os.environ.get("XDG_CONFIG_HOME") or str(Path.home() / ".config")
+    try:
+        token = (Path(config) / "rsimgv" / "ipc-token").read_text().strip()
+    except OSError:
+        return None
+    return token or None
 
 
 class RsimgvError(Exception):
@@ -113,6 +129,11 @@ class Tools:
             default="http://127.0.0.1:9780/ipc",
             description="The URL of rsimgv's HTTP IPC, from its HTTP port (9780 by default) and /ipc.",
         )
+        ipc_token: str = Field(
+            default="",
+            description="The token rsimgv's HTTP IPC requires, sent as a bearer token. Leave empty to find it in "
+            "RSIMGV_IPC_TOKEN or the ipc-token file in rsimgv's config directory.",
+        )
         timeout_seconds: float = Field(default=10.0, description="How long to wait for rsimgv to answer one request.")
         plugin_timeout_seconds: float = Field(
             default=150.0,
@@ -151,9 +172,10 @@ class Tools:
         request = {"id": next(self._ids), "method": method, "params": params}
         seconds = self.valves.timeout_seconds if timeout is None else timeout
         timeout = aiohttp.ClientTimeout(total=seconds)
+        headers = {"Authorization": f"Bearer {token}"} if (token := _ipc_token(self.valves.ipc_token)) else {}
         try:
             async with aiohttp.ClientSession(timeout=timeout) as session:
-                async with session.post(self.valves.base_url, json=request) as response:
+                async with session.post(self.valves.base_url, json=request, headers=headers) as response:
                     body = await response.text()
                     if response.status != 200:
                         raise RsimgvError("http_error", f"rsimgv answered HTTP {response.status}: {body.strip()}")

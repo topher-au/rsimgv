@@ -179,7 +179,9 @@ API and the IPC behaviour.
 
 The remote control interface is off by default. Enable a Unix socket, TCP or HTTP transport under
 **General → Remote control**; the [remote control reference](https://topher-au.github.io/rsimgv/docs/remote-control.html)
-lists every method.
+lists every method. The TCP and HTTP transports require an IPC token, generated at
+`~/.config/rsimgv/ipc-token` (mode 0600) the first time one is enabled, or taken from the
+`RSIMGV_IPC_TOKEN` environment variable; the Unix socket needs none.
 
 ## Development
 

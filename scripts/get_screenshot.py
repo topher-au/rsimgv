@@ -11,12 +11,28 @@ screenshot.png unless -o is given.
 import argparse
 import base64
 import json
+import os
 import sys
 import urllib.error
 import urllib.request
+from pathlib import Path
 
 DEFAULT_URL = "http://127.0.0.1:9780/ipc"
 TIMEOUT = 30
+
+
+def ipc_token() -> str | None:
+    """The token rsimgv's HTTP transport requires: ``RSIMGV_IPC_TOKEN``, else the generated
+    ``ipc-token`` file in rsimgv's config directory, else None."""
+    token = os.environ.get("RSIMGV_IPC_TOKEN", "").strip()
+    if token:
+        return token
+    config = os.environ.get("XDG_CONFIG_HOME") or str(Path.home() / ".config")
+    try:
+        token = (Path(config) / "rsimgv" / "ipc-token").read_text().strip()
+    except OSError:
+        return None
+    return token or None
 
 
 class IpcError(Exception):
@@ -26,10 +42,13 @@ class IpcError(Exception):
 def call(url: str, method: str) -> dict:
     """Calls one IPC method and returns its result, raising IpcError if rsimgv refuses it."""
     request_body = json.dumps({"id": 1, "method": method, "params": {}}).encode()
+    headers = {"Content-Type": "application/json"}
+    if token := ipc_token():
+        headers["Authorization"] = f"Bearer {token}"
     request = urllib.request.Request(
         url,
         data=request_body,
-        headers={"Content-Type": "application/json"},
+        headers=headers,
         method="POST",
     )
     try:
