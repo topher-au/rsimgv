@@ -13,10 +13,12 @@ out=$(realpath -m "${1:-dist}")
 mkdir -p "$out"
 
 # The compiler versions come from the files cargo itself reads, so the image and the build cannot disagree. The SVP
-# plugins' submodule pins a toolchain of its own.
+# plugins' submodule pins a toolchain of its own. The main one is imported from the official Rust image (see the
+# Containerfile); the rest are installed into it.
 toolchains=$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml third_party/open-svpflow/rust-toolchain.toml | sort -u | tr '\n' ' ')
+rust_version=$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)
 image=rsimgv-appimage-builder
-"$engine" build --build-arg "RUST_TOOLCHAINS=$toolchains" -t "$image" -f packaging/appimage/Containerfile packaging/appimage
+"$engine" build --build-arg "RUST_VERSION=$rust_version" --build-arg "RUST_TOOLCHAINS=$toolchains" -t "$image" -f packaging/appimage/Containerfile packaging/appimage
 
 # The build runs as the calling user, so that what it leaves in the source tree belongs to them, not to root. The
 # source is mounted read-write, as the build directory lives in it, and the output directory is mounted apart so that
