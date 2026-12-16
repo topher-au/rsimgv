@@ -67,6 +67,12 @@ lib=$work/AppDir/usr/lib
 mkdir -p "$lib"
 cp -a "$python/lib/python$py_minor" "$python/lib/libpython$py_minor.so.1.0" "$lib/"
 ln -sf "libpython$py_minor.so.1.0" "$lib/libpython$py_minor.so"
+# The interpreter binary goes in as well. PyO3 finds the interpreter to embed by looking up python3 on
+# PATH; without a bundled one it finds the host's, and CPython then fails to locate its standard library
+# (it falls back to the build-time prefix compiled into libpython, which does not exist on the host) and
+# dies importing encodings. The binary's $ORIGIN/../lib rpath (see build-python.sh) finds the copy above.
+install -m755 "$python/bin/python3.$py_minor" "$work/AppDir/usr/bin/"
+ln -sf "python3.$py_minor" "$work/AppDir/usr/bin/python3"
 (
   cd "$lib/python$py_minor"
   rm -rf test idlelib tkinter turtledemo ensurepip config-* lib-dynload/_tkinter* \
@@ -147,6 +153,9 @@ sed -i '/^export GTK_THEME=/d; /^export GDK_BACKEND=/d' "$work/AppDir/apprun-hoo
 # libpython may not be the bundled interpreter's.
 cat > "$work/AppDir/apprun-hooks/rsimgv-python.sh" <<'HOOK'
 unset PYTHONHOME PYTHONPATH PYTHONSTARTUP PYTHONUSERBASE PYTHONSAFEPATH PYTHONUSERSITE VSSCRIPT_PATH
+# The bundled python3 must be the one PyO3 finds on PATH (see the copy into usr/bin above), so it comes
+# before the host's own PATH entries; usr/bin otherwise holds only rsimgv and this python3.
+export PATH="$this_dir/usr/bin:$PATH"
 HOOK
 
 # The GTK plugin copies the build machine's schemas into the bundle, replacing ours with any older copy installed
