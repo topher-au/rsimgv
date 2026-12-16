@@ -1,8 +1,8 @@
 #!/bin/bash
-# Builds rsimgv-VERSION-x86_64.AppImage. Run it on Debian 13, as build-in-container.sh and the release workflow do;
-# install-deps.sh lists what it needs. rsimgv needs GTK 4.14 and libadwaita 1.6, which Debian 13 exceeds.
+# Builds rsimgv-VERSION-x86_64.AppImage. Run it on Debian 14, as build-in-container.sh and the release workflow do;
+# install-deps.sh lists what it needs. rsimgv needs GTK 4.14 and libadwaita 1.6, which Debian 14 exceeds.
 # The AppImage bundles GTK, libadwaita, mpv, OpenCV and VapourSynth, but not glibc, so it runs only on systems whose
-# glibc is at least as new as the build environment's: 2.41 on Debian 13. Python plugins run on a CPython that is
+# glibc is at least as new as the build environment's: 2.43 on Debian 14. Python plugins run on a CPython that is
 # built here (see build-python.sh) and bundled with PyGObject and the GObject typelibs, so the AppImage needs no
 # Python on the host. VapourSynth is built against that interpreter (see build-vapoursynth.sh), because mpv
 # dlopens the host's libvsscript otherwise, and the host's libpython may be a different minor version.

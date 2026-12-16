@@ -1,9 +1,9 @@
 #!/bin/bash
-# Builds the AppImage in a Debian 13 container, so that the build does not depend on the host's distribution.
+# Builds the AppImage in a Debian 14 container, so that the build does not depend on the host's distribution.
 #
 #   packaging/appimage/build-in-container.sh [OUTPUT_DIR]     default: dist
 #
-# Needs podman (or docker, with CONTAINER_ENGINE=docker). The build directory is build-appimage-trixie, kept between
+# Needs podman (or docker, with CONTAINER_ENGINE=docker). The build directory is build-appimage-forky, kept between
 # runs like build-appimage is.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
@@ -23,7 +23,7 @@ image=rsimgv-appimage-builder
 # The build runs as the calling user, so that what it leaves in the source tree belongs to them, not to root. The
 # source is mounted read-write, as the build directory lives in it, and the output directory is mounted apart so that
 # it may be anywhere. The downloaded crates are kept in the build directory.
-work=build-appimage-trixie
+work=build-appimage-forky
 mkdir -p "$root/$work/cargo-home"
 "$engine" run --rm --user "$(id -u):$(id -g)" \
   -v "$root:/src" -v "$out:/out" \

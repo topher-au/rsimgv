@@ -1,9 +1,10 @@
 #!/bin/bash
-# Installs what build.sh needs on Debian 13 (trixie), the AppImage's build environment. The Containerfile and the
+# Installs what build.sh needs on Debian 14 (forky), the AppImage's build environment. The Containerfile and the
 # release workflow both run it, so the list is kept in one place.
 #
-# The AppImage runs only on systems whose glibc is as new as the build environment's, which is 2.41 here.
-# Debian 13 ships GTK 4.18, libadwaita 1.7 and libmpv 0.40, above the 4.14 and 1.6 that rsimgv needs.
+# The AppImage runs only on systems whose glibc is as new as the build environment's, which is 2.43 here.
+# Debian 14 ships GTK 4.24, libadwaita 1.10 and libmpv 0.42, above the 4.14 and 1.6 that rsimgv needs.
+# (Debian 13's GTK 4.18 cannot be used: see the Containerfile.)
 set -euo pipefail
 export DEBIAN_FRONTEND=noninteractive
 

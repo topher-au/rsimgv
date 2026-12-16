@@ -8,7 +8,7 @@
 # when the pinned versions change.
 #
 # CPython 3.13 does not support OpenSSL 4, so where a distribution ships it beside OpenSSL 3 (Arch's openssl-3
-# package), the interpreter is built against that one. Debian 13 has OpenSSL 3.5 alone.
+# package), the interpreter is built against that one. Debian has OpenSSL 3 alone.
 # Needs what install-deps.sh installs: a compiler, curl, and the development files of OpenSSL, libffi, zlib, bzip2, xz,
 # sqlite, expat, cairo and GObject introspection.
 set -euo pipefail
