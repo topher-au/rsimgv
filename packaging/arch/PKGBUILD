@@ -14,12 +14,16 @@ arch=('x86_64')
 license=('GPL-3.0-or-later')
 # The C code in build.rs is linked by GNU ld, which cannot read LTO objects from -flto.
 options=('!lto')
+# python and python-gobject are needed at build time too: meson looks for python3-embed and pygobject-3.0
+# to enable the Python plugins, and makepkg -s installs the depends before building.
 depends=(
   'gtk4>=4.14'
   'libadwaita>=1.6'
   'mpv'
   'opencv'
   'glib2'
+  'python'
+  'python-gobject'
 )
 makedepends=(
   'cargo'
