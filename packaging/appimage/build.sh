@@ -26,8 +26,8 @@ mkdir -p "$work/tools" "$out"
 # only needed afterwards. The wait further down fails the build if the download did.
 (
   cd "$work/tools"
-  wget -nc -q https://github.com/linuxdeploy/linuxdeploy/releases/download/1-alpha-20250213-2/linuxdeploy-x86_64.AppImage &&
-    wget -nc -q https://raw.githubusercontent.com/linuxdeploy/linuxdeploy-plugin-gtk/master/linuxdeploy-plugin-gtk.sh &&
+  { [ -f linuxdeploy-x86_64.AppImage ] || curl -fsSL -o linuxdeploy-x86_64.AppImage https://github.com/linuxdeploy/linuxdeploy/releases/download/1-alpha-20250213-2/linuxdeploy-x86_64.AppImage; } &&
+    { [ -f linuxdeploy-plugin-gtk.sh ] || curl -fsSL -o linuxdeploy-plugin-gtk.sh https://raw.githubusercontent.com/linuxdeploy/linuxdeploy-plugin-gtk/master/linuxdeploy-plugin-gtk.sh; } &&
     chmod +x linuxdeploy-x86_64.AppImage linuxdeploy-plugin-gtk.sh
 ) &
 tools_pid=$!
