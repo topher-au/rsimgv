@@ -3,9 +3,9 @@
 # (topherau/rsimgv-appimage-builder) and the release workflow pulls it from there.
 #
 # The Rust toolchain is imported from the official Rust image on the same Debian release instead of being
-# downloaded with rustup here: its layers pull already-compressed from the registry (and cache in the
-# release workflow), where a rustup install downloads and unpacks the same toolchain again on every
-# cold build. RUST_VERSION tracks rust-toolchain.toml; build-in-container.sh and the workflow pass it.
+# downloaded with rustup here: its layers pull already-compressed from the registry, where a rustup
+# install downloads and unpacks the same toolchain again on every cold build. RUST_VERSION tracks
+# rust-toolchain.toml; build-in-container.sh and the workflows pass it.
 ARG RUST_VERSION=1.99.1
 FROM docker.io/library/rust:${RUST_VERSION}-trixie AS rust
 FROM docker.io/library/debian:trixie
