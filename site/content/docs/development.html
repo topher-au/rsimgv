@@ -16,7 +16,7 @@ desc: Source layout, building, testing and the technology behind rsimgv.
 <tr><td>Meson</td><td>The build, which runs Cargo, compiles the stylesheets with <code>sassc</code>, builds the GResource bundle and installs everything.</td></tr>
 <tr><td>GSettings with a custom backend</td><td>Settings, stored as YAML. The backend is a GObject subclass in C (<code>native/backend.c</code>) because the Rust bindings do not expose what is needed to subclass <code>GSettingsBackend</code>.</td></tr>
 <tr><td>libmpv</td><td>Video playback, rendered in software or with OpenGL into memory for GTK to show.</td></tr>
-<tr><td>OpenCV</td><td>Bicubic resampling and sharpening of pictures.</td></tr>
+<tr><td>Built-in resampling</td><td>Bicubic resampling and sharpening of pictures (<code>src/media/resample.rs</code>).</td></tr>
 <tr><td><code>rusqlite</code></td><td>The metadata index and viewing history in one SQLite database.</td></tr>
 <tr><td><code>xxhash-rust</code></td><td>Content hashes that identify a file for its settings and history, and names for the caches.</td></tr>
 <tr><td><code>serde_yaml_ng</code>, <code>serde_json</code></td><td>The YAML files and the JSON interface.</td></tr>

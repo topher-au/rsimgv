@@ -107,7 +107,7 @@ Build-time requirements:
 - A C compiler and `pkg-config`
 - Meson 1.2 or newer, and Ninja
 - GTK 4.14 or newer (`gtk4`) and libadwaita 1.6 or newer (`libadwaita-1`)
-- libmpv (`mpv`) and OpenCV 4.5 or newer (`opencv`), with Clang (`clang`) for the OpenCV bindings
+- libmpv (`mpv`)
 - `sassc`, to compile the stylesheets
 - `glib-compile-resources` and `glib-compile-schemas` (part of GLib)
 - Optional: `python3-embed` and `pygobject-3.0` for plugins. Configure with `-Dpython=auto` (the default),

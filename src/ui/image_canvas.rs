@@ -43,7 +43,7 @@ pub enum Fit {
 }
 
 /// How the picture is resampled when it is drawn at another size than its own. Nearest and bilinear are GTK's own
-/// filters; the others are made by OpenCV, from the part of the picture in view.
+/// filters; the others are resampled, from the part of the picture in view.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum Scaling {
     Nearest,
@@ -66,7 +66,7 @@ impl Scaling {
         }
     }
 
-    /// How OpenCV resamples, for the scalings it does.
+    /// The resampling quality for the scalings beyond GTK's own filters.
     fn quality(self) -> Option<Quality> {
         match self {
             Self::Nearest | Self::Linear => None,
@@ -242,7 +242,7 @@ mod imp {
         /// The latest resampled copy, and whether one is being made.
         pub(super) resampled: RefCell<Option<Resampled>>,
         pub(super) resampling: Cell<bool>,
-        /// Set once OpenCV fails, after which pictures are drawn with GTK's own filters.
+        /// Set once resampling fails, after which pictures are drawn with GTK's own filters.
         pub(super) resample_failed: Cell<bool>,
         /// Whether the picture is being dragged, when it is drawn as it is rather than resampled.
         pub(super) dragging: Cell<bool>,
@@ -842,7 +842,7 @@ impl ImageCanvas {
         }
     }
 
-    /// The copy of the picture that OpenCV resamples for `view`: the part of the picture in view, at the size it is
+    /// The copy of the picture that resampling makes for `view`: the part of the picture in view, at the size it is
     /// drawn in device pixels. `None` where the scaling is one of GTK's own, or nothing of the picture is in view.
     fn resample_request(&self, view: View) -> Option<Request> {
         let imp = self.imp();
@@ -872,7 +872,7 @@ impl ImageCanvas {
         })
     }
 
-    /// Draws the picture resampled by OpenCV, where the scaling asks for it and a copy for the view is ready. Once the
+    /// Draws the resampled picture, where the scaling asks for it and a copy for the view is ready. Once the
     /// view has settled and no drag is under way, a copy that is not ready is started, and the picture is drawn as GTK
     /// scales it until then. Returns whether the picture was drawn.
     fn draw_resampled(&self, snapshot: &gtk::Snapshot, view: View, settled: bool) -> bool {
@@ -901,7 +901,7 @@ impl ImageCanvas {
     }
 
     /// Resamples the part of the picture `request` asks for on a worker thread, then draws again with the result. If
-    /// OpenCV fails, the picture is drawn with GTK's own filters from then on. Reading the picture's pixels back
+    /// Resampling fails, the picture is drawn with GTK's own filters from then on. Reading the picture's pixels back
     /// from its texture — the first time they are wanted — happens on that worker too, not here: the download is
     /// the slow part, and doing it while drawing would hold up the frame. The download is kept for the next
     /// request, unless a new picture has been set while it ran (the serial then no longer matches).
@@ -929,7 +929,7 @@ impl ImageCanvas {
                     Source::Downloaded(source) => source,
                     Source::Texture(texture) => Arc::new(texture_picture(&texture)),
                 };
-                let area = opencv::core::Rect::new(left, top, width, height);
+                let area = resample::Rect::new(left, top, width, height);
                 let made = resample::resample(&source, area, out_width, out_height, request.quality);
                 (source, made)
             })
@@ -1107,7 +1107,7 @@ pub(crate) mod tests {
         }
     }
 
-    /// The scalings OpenCV makes are resampled from the part of the picture in view, at the size it is drawn.
+    /// The resampled scalings are made from the part of the picture in view, at the size it is drawn.
     fn resampling_scenarios() {
         let canvas = canvas();
         canvas.set_smooth_scrolling(false);

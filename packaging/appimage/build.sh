@@ -1,7 +1,7 @@
 #!/bin/bash
 # Builds rsimgv-VERSION-x86_64.AppImage. Run it on Debian 14, as build-in-container.sh and the release workflow do;
 # install-deps.sh lists what it needs. rsimgv needs GTK 4.14 and libadwaita 1.6, which Debian 14 exceeds.
-# The AppImage bundles GTK, libadwaita, mpv, OpenCV and VapourSynth, but not glibc, so it runs only on systems whose
+# The AppImage bundles GTK, libadwaita, mpv and VapourSynth, but not glibc, so it runs only on systems whose
 # glibc is at least as new as the build environment's: 2.43 on Debian 14. Python plugins run on a CPython that is
 # built here (see build-python.sh) and bundled with PyGObject and the GObject typelibs, so the AppImage needs no
 # Python on the host. VapourSynth is built against that interpreter (see build-vapoursynth.sh), because mpv
@@ -18,7 +18,7 @@ out=$(realpath -m "${1:-dist}")
 version=$("$root/scripts/version.sh")
 work=${RSIMGV_APPIMAGE_WORK:-$root/build-appimage}
 # The build directory and the downloaded tools are kept between runs, so that only what changed is rebuilt: the
-# Rust build alone, with the OpenCV bindings, takes minutes from scratch. Only the bundle is made afresh.
+# Rust build alone takes minutes from scratch. Only the bundle is made afresh.
 rm -rf "$work/AppDir" "$work/tools/squashfs-root"
 mkdir -p "$work/tools" "$out"
 

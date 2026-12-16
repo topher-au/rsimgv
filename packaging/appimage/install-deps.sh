@@ -12,7 +12,7 @@ apt-get update
 apt-get install -y --no-install-recommends \
   build-essential ca-certificates clang curl desktop-file-utils file git libclang-dev libxml2-utils meson ninja-build \
   patchelf pkg-config sassc squashfs-tools wget xz-utils \
-  libadwaita-1-dev libglib2.0-dev libgtk-4-dev libmpv-dev libopencv-dev librsvg2-common \
+  libadwaita-1-dev libglib2.0-dev libgtk-4-dev libmpv-dev librsvg2-common \
   libbz2-dev libcairo2-dev libexpat1-dev libffi-dev libgirepository-2.0-dev liblzma-dev libsqlite3-dev libssl-dev \
   libzimg-dev zlib1g-dev \
   gir1.2-adw-1 gir1.2-freedesktop gir1.2-gdkpixbuf-2.0 gir1.2-glib-2.0 gir1.2-graphene-1.0 gir1.2-gtk-4.0 \
