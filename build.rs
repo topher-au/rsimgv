@@ -1,10 +1,9 @@
 //! Compiles the GSettings backend's GObject subclass (native/backend.c) into the crate.
 //!
-//! The crate also embeds the GResource bundle and the SVP plugins. The Meson build produces the
-//! bundle and passes its location through `RSIMGV_GRESOURCE`; a plain Cargo build has no Meson,
-//! so when that variable is absent the bundle is generated into `OUT_DIR` here. The SVP plugins
-//! are Cargo build dependencies (see `generate_svp_plugins`), built by Cargo itself and copied
-//! into `OUT_DIR` here, so their location is passed with `cargo:rustc-env` in every build.
+//! The crate also embeds the GResource bundle and the SVP plugins. The Meson build produces
+//! those and passes their locations through `RSIMGV_GRESOURCE` / `RSIMGV_SVP_PLUGINS`; a plain
+//! Cargo build has no Meson, so when either variable is absent the missing artifact is generated
+//! into `OUT_DIR` here and its path is passed to the crate with `cargo:rustc-env`.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -123,14 +122,13 @@ fn run_command(command: &mut Command, description: &str) {
 
 /// Generates whichever embedded artifact the Meson environment has not already provided.
 ///
-/// The GResource bundle is handled on its own: the Meson and `dev.sh` flows set
-/// `RSIMGV_GRESOURCE` and are left untouched, while a plain `cargo build` does not and gets the
-/// bundle from `OUT_DIR`. `rerun-if-env-changed` is emitted unconditionally so that switching
-/// between the two flows reruns this script instead of reusing the other flow's
-/// `cargo:rustc-env` lines. The SVP plugins are generated in every build (see
-/// `generate_svp_plugins`).
+/// Each variable is handled on its own: the Meson and `dev.sh` flows set both and are left
+/// untouched, while a plain `cargo build` sets neither and gets both from `OUT_DIR`.
+/// `rerun-if-env-changed` is emitted unconditionally so that switching between the two flows
+/// reruns this script instead of reusing the other flow's `cargo:rustc-env` lines.
 fn ensure_embedded_assets() {
     println!("cargo:rerun-if-env-changed=RSIMGV_GRESOURCE");
+    println!("cargo:rerun-if-env-changed=RSIMGV_SVP_PLUGINS");
 
     let manifest_dir = build_script_path("CARGO_MANIFEST_DIR");
     let out_dir = build_script_path("OUT_DIR");
@@ -138,7 +136,9 @@ fn ensure_embedded_assets() {
     if !env_is_set("RSIMGV_GRESOURCE") {
         generate_gresource(&manifest_dir, &out_dir);
     }
-    generate_svp_plugins(&out_dir);
+    if !env_is_set("RSIMGV_SVP_PLUGINS") {
+        generate_svp_plugins(&manifest_dir, &out_dir);
+    }
 }
 
 /// Replicates Meson's `gnome.compile_resources(..., gresource_bundle: true)` step for a plain
@@ -190,86 +190,68 @@ fn generate_gresource(manifest_dir: &Path, out_dir: &Path) {
     println!("cargo:rustc-env=RSIMGV_GRESOURCE={}", bundle.display());
 }
 
-/// Copies open-svpflow's VapourSynth plugin libraries beside each other in `OUT_DIR`, for
-/// `include_bytes!` to embed, and passes that directory to the crate with `cargo:rustc-env`.
-///
-/// svpflow1 and svpflow2 are build dependencies of this crate (see Cargo.toml), so Cargo has
-/// already built their cdylibs before this script runs — in check builds as in full ones,
-/// since a build script's dependencies are built either way. They sit in a profile directory's
-/// `deps/` (see `built_svp_plugins`), and are copied from there. Were one missing, the build
-/// would fail here rather than embed nothing, and building again would find it.
-fn generate_svp_plugins(out_dir: &Path) {
+/// Replicates the Meson `svpflow` custom target for a plain Cargo build: build open-svpflow's
+/// VapourSynth plugins from `third_party/open-svpflow` and copy the libraries beside each other
+/// in `OUT_DIR`, for `include_bytes!` to embed. The inner Cargo build runs with a target directory
+/// under `OUT_DIR`, separate from the outer build's, so the two Cargo processes cannot contend for
+/// the lock on the outer target directory; clearing `CARGO_ENCODED_RUSTFLAGS` keeps the outer
+/// build's encoded flags out of this one, leaving the SSSE3 flag appended below in control.
+fn generate_svp_plugins(manifest_dir: &Path, out_dir: &Path) {
+    let source = manifest_dir.join("third_party/open-svpflow");
+    let source_manifest = source.join("Cargo.toml");
+    if !source_manifest.is_file() {
+        panic!(
+            "RSIMGV_SVP_PLUGINS is not set and the open-svpflow submodule was not found at {} \
+             (expected {}); run `git submodule update --init` to fetch it, \
+             or build through Meson or dev.sh",
+            source.display(),
+            source_manifest.display()
+        );
+    }
+    rerun_if_changed_recursive(&source);
+
     let plugins_dir = out_dir.join("svp-plugins");
     std::fs::create_dir_all(&plugins_dir).unwrap_or_else(|err| {
         panic!("could not create {} for the SVP plugins: {err}", plugins_dir.display())
     });
+    let target_dir = out_dir.join("svpflow-target");
 
-    let (svp1, svp2) = built_svp_plugins(out_dir).unwrap_or_else(|| {
-        panic!(
-            "the SVP plugins Cargo built (libsvpflow1_vs.so, libsvpflow2_vs.so) were not found \
-             in any deps/ directory above {}; they are build dependencies of this crate, so \
-             building again should find them",
-            out_dir.display()
-        )
-    });
-    for (built, name) in [(svp1, "libsvpflow1_vs.so"), (svp2, "libsvpflow2_vs.so")] {
-        println!("cargo:rerun-if-changed={}", built.display());
+    let cargo = std::env::var_os("CARGO")
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| std::ffi::OsString::from("cargo"));
+    // As in build-aux/svpflow-build.sh: RUSTFLAGS replaces the target-cpu in open-svpflow's own
+    // Cargo config, and svpflow1 only imports some SSE2 intrinsics with SSSE3 or AVX2 enabled.
+    let mut rustflags = std::env::var_os("RUSTFLAGS").unwrap_or_default();
+    if !rustflags.is_empty() {
+        rustflags.push(" ");
+    }
+    rustflags.push("-C target-feature=+ssse3");
+
+    let description = format!(
+        "{} build --release --locked -p svpflow1 -p svpflow2 (open-svpflow in {})",
+        cargo.to_string_lossy(),
+        source.display()
+    );
+    let mut command = Command::new(&cargo);
+    command
+        .current_dir(&source)
+        .args(["build", "--release", "--locked", "-p", "svpflow1", "-p", "svpflow2"])
+        .env("CARGO_TARGET_DIR", &target_dir)
+        .env("RUSTFLAGS", &rustflags)
+        .env_remove("CARGO_ENCODED_RUSTFLAGS");
+    run_command(&mut command, &description);
+
+    for name in ["libsvpflow1_vs.so", "libsvpflow2_vs.so"] {
+        let built = target_dir.join("release").join(name);
+        if !built.is_file() {
+            panic!("the open-svpflow build reported success but did not create {}", built.display());
+        }
         let copied = plugins_dir.join(name);
         std::fs::copy(&built, &copied).unwrap_or_else(|err| {
             panic!("could not copy {} to {}: {err}", built.display(), copied.display())
         });
     }
     println!("cargo:rustc-env=RSIMGV_SVP_PLUGINS={}", plugins_dir.display());
-}
-
-/// The SVP plugin libraries Cargo built, svpflow1's then svpflow2's: whichever `deps/` of a
-/// profile directory at or above this build's profile directory holds both — its own, or the
-/// host's when `--target` names another platform, whose `OUT_DIR` sits under the target triple
-/// (`<target>/<triple>/<profile>` rather than `<target>/<profile>`). This build's profile
-/// directory is three levels above `OUT_DIR` (`.../<profile>/build/rsimgv-<hash>/out`).
-fn built_svp_plugins(out_dir: &Path) -> Option<(PathBuf, PathBuf)> {
-    let profile_dir = out_dir.ancestors().nth(3)?;
-    let profile = profile_dir.file_name()?;
-    // The profile directory itself is among `ancestors`, but what is looked for is a `deps/`
-    // inside a directory named for the profile, so the walk starts above it: the target (or
-    // triple) directory first, then its parent.
-    for ancestor in profile_dir.ancestors().skip(1) {
-        let deps_dir = ancestor.join(profile).join("deps");
-        if let (Some(svp1), Some(svp2)) = (
-            newest_library(&deps_dir, "libsvpflow1_vs"),
-            newest_library(&deps_dir, "libsvpflow2_vs"),
-        ) {
-            return Some((svp1, svp2));
-        }
-    }
-    None
-}
-
-/// The newest library named `library` in `deps_dir`: Cargo names a dependency's cdylib there
-/// with a hash suffix (`libsvpflow1_vs-<hash>.so`), or without one, and builds it left behind
-/// by earlier configurations remain beside the current one, which this build has just made —
-/// Cargo rebuilds an artifact whose fingerprint changed, so the newest is the current one.
-fn newest_library(deps_dir: &Path, library: &str) -> Option<PathBuf> {
-    let mut newest: Option<(std::time::SystemTime, PathBuf)> = None;
-    for entry in std::fs::read_dir(deps_dir).ok()?.flatten() {
-        let path = entry.path();
-        let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
-            continue;
-        };
-        let Some(rest) = name.strip_prefix(library) else {
-            continue;
-        };
-        if !(rest == ".so" || (rest.starts_with('-') && rest.ends_with(".so"))) {
-            continue;
-        }
-        let modified = entry.metadata().and_then(|metadata| metadata.modified()).ok();
-        if let Some(modified) = modified {
-            if newest.as_ref().is_none_or(|(time, _)| modified > *time) {
-                newest = Some((modified, path));
-            }
-        }
-    }
-    newest.map(|(_, path)| path)
 }
 
 fn main() {
