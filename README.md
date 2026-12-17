@@ -87,7 +87,7 @@ See the [documentation](https://topher-au.github.io/rsimgv/docs/index.html) for 
 
 ### AppImage
 
-A self-contained AppImage can be built inside a Debian container, so the build does not depend on the
+A self-contained AppImage can be built inside an Arch container, so the build does not depend on the
 host's distribution or Python:
 
 ```sh
@@ -98,7 +98,7 @@ This needs podman or docker, and writes `dist/rsimgv-<version>-x86_64.AppImage`.
 GTK, libadwaita, libmpv and a pinned CPython with PyGObject and VapourSynth, so Python plugins and SVP
 frame interpolation (through libmpv's `vapoursynth` filter and the embedded open-svpflow plugins) work
 without anything installed. It does not contain glibc, so it runs only on systems whose glibc is at
-least as new as the build container's (2.43 on Debian forky). The cached build directory is
+least as new as the build container's (Arch's current glibc). The cached build directory is
 `build-appimage/` in the repo; see the script's header for the variables that move it.
 
 ### From source

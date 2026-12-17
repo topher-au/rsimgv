@@ -50,7 +50,7 @@ for tool in cargo patchelf sassc strip glib-compile-resources glib-compile-schem
 done
 
 # libmpv must have been built with its vapoursynth filter, or SVP has nothing to load the
-# script through. Debian builds it with VapourSynth support; say so plainly if that changes.
+# script through. Say so plainly if the container's mpv was built without it.
 libmpv=$(ldconfig -p | awk '/libmpv\.so\.2 / { print $NF; exit }')
 [ -n "$libmpv" ] || { echo "libmpv.so.2 not found in the container" >&2; exit 1; }
 grep -a -qi vapoursynth "$libmpv" || {
@@ -88,6 +88,11 @@ build_python() {
     # The rpath is quoted twice so the Makefile passes a literal $ORIGIN to the linker: it lets
     # libpython and the extension modules find each other wherever the tree is placed, so the
     # AppImage needs no LD_LIBRARY_PATH for the interpreter itself.
+    # CPython 3.13 does not support OpenSSL 4, so where the container ships it beside OpenSSL 3
+    # (Arch's openssl-3 package), the interpreter is built against that one.
+    if [ -f /usr/lib/openssl-3/pkgconfig/openssl.pc ]; then
+        export PKG_CONFIG_PATH="/usr/lib/openssl-3/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
+    fi
     # shellcheck disable=SC2016 # $$ORIGIN must reach the linker literally, see above
     ./configure --prefix="$python" --enable-shared \
         LDFLAGS='-Wl,-rpath,\$$ORIGIN/../lib' > "$work/python-configure.log"
