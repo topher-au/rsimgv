@@ -43,46 +43,61 @@ script, or drive from another program.
 
 ## Features
 
-**Browse**
+### Browser
 
-- A folder tree rooted at `/` or home, with bookmarks, tabs and back, forward and up navigation with history.
-- A thumbnail grid with folders first in natural order, adjustable item size, and folder previews that cascade
-  the first pictures and videos inside each folder.
-- Search by name, any attribute, or one attribute such as size, modified time or type, optionally through every
-  folder below the current one.
-- A path bar with clickable breadcrumbs and manual location entry.
-- Servers and devices through GVfs (`sftp://`, `smb://` and so on), and `.zip` and `.cbz` archives opened as
-  folders when the bundled Zip Archives plugin is enabled.
+A filesystem browser with a tree-style folder overview and a customizable media view.
 
-**View**
+- Sidebar folder tree rooted at `/` or home, with bookmarks, places, tabs, history and a clickable path bar.
+  Servers and devices come through GVfs (`sftp://`, `smb://` …), archives through the Zip Archives plugin.
+- Thumbnail grid, folders first in natural order: adjustable item size, folder placement, filename display,
+  info fields (size, dates, type, resolution, duration, codec, views, rating …), sorting and filters
+  (hidden files, media only, favourites only). Multi-select, properties, and scripts on the cursor item.
+- Folder previews cascading a folder's first media, video previews as frame sequences or an embedded player,
+  and search by name or attribute, optionally through subfolders.
 
-- A picture viewer with fit modes, zoom, pan, rotate and mirror, a thumbnail bar and preloading of neighbouring
-  pictures.
-- Video playback with libmpv (or GStreamer through GTK's media backend): crop, aspect ratio, a blurred
-  backdrop, a seek display, per-file positions and timed video settings, with optional SVP frame
-  interpolation built from open-svpflow.
-- A slideshow, in order or shuffled, with a countdown you can place and style, and a configurable overlay.
-- Viewing history: how often and for how long each item has been viewed.
+### Media Viewer
 
-**Organise**
+The shared picture/video viewer, reached from browsing or the playlist.
 
-- A playlist from any folder, kept between runs, with shuffle and saved orders. It loads and saves M3U, M3U8,
-  PLS and XSPF, and it can be detached into its own window.
-- Favourites: <kbd>H</kbd> (or the heart button in the video controls) marks the item under the cursor or being viewed.
-  Favourites show a red heart in the browse view and at the right of their name in the playlist, the Favourites place
-  in the sidebar lists them all, and the heart toggle in the header shows only them in the folder being browsed.
-- Scripts: shell commands run on the item under the cursor or the one being viewed.
-- A hundred built-in actions that can be bound to keys in seven contexts, shown by <kbd>F1</kbd> and editable
-  in the preferences.
+- Thumbnail bar: show/hide, pin or float, dock on any side, resize, with or without names.
+- Optional status bar and a customizable overlay (volume, speed, zoom and status displays, countdown,
+  history, messages) you can place and style.
+- Slideshow in order or shuffled, screenshot saving, viewing history, favourites (<kbd>H</kbd>), star
+  ratings, and tag/performer/property editors where the filesystem supports them.
 
-**Extend**
+### Image Viewer
 
-- Python plugins add actions, keybindings, menus, events, sidebar panels, settings and filesystems. They are off
-  until each is enabled. Bundled plugins open archives, browse a Stash server, describe pictures with a vision
-  model, upscale them, chat about them, serve the SVP manager socket, and serve rsimgv over the Model Context
-  Protocol.
-- A remote control interface over a Unix socket, TCP or HTTP, with an Open WebUI tool in
-  [`clients/open-webui`](clients/open-webui).
+- Fit modes — window, width, height, cover (crops the overhang), original size — with fit cycling.
+- Zoom (centre or pointer, adjustable step, remembering placement per picture), pan, rotate in quarter
+  turns, mirror horizontally or vertically.
+- Resampling quality choices, small-image enlargement, neighbour preloading, optional blurred background,
+  and switching to an upscaled copy with side-by-side comparison when one exists.
+
+### Video Viewer
+
+Playback via libmpv (or GTK/GStreamer): play/pause, seek by time, frame or chapter, speed, volume, repeat.
+
+- Framing: automatic or manual crop (lockable per file), aspect ratios, optional blurred backdrop.
+- Optional SVP frame interpolation (embedded open-svpflow or your own SVP plugins), with per-file
+  remembered settings, timed settings from a chosen position, and a choosable thumbnail frame.
+
+### Playlist
+
+- Build with <kbd>I</kbd> from viewed, marked or folder items (recursive, no duplicates); played from where
+  it was left, wrapping at the ends, with shuffle kept alongside the made order.
+- One playlist for all windows, kept between runs as XSPF; loads and saves M3U, M3U8, PLS and XSPF.
+- Searchable, sortable columns, reordering, and docking beside browsing or detaching into its own window.
+
+### Plugins
+
+Python plugins add actions and keybindings, menus, sidebar/viewer panels, settings, events and whole
+filesystems. They are off until enabled in **Preferences → Plugins**; bundled ones open archives, browse
+Stash, describe and upscale pictures, chat about them, serve the SVP socket and provide an MCP server
+(see the table under [Plugins and automation](#plugins-and-automation)).
+
+Around them: a hundred bindable built-in actions (<kbd>F1</kbd> shows them, seven contexts), shell scripts
+on the current item, and remote control over Unix socket, TCP or HTTP with an Open WebUI tool in
+[`clients/open-webui`](clients/open-webui).
 
 See the [documentation](https://topher-au.github.io/rsimgv/docs/index.html) for each feature in detail.
 
