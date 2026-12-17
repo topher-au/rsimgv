@@ -19,7 +19,7 @@
 ARG RUST_VERSION=1.99.1
 FROM docker.io/library/rust:${RUST_VERSION}-trixie AS rust
 
-FROM docker.io/library/archlinux/latest
+FROM docker.io/library/archlinux:latest
 ARG RUST_VERSION=1.99.1
 ARG RUST_TOOLCHAINS=1.99.1
 
