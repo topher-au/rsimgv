@@ -246,9 +246,17 @@ for name in Adw-1 cairo-1.0 freetype2-2.0 Gdk-4.0 GdkPixbuf-2.0 GdkX11-4.0 Gio-2
 done
 
 # mpv dlopens libvsscript by name when its vapoursynth filter is used, trying
-# libvapoursynth-script.so first. Both names link to the bundled copy in the interpreter's
-# site-packages, so it comes from the bundle and not from the host, whose libpython may be
-# another minor than the bundled interpreter's.
+# libvapoursynth-script.so first and then libvsscript.so. Only the second name is linked into
+# usr/lib, and the AppRun hook below puts the interpreter's site-packages/vapoursynth directory
+# first on LD_LIBRARY_PATH, so mpv loads the real library from there. That is load-bearing:
+# VSScript (R82) refuses to initialize unless ~/.config/vapoursynth/vapoursynth.toml has an
+# entry keyed by the exact path dladdr reports for the loaded libvsscript, mapping it to a
+# Python executable and libpython. Loaded through a usr/lib symlink the reported path is the
+# symlink's, which the bundled `vapoursynth config` never writes (it keys the site-packages
+# path), so the filter failed with "Python executable and library path couldn't be
+# determined". Loaded by its real name from site-packages the paths agree, and the automatic
+# configuration VSScript runs on first use writes a matching entry. The usr/lib link remains
+# as a fallback for running the tree without the hook.
 #
 # Deliberately no link for libvapoursynth.so.4 itself: nothing needs it in usr/lib (the python
 # module finds the core through its $ORIGIN rpath in site-packages, libvsscript loads the core
@@ -263,10 +271,18 @@ done
 # deploy replaced them.
 vs_dir="python$py_minor/site-packages/vapoursynth"
 ln -sf "$vs_dir/libvsscript.so" "$lib/libvsscript.so"
-ln -sf "$vs_dir/libvsscript.so" "$lib/libvapoursynth-script.so"
 for filter in libvapoursynthfilters.so libvapoursynthfilters_avx2.so libvapoursynthfilters_zn4.so; do
     ln -sf "$vs_dir/$filter" "$lib/$filter"
 done
+
+# The `vapoursynth config` command VSScript's automatic configuration runs. Meson's install
+# creates no such executable (the pyproject entry point only exists in wheels), so without
+# this shim the system() call in VSScript finds the host's vapoursynth CLI (or none) and
+# writes an entry for the host's Python under the wrong key. The shim runs the bundled
+# interpreter's module, so the entry it writes names the bundled libvsscript, executable and
+# libpython.
+printf '#!/bin/sh\nexec python3 -m vapoursynth "$@"\n' > "$appdir/usr/bin/vapoursynth"
+chmod 755 "$appdir/usr/bin/vapoursynth"
 
 # Download linuxdeploy and its GTK plugin once, then run them extracted: CI-style containers
 # have no FUSE to mount an AppImage. The downloads run here rather than in the background;
@@ -332,7 +348,6 @@ for name in Adw-1 Gdk-4.0 Gio-2.0 GLib-2.0 GObject-2.0 Gtk-4.0 Pango-1.0; do
 done
 # The VapourSynth links from before the deploy, restored in case it replaced them.
 ln -sf "$vs_dir/libvsscript.so" "$lib/libvsscript.so"
-ln -sf "$vs_dir/libvsscript.so" "$lib/libvapoursynth-script.so"
 for filter in libvapoursynthfilters.so libvapoursynthfilters_avx2.so libvapoursynthfilters_zn4.so; do
     ln -sf "$vs_dir/$filter" "$lib/$filter"
 done
@@ -349,14 +364,21 @@ sed -i '/^export GTK_THEME=/d; /^export GDK_BACKEND=/d' "$appdir/apprun-hooks/li
 # interpreter's. The bundled python3 must be the one PyO3 finds on PATH, so it comes before
 # the host's own entries. Bundled plugins are also named outright, so they are found whatever
 # XDG_DATA_DIRS the host carries; a user's own RSIMGV_PLUGINS still wins by being set.
+#
+# The VapourSynth directory goes first on LD_LIBRARY_PATH so mpv's dlopen of libvsscript.so
+# finds the real library there rather than the usr/lib link: VSScript keys its configuration
+# by the loaded library's dladdr path, and only the real path is one the bundled
+# `vapoursynth config` shim writes (see the libvsscript links above).
 cat > "$appdir/apprun-hooks/rsimgv-python.sh" <<'HOOK'
 unset PYTHONHOME PYTHONPATH PYTHONSTARTUP PYTHONUSERBASE PYTHONSAFEPATH PYTHONUSERSITE VSSCRIPT_PATH
 export PATH="$this_dir/usr/bin:$PATH"
+export LD_LIBRARY_PATH="$this_dir/usr/lib/python__PY_MINOR__/site-packages/vapoursynth${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 export XDG_DATA_DIRS="$this_dir/usr/share${XDG_DATA_DIRS:+:$XDG_DATA_DIRS}"
 if [ -z "${RSIMGV_PLUGINS:-}" ]; then
     export RSIMGV_PLUGINS="$this_dir/usr/share/rsimgv/plugins"
 fi
 HOOK
+sed -i "s/__PY_MINOR__/$py_minor/" "$appdir/apprun-hooks/rsimgv-python.sh"
 
 # Verify the bundle before it is packaged: the binary must load, the bundled interpreter must
 # import what plugins and SVP need (PyGObject, cairo, VapourSynth and the stdlib modules the
@@ -396,6 +418,45 @@ print("bundled python, PyGObject, cairo and VapourSynth import cleanly")
 }
 import_checks "$appdir"
 
+# The check the import checks cannot make: VSScript refuses to initialize mpv's filter unless
+# vapoursynth.toml covers the exact dladdr path of the libvsscript mpv loads, and importing
+# the python module never goes through that logic. Load libvsscript.so by name with the same
+# LD_LIBRARY_PATH the AppRun hook sets, run the automatic configuration exactly as VSScript
+# does (the bundled `vapoursynth config` shim on PATH), and require the written toml to carry
+# an entry for the loaded path. Runs in a throwaway HOME so a host toml cannot mask a miss.
+vsscript_config_check() {
+    local home
+    home=$(mktemp -d "$work/vsconfig.XXXXXX")
+    env -i HOME="$home" PATH="$1/usr/bin:/usr/bin:/bin" \
+        LD_LIBRARY_PATH="$1/usr/lib/python$py_minor/site-packages/vapoursynth:$1/usr/lib" \
+        "$1/usr/bin/python3" -I -c '
+import ctypes, os, tomllib
+from ctypes.util import find_library
+from pathlib import Path
+
+class Dl_info(ctypes.Structure):
+    _fields_ = [("dli_fname", ctypes.c_char_p), ("dli_fbase", ctypes.c_void_p),
+                ("dli_sname", ctypes.c_char_p), ("dli_saddr", ctypes.c_void_p)]
+
+lib = ctypes.CDLL("libvsscript.so")
+libdl = ctypes.CDLL(find_library("dl"))
+libdl.dladdr.argtypes = [ctypes.c_void_p, ctypes.POINTER(Dl_info)]
+libdl.dladdr.restype = ctypes.c_int
+info = Dl_info()
+assert libdl.dladdr(ctypes.cast(lib.getVSScriptAPI, ctypes.c_void_p), ctypes.byref(info))
+key = os.path.normpath(info.dli_fname.decode()).replace("/lib64/", "/lib/")
+os.system("vapoursynth config >/dev/null 2>&1")
+with open(Path.home() / ".config/vapoursynth/vapoursynth.toml", "rb") as f:
+    contents = tomllib.load(f)
+assert key in contents, f"no vapoursynth.toml entry for loaded libvsscript path {key}: {sorted(contents)}"
+entry = contents[key]
+assert all(Path(p).is_file() for p in entry[:2]), f"toml entry names missing files: {entry}"
+print("VSScript automatic configuration covers", key)
+'
+    rm -rf "$home"
+}
+vsscript_config_check "$appdir"
+
 # linuxdeploy writes the AppImage into its working directory, so this run (like the extraction
 # and the deploy above) happens in the tools directory and the result is moved out of it.
 (cd "$tools" && "$tools/squashfs-root/AppRun" "${deploy_args[@]}" --output appimage)
@@ -409,6 +470,7 @@ rm -rf "$verify_dir"
 mkdir -p "$verify_dir"
 (cd "$verify_dir" && "$tools/rsimgv-$version-x86_64.AppImage" --appimage-extract > /dev/null)
 import_checks "$verify_dir/squashfs-root"
+vsscript_config_check "$verify_dir/squashfs-root"
 env -i HOME=/tmp PATH="/usr/bin:/bin" "$verify_dir/squashfs-root/AppRun" --version
 
 mv "$tools/rsimgv-$version-x86_64.AppImage" "$out/"
