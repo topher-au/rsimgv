@@ -250,16 +250,23 @@ done
 # site-packages, so it comes from the bundle and not from the host, whose libpython may be
 # another minor than the bundled interpreter's.
 #
-# Deliberately not linked into usr/lib alongside them: libvapoursynth.so.4. VapourSynth finds
-# its filter libraries (libvapoursynthfilters.so and variants) in the directory its core
-# library was loaded from, so a usr/lib symlink would send it looking there and fail fatally.
-# Nothing needs the symlink either: the python module finds the core through its $ORIGIN
-# rpath in site-packages, libvsscript loads the core beside itself, and the SVP plugins
-# rsimgv writes to the runtime directory take the VapourSynth API from the host core rather
-# than linking it.
+# Deliberately no link for libvapoursynth.so.4 itself: nothing needs it in usr/lib (the python
+# module finds the core through its $ORIGIN rpath in site-packages, libvsscript loads the core
+# beside itself, and the SVP plugins rsimgv writes to the runtime directory take the
+# VapourSynth API from the host core rather than linking it), and linuxdeploy copies the core
+# there anyway as the python module's dependency. What usr/lib does need is the filter
+# libraries: VapourSynth looks for libvapoursynthfilters.so beside the core library it loaded,
+# which is the deployed copy in usr/lib, and nothing in the bundle links the filters, so
+# linuxdeploy does not know to put them there. Without them creating a core is a fatal error,
+# which taking the filters from the site-packages copy avoids wherever the core was loaded
+# from. They are linked again between the two linuxdeploy runs below, in case the first
+# deploy replaced them.
 vs_dir="python$py_minor/site-packages/vapoursynth"
 ln -sf "$vs_dir/libvsscript.so" "$lib/libvsscript.so"
 ln -sf "$vs_dir/libvsscript.so" "$lib/libvapoursynth-script.so"
+for filter in libvapoursynthfilters.so libvapoursynthfilters_avx2.so libvapoursynthfilters_zn4.so; do
+    ln -sf "$vs_dir/$filter" "$lib/$filter"
+done
 
 # Download linuxdeploy and its GTK plugin once, then run them extracted: CI-style containers
 # have no FUSE to mount an AppImage. The downloads run here rather than in the background;
@@ -323,6 +330,12 @@ glib-compile-schemas "$appdir/usr/share/glib-2.0/schemas"
 for name in Adw-1 Gdk-4.0 Gio-2.0 GLib-2.0 GObject-2.0 Gtk-4.0 Pango-1.0; do
     [ -f "$typelibs/$name.typelib" ] || install -m644 "$typelibdir/$name.typelib" "$typelibs/"
 done
+# The VapourSynth links from before the deploy, restored in case it replaced them.
+ln -sf "$vs_dir/libvsscript.so" "$lib/libvsscript.so"
+ln -sf "$vs_dir/libvsscript.so" "$lib/libvapoursynth-script.so"
+for filter in libvapoursynthfilters.so libvapoursynthfilters_avx2.so libvapoursynthfilters_zn4.so; do
+    ln -sf "$vs_dir/$filter" "$lib/$filter"
+done
 
 # The GTK plugin's AppRun hook forces GTK_THEME, which makes GTK load its plain Adwaita theme
 # instead of libadwaita's stylesheet and so breaks the app's styling, and forces the X11
@@ -363,6 +376,12 @@ grep -a -qi vapoursynth "$appdir/usr/lib/libmpv.so.2" || {
 # packaging): the bundled interpreter must import what plugins and SVP need, including
 # creating a VapourSynth core, which is what loads the filter libraries.
 import_checks() {
+    # A bare process creating the core first: with other libraries already loaded the core
+    # can be created through a different search path, which would hide a missing filter
+    # library that the packaged bundle would then die on.
+    env -i HOME=/tmp PATH="$1/usr/bin:/usr/bin:/bin" \
+        LD_LIBRARY_PATH="$1/usr/lib" \
+        "$1/usr/bin/python3" -I -c 'import vapoursynth as vs; assert vs.core'
     env -i HOME=/tmp PATH="$1/usr/bin:/usr/bin:/bin" \
         LD_LIBRARY_PATH="$1/usr/lib" GI_TYPELIB_PATH="$1/usr/lib/girepository-1.0" \
         "$1/usr/bin/python3" -I -c '
