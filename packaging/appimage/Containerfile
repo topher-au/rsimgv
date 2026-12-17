@@ -1,0 +1,61 @@
+# Build environment for the rsimgv AppImage: Debian forky, so the resulting AppImage does not
+# depend on the host distribution. Built by build-in-container.sh, which passes RUST_VERSION
+# (from rust-toolchain.toml) and RUST_TOOLCHAINS (that channel plus the one the open-svpflow
+# submodule pins, since build.rs builds the SVP plugins with the submodule's own toolchain).
+#
+# Forky rather than Debian 13: 13's GTK 4.18 segfaults in gtk_init on compositors advertising
+# linux-dmabuf v6 (KWin does), because it binds v6 but that version no longer sends the
+# main_device event its dmabuf-feedback handling dereferences. Forky ships GTK 4.24 and
+# libadwaita 1.10, above the 4.14 and 1.6 rsimgv needs.
+#
+# The AppImage bundles everything but glibc, so the oldest glibc it runs on is the build
+# environment's: 2.43 on forky. That is the price of the newest GTK, and it is documented in
+# the README's AppImage section.
+#
+# The Rust toolchain is imported from the official Rust image instead of being downloaded with
+# rustup here: its layers pull already-compressed from the registry, where a rustup install
+# downloads and unpacks the same toolchain again on every cold image build. There is no Rust
+# image for forky yet, so the trixie one is imported; its binaries need only glibc 2.41 symbols
+# and run on forky's 2.43.
+ARG RUST_VERSION=1.99.1
+FROM docker.io/library/rust:${RUST_VERSION}-trixie AS rust
+
+FROM docker.io/library/debian:forky
+ARG RUST_VERSION=1.99.1
+ARG RUST_TOOLCHAINS=1.99.1
+
+COPY --from=rust /usr/local/rustup /opt/rustup
+COPY --from=rust /usr/local/cargo /opt/cargo
+
+ENV CARGO_HOME=/opt/cargo RUSTUP_HOME=/opt/rustup \
+    PATH=/opt/cargo/bin:$PATH \
+    DEBIAN_FRONTEND=noninteractive
+
+# libmpv2 provides libmpv.so.2 but not the libmpv.so linker symlink libmpv-dev would add, and
+# rsimgv declares its own libmpv bindings (src/mpv/sys.rs) so it needs nothing from libmpv-dev:
+# only `-lmpv` at link time. The symlink replaces unpacking libmpv-dev without its dependencies.
+#
+# The gir1.2-* packages are the GObject typelibs build.sh copies into the bundle for the bundled
+# plugins' PyGObject use. The gtk-4.0 and gdk-pixbuf module directories are made here because
+# they only exist when some other package installs modules into them, and the linuxdeploy GTK
+# plugin copies them unconditionally.
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+        build-essential ca-certificates curl git binutils file pkg-config \
+        patchelf sassc xz-utils meson ninja-build \
+        libadwaita-1-dev libglib2.0-dev libgtk-4-dev libmpv2 librsvg2-common \
+        libbz2-dev libcairo2-dev libexpat1-dev libffi-dev libgirepository-2.0-dev \
+        liblzma-dev libsqlite3-dev libssl-dev zlib1g-dev libzimg-dev \
+        gir1.2-adw-1 gir1.2-freedesktop gir1.2-gdkpixbuf-2.0 gir1.2-glib-2.0 \
+        gir1.2-gtk-4.0 gir1.2-graphene-1.0 gir1.2-harfbuzz-0.0 gir1.2-pango-1.0 \
+    && ln -s libmpv.so.2 /usr/lib/x86_64-linux-gnu/libmpv.so \
+    && mkdir -p "$(pkg-config --variable=libdir gtk4)/gtk-4.0" \
+                "$(pkg-config --variable=gdk_pixbuf_moduledir gdk-pixbuf-2.0)" \
+    && rm -rf /var/lib/apt/lists/*
+
+# Every toolchain the build asks for, so a run needs no network for Rust: the main one above is
+# already imported, the submodule's pinned nightly is installed here.
+RUN for toolchain in $RUST_TOOLCHAINS; do \
+        rustup toolchain install "$toolchain" --profile minimal; \
+    done \
+    && rustup default "$RUST_VERSION"
