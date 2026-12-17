@@ -126,19 +126,10 @@ The easiest way to run rsimgv is the prebuilt AppImage from the
 [latest release](https://github.com/topher-au/rsimgv/releases/latest): download
 `rsimgv-<version>-x86_64.AppImage`, make it executable (`chmod +x`) and run it — nothing to install.
 
-To build your own instead, a self-contained AppImage can be built inside an Arch container, so the build
-does not depend on the host's distribution or Python:
-
-```sh
-packaging/appimage/build-in-container.sh
-```
-
-This needs podman or docker, and writes `dist/rsimgv-<version>-x86_64.AppImage`. The bundle contains
-GTK, libadwaita, libmpv and a pinned CPython with PyGObject and VapourSynth, so Python plugins and SVP
-frame interpolation (through libmpv's `vapoursynth` filter and the embedded open-svpflow plugins) work
-without anything installed. It does not contain glibc, so it runs only on systems whose glibc is at
-least as new as the build container's (Arch's current glibc). The cached build directory is
-`build-appimage/` in the repo; see the script's header for the variables that move it.
+The bundle contains GTK, libadwaita, libmpv and a pinned CPython with PyGObject and VapourSynth, so Python
+plugins and SVP frame interpolation (through libmpv's `vapoursynth` filter and the embedded open-svpflow
+plugins) work without anything installed. It does not contain glibc, so it runs only on systems whose glibc
+is at least as new as the build container's (Arch's current glibc).
 
 ### From source
 
@@ -172,6 +163,9 @@ Installing copies the binary, the GSettings schema, the application icons, the d
 plugins into the prefix. The program embeds its interface, stylesheets and icons, so it needs nothing else
 installed beside the libraries it links. Cloning without `--recurse-submodules` also works: run
 `git submodule update --init` before building, as the build needs `third_party/open-svpflow`.
+
+Alternatively, `packaging/appimage/build-in-container.sh` builds an AppImage inside an Arch container
+(needs podman or docker) and writes `dist/rsimgv-<version>-x86_64.AppImage`.
 
 ## Usage
 
