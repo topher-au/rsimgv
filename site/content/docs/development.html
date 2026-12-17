@@ -55,9 +55,8 @@ data/
   rsimgv.gresource.xml  bundle manifest
 build-aux/           build helpers that run cargo and build open-svpflow from Meson
 clients/open-webui/  an Open WebUI tool that speaks the remote control interface
-scripts/             build, install, dist and test helpers
-packaging/           arch/ (PKGBUILD) and appimage/ build recipes
-.github/workflows/   release builds and GitHub Pages
+scripts/             build and test helpers
+.github/workflows/   GitHub Pages
 site/                this website and its build script
 third_party/         open-svpflow
 </code></pre>
@@ -78,9 +77,6 @@ scripts/test.sh   # the same, or only tests whose names contain an argument</cod
   <li><strong>A file is identified by its contents.</strong> Per-file settings and viewing history are keyed by a content hash rather than a path, so they follow a file that is moved or renamed. The metadata and thumbnail caches are keyed by path and are rebuilt when they miss.</li>
   <li><strong>Metadata is a searchable index.</strong> <code>ffprobe</code> output is stored as linked rows in SQLite, not as JSON or blobs, so any key at any depth can be searched across files.</li>
 </ul>
-
-<h2>Releases</h2>
-<p>Pushing a tag that starts with <code>v</code> runs two GitHub workflows in parallel: <code>release.yml</code> checks that the tag matches the <code>Cargo.toml</code> version and builds the source archive, and <code>release-appimage.yml</code> builds the AppImage in a Debian 14 container image built from <code>packaging/appimage/Containerfile</code>, which imports the Rust toolchain from the official Rust image rather than downloading it. That image is not built in the release workflow: <code>appimage-builder.yml</code> publishes it to Docker Hub (<code>topherau/rsimgv-appimage-builder</code>, tagged <code>latest</code> and by commit) whenever one of its inputs changes on <code>main</code>, and the release workflow pulls it, building it locally only if the pull fails. Publishing needs the <code>DOCKERHUB_USERNAME</code> and <code>DOCKERHUB_TOKEN</code> repository secrets (a Docker Hub access token). Each attaches its file to the release, and whichever finishes first creates it. <code>release-appimage.yml</code> also runs on pushes to <code>main</code> that touch the build, without attaching anything, so that its workspace caches are saved in the default branch's scope where a tag build can restore them; caches saved by one tag are not visible to another. <code>packaging/appimage/build.sh</code> runs the AppImage build locally, with Python plugin support enabled.</p>
 
 <h2>This website</h2>
 <p>This site lives in the <code>site/</code> directory. Its pages are HTML fragments that a small Python script wraps in the site layout; the keybinding and settings references are generated from rsimgv's own source, so they cannot drift from the code.</p>

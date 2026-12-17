@@ -1,14 +1,12 @@
 title: Download
-desc: Download an AppImage, package rsimgv for Arch Linux, or build it from source.
+desc: Build rsimgv from source with Meson.
 ---
 <h1>Get rsimgv</h1>
-<p class="lead">rsimgv is in early development. Each version is published on GitHub with an AppImage and a source archive. It also builds with Meson, and an Arch Linux package recipe is included in the repository.</p>
+<p class="lead">rsimgv is in early development. Its source is on GitHub, and it builds with Meson.</p>
 
 <div class="cards">
-  <div class="card"><h3>AppImage</h3><p>A single file that bundles GTK, libadwaita and mpv. It needs glibc 2.43 or newer, as in Debian 14.</p><p><a class="more" href="https://github.com/topher-au/rsimgv/releases/latest">Latest release →</a></p></div>
   <div class="card"><h3>Source</h3><p>Clone the repository from GitHub.</p><p><a class="more" href="https://github.com/topher-au/rsimgv">github.com/topher-au/rsimgv →</a></p></div>
   <div class="card"><h3>Build and install</h3><p>Meson wraps the Rust build, compiles the stylesheets, builds the SVP plugins and installs the schema, icons and bundled plugins.</p><a class="more" href="docs/getting-started.html">Getting started →</a></div>
-  <div class="card"><h3>Arch Linux</h3><p><code>packaging/arch/PKGBUILD</code> builds a package from a source archive that <code>scripts/dist.sh</code> writes.</p><a class="more" href="docs/getting-started.html#arch-linux">Package recipe →</a></div>
 </div>
 
 <h2>Build from source</h2>
@@ -22,8 +20,6 @@ meson compile -C builddir</code></pre></li>
   <li><strong>Run it</strong>
 <pre><code>rsimgv ~/Pictures</code></pre></li>
 </ol>
-
-<div class="callout"><strong>Plugins in the AppImage</strong><p>It includes Python plugin support, so the bundled plugins, including the MCP server, work in it.</p></div>
 
 <div class="callout warn"><strong>Early development</strong><p>Expect rough edges. General file operations such as copy and move are not built yet, apart from deleting a playlist item from disk, and the application is still changing quickly. Python plugins need <code>python3-embed</code> and <code>pygobject-3.0</code> at build time; without them the rest of rsimgv still works.</p></div>
 

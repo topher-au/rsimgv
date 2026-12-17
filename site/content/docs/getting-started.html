@@ -1,14 +1,7 @@
 title: Getting started
 desc: Requirements, building and installing rsimgv, and what happens the first time you run it.
 ---
-<p class="lead">rsimgv is published as an AppImage, and is built from source with Meson, which runs Cargo for you. An Arch Linux package recipe is included for those who prefer a package.</p>
-
-<h2 id="prebuilt">AppImage</h2>
-<p>Each version on the <a href="https://github.com/topher-au/rsimgv/releases">releases page</a> has an AppImage and a source archive. Separate workflows build them when a <code>v*</code> tag is pushed.</p>
-<pre><code>chmod +x rsimgv-*.AppImage
-./rsimgv-*.AppImage ~/Pictures</code></pre>
-<p>The AppImage bundles GTK, libadwaita, mpv and the Python that runs plugins, but not glibc, so it needs glibc 2.43 or newer, as in Debian 14, where it is built.</p>
-
+<p class="lead">rsimgv is built from source with Meson, which runs Cargo for you.</p>
 
 <h2>Requirements for building</h2>
 <h3>Build time</h3>
@@ -39,18 +32,10 @@ meson install -C builddir</code></pre>
 <p>Installing copies the GSettings schema, the application icons, the desktop file and the bundled plugins into the system data directories. The desktop file lets rsimgv open pictures and videos from other applications.</p>
 
 <h3>Helper scripts</h3>
-<p>The <code>scripts/</code> folder wraps the same steps:</p>
+<p>The <code>scripts/</code> folder wraps the build step:</p>
 <dl>
   <dt><code>scripts/build.sh</code></dt><dd>Configures <code>builddir/</code> and compiles. <code>--release</code> optimises, <code>--prefix DIR</code> sets the install prefix and <code>--clean</code> starts from scratch.</dd>
-  <dt><code>scripts/install.sh</code></dt><dd>Builds an optimised rsimgv and installs it, under <code>/usr/local</code> unless you pass <code>--prefix</code>. <code>--destdir DIR</code> stages the files a package would contain without touching the system.</dd>
-  <dt><code>scripts/dist.sh</code></dt><dd>Packs the source tree into <code>rsimgv-VERSION.tar.gz</code> for packaging.</dd>
 </dl>
-
-<h2 id="arch-linux">Arch Linux</h2>
-<p>A <code>PKGBUILD</code> lives in <code>packaging/arch/</code>. It depends on <code>gtk4</code>, <code>libadwaita</code>, <code>mpv</code> and <code>glib2</code>, and builds from the archive that <code>dist.sh</code> writes beside it:</p>
-<pre><code>scripts/dist.sh
-cd packaging/arch
-makepkg -si</code></pre>
 
 <h2>Running from the source tree</h2>
 <p>For development, <code>dev.sh</code> sets up the build directory if needed, rebuilds, and runs the app from it, with the schema and resource bundle pointed at the build directory:</p>
