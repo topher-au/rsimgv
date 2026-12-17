@@ -1,25 +1,20 @@
 #!/bin/sh
-# Development helper: rebuilds rsimgv and runs it from the build directory.
+# Development helper: rebuilds rsimgv with Cargo and runs it.
 #
 #   ./dev.sh             rebuild, then run rsimgv (extra arguments are passed to it)
 #   ./dev.sh test        rebuild, then run the test suite
 #   ./dev.sh gdb         rebuild, then run rsimgv under gdb (extra arguments are passed to it)
-#   ./dev.sh cargo ...   run a Cargo command in the build environment (for example, `./dev.sh cargo check`)
+#   ./dev.sh cargo ...   run a Cargo command (for example, `./dev.sh cargo check`)
 #
-# The GSettings schema, the GResource bundle and the SVP plugins are all produced in builddir/, so the schema
-# directory is pointed there and the test binary is given the bundle's path and the plugins' directory.
+# The GResource bundle and the SVP plugins are embedded by build.rs, so Cargo needs nothing from
+# outside. Only the GSettings schema is pointed at the target directory, so a renamed or edited
+# schema is never stale and the schema beside the source is used rather than an installed one.
 set -e
 cd "$(dirname "$0")"
 
-if [ ! -d builddir ]; then
-    meson setup builddir
-fi
-
-# The crate embeds the bundle and the plugins at compile time, so Cargo needs their paths and the files themselves
-# even when it only checks the code.
-export RSIMGV_GRESOURCE="$PWD/builddir/rsimgv.gresource"
-export RSIMGV_SVP_PLUGINS="$PWD/builddir"
 export RSIMGV_PLUGINS="$PWD/data/plugins"
+
+target_dir="${CARGO_TARGET_DIR:-$PWD/target}"
 
 # Linking dominates an incremental rebuild of the debug binary, and mold links it in less than half the time of the
 # default linker. It is used only here, so packaging builds are unaffected. CARGO_BUILD_RUSTFLAGS is used rather than
@@ -30,20 +25,16 @@ fi
 
 # Compiled every time, so a renamed or edited schema is never stale. It is exported before a Cargo command too, so
 # `cargo run` and `cargo test` use the schema beside the source rather than an installed one that may be older.
-mkdir -p builddir/data
-glib-compile-schemas --targetdir="$PWD/builddir/data" data
-export GSETTINGS_SCHEMA_DIR="$PWD/builddir/data"
+mkdir -p "$target_dir/gschema"
+glib-compile-schemas --targetdir="$target_dir/gschema" data
+export GSETTINGS_SCHEMA_DIR="$target_dir/gschema"
 
-# Pass a command through to Cargo, using the same target directory as the Meson build. Only the artifacts Cargo
-# compiles against are rebuilt, not the application binary.
 if [ "${1:-}" = "cargo" ]; then
     shift
-    meson compile -C builddir rsimgv_gresource svpflow
-    export CARGO_TARGET_DIR="$PWD/builddir/target"
     exec cargo "$@"
 fi
 
-meson compile -C builddir
+cargo build
 
 if [ "${1:-}" = "test" ]; then
     shift
@@ -55,8 +46,8 @@ if [ "${1:-}" = "gdb" ]; then
     # gdb starts the program without the session's D-Bus and runtime variables, so they are given to it here.
     runtime_dir="/run/user/$(id -u)"
     # gdb can crash indexing the debug info of every library, so it is given only that of the libraries worth reading,
-    # which is downloaded once into builddir/.
-    symbols="$PWD/builddir/gdb-symbols"
+    # which is downloaded once into the target directory.
+    symbols="$target_dir/gdb-symbols"
     server="${DEBUGINFOD_URLS:-https://debuginfod.archlinux.org}"
     server="${server%% *}"
     for library in libgtk-4.so.1 libadwaita-1.so.0 libgio-2.0.so.0 libgobject-2.0.so.0 libglib-2.0.so.0; do
@@ -82,7 +73,7 @@ if [ "${1:-}" = "gdb" ]; then
         -ex "set environment DBUS_SESSION_BUS_ADDRESS unix:path=$runtime_dir/bus" \
         -ex "set environment XDG_RUNTIME_DIR $runtime_dir" \
         -ex run -ex bt -ex "info threads" \
-        --args "$PWD/builddir/rsimgv" "$@"
+        --args "$target_dir/debug/rsimgv" "$@"
 fi
 
-exec "$PWD/builddir/rsimgv" "$@"
+exec "$target_dir/debug/rsimgv" "$@"
