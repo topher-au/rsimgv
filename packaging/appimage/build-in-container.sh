@@ -57,17 +57,24 @@ rust_version=$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)
 
 mkdir -p "$out" "$work/cargo-home"
 
-# The build runs as the calling user, so what it leaves in the source tree and the work
-# directory belongs to them, not to root. HOME is /tmp because the container has no user
-# account for the calling uid. Under podman keep-id is needed for that to work at all:
-# without it the container uid maps into the host subuid range, the bind-mounted directories
-# appear owned by an overflow uid, and creating files in them fails.
-userns_args=()
-if [ "$engine" = podman ]; then
-    userns_args+=(--userns="keep-id:uid=$(id -u),gid=$(id -g)")
-fi
-"$engine" run --rm --user "$(id -u):$(id -g)" "${userns_args[@]}" \
+# The build runs as the container's root. Under podman that maps to the calling user on the
+# host, so nothing built here ends up owned by anyone else; under docker it is real root, so
+# the work and output directories are handed back below. Running as the calling uid instead
+# does not work: linuxdeploy's GTK plugin copies system files with `cp --archive`, and
+# preserving the ownership of root-owned files as an unprivileged user (or under a keep-id
+# user namespace, where root is unmapped) fails with EOVERFLOW. HOME is /tmp because the
+# container has no user account for the calling uid.
+set +e
+"$engine" run --rm \
     -v "$root:/src" -v "$work:/work" -v "$out:/out" \
     -e HOME=/tmp -e CARGO_HOME=/work/cargo-home -e RSIMGV_APPIMAGE_WORK=/work \
     -w /src \
     "$image" packaging/appimage/build.sh /out
+run_status=$?
+set -e
+
+if [ "$engine" = docker ]; then
+    "$engine" run --rm -v "$work:/work" -v "$out:/out" "$image" \
+        chown -R "$(id -u):$(id -g)" /work /out || true
+fi
+exit "$run_status"
