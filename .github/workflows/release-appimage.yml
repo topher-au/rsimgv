@@ -3,7 +3,29 @@ on:
   # A release is cut by pushing its tag (v*); creating the release in the
   # GitHub UI pushes the tag too, so this also covers that. The AppImage is
   # attached to the tag's release below, creating it first if need be.
+  #
+  # The branch trigger exists for the workspace caches: GitHub scopes
+  # caches to a branch, and a cache saved by one tag cannot be restored
+  # by another, but every run can restore the default branch's. Building
+  # on main when an input to the bundled Python/crates changes therefore
+  # keeps those caches warm in main's scope for the next tag. (The paths
+  # filter only applies to branch pushes; tag pushes always run.)
+  #
+  # The builder image itself comes from GHCR (published by
+  # appimage-builder.yml), so it needs no branch warming. Cut a release
+  # only after the main run for its commit has finished, so the workspace
+  # caches are warm in main's scope.
   push:
+    branches: [main]
+    paths:
+      - '.github/workflows/release-appimage.yml'
+      - 'packaging/appimage/Containerfile'
+      - 'packaging/appimage/build.sh'
+      - 'packaging/appimage/build-in-container.sh'
+      - 'rust-toolchain.toml'
+      - 'third_party/open-svpflow/rust-toolchain.toml'
+      - 'Cargo.lock'
+      - 'third_party/open-svpflow/Cargo.lock'
     tags: ['v*']
   workflow_dispatch:
 
@@ -20,6 +42,9 @@ jobs:
   appimage:
     runs-on: ubuntu-latest
     timeout-minutes: 120
+    permissions:
+      contents: read
+      packages: read
     steps:
       - uses: actions/checkout@v4
         with:
@@ -37,10 +62,9 @@ jobs:
             exit 1
           fi
 
-      # The container build (image, Python, crates) is the slow part and
-      # its inputs change rarely, so cache the two parts that live in the
-      # workspace between runs. The docker image layers are rebuilt each
-      # time; releases are infrequent enough that it does not matter.
+      # The bundled Python and the crates are the slow parts that live in
+      # the workspace, so cache them between runs. The builder image is
+      # pulled from GHCR below instead.
       - name: Cache the bundled Python and VapourSynth
         uses: actions/cache@v4
         with:
@@ -64,6 +88,26 @@ jobs:
       - name: Free disk space
         run: |
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc
+
+      # The builder image is published to GHCR by appimage-builder.yml
+      # whenever its inputs change, tagged by a hash of them, so a release
+      # normally only pulls it. The local build is the fallback for before
+      # the first publish, for forks (whose token cannot read this repo's
+      # package), and for an outage: it is the same build, unchanged.
+      - name: Pull the builder image
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          hash=$(cat packaging/appimage/Containerfile rust-toolchain.toml third_party/open-svpflow/rust-toolchain.toml | sha256sum | cut -c1-16)
+          image="ghcr.io/$GITHUB_REPOSITORY/rsimgv-appimage-builder:builder-$hash"
+          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin \
+            || echo "::warning::GHCR login failed; pulling anonymously"
+          if docker pull "$image"; then
+            docker tag "$image" rsimgv-appimage-builder
+            echo "RSIMGV_APPIMAGE_SKIP_IMAGE_BUILD=1" >> "$GITHUB_ENV"
+          else
+            echo "::warning::could not pull $image, building it locally instead"
+          fi
 
       - name: Build the AppImage
         env:
