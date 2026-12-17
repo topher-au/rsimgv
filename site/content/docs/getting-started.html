@@ -1,16 +1,13 @@
 title: Getting started
 desc: Requirements, building and installing rsimgv, and what happens the first time you run it.
 ---
-<p class="lead">rsimgv is published as an AppImage and a Flatpak, and is built from source with Meson, which runs Cargo for you. An Arch Linux package recipe is included for those who prefer a package.</p>
+<p class="lead">rsimgv is published as an AppImage, and is built from source with Meson, which runs Cargo for you. An Arch Linux package recipe is included for those who prefer a package.</p>
 
-<h2 id="prebuilt">AppImage and Flatpak</h2>
-<p>Each version on the <a href="https://github.com/topher-au/rsimgv/releases">releases page</a> has an AppImage, a Flatpak bundle and a source archive. Separate workflows build them when a <code>v*</code> tag is pushed.</p>
+<h2 id="prebuilt">AppImage</h2>
+<p>Each version on the <a href="https://github.com/topher-au/rsimgv/releases">releases page</a> has an AppImage and a source archive. Separate workflows build them when a <code>v*</code> tag is pushed.</p>
 <pre><code>chmod +x rsimgv-*.AppImage
-./rsimgv-*.AppImage ~/Pictures
-
-flatpak install --user rsimgv.flatpak
-flatpak run au.topher.rsimgv ~/Pictures</code></pre>
-<p>The AppImage bundles GTK, libadwaita, mpv, OpenCV and the Python that runs plugins, but not glibc, so it needs glibc 2.41 or newer, as in Debian 13, where it is built. The Flatpak uses the GNOME 50 runtime and can read the whole filesystem, but cannot start programs installed on the host. Both run Python plugins.</p>
+./rsimgv-*.AppImage ~/Pictures</code></pre>
+<p>The AppImage bundles GTK, libadwaita, mpv and the Python that runs plugins, but not glibc, so it needs glibc 2.43 or newer, as in Debian 14, where it is built.</p>
 
 
 <h2>Requirements for building</h2>
@@ -22,8 +19,7 @@ flatpak run au.topher.rsimgv ~/Pictures</code></pre>
   <li>GTK 4.14 or newer with development headers (<code>gtk4</code>)</li>
   <li>libadwaita 1.6 or newer (<code>libadwaita-1</code>)</li>
   <li>libmpv 2.0 or newer (<code>mpv</code>), which videos are played with</li>
-  <li>OpenCV 4.5 or newer (<code>opencv</code>), with Clang (<code>clang</code>) so the Rust bindings can generate against it</li>
-  <li><code>sassc</code>, to compile the stylesheets</li>
+    <li><code>sassc</code>, to compile the stylesheets</li>
   <li><code>glib-compile-resources</code> and <code>glib-compile-schemas</code>, which are part of GLib</li>
 </ul>
 <h3>Optional</h3>
@@ -51,7 +47,7 @@ meson install -C builddir</code></pre>
 </dl>
 
 <h2 id="arch-linux">Arch Linux</h2>
-<p>A <code>PKGBUILD</code> lives in <code>packaging/arch/</code>. It depends on <code>gtk4</code>, <code>libadwaita</code>, <code>mpv</code>, <code>opencv</code> and <code>glib2</code>, and builds from the archive that <code>dist.sh</code> writes beside it:</p>
+<p>A <code>PKGBUILD</code> lives in <code>packaging/arch/</code>. It depends on <code>gtk4</code>, <code>libadwaita</code>, <code>mpv</code> and <code>glib2</code>, and builds from the archive that <code>dist.sh</code> writes beside it:</p>
 <pre><code>scripts/dist.sh
 cd packaging/arch
 makepkg -si</code></pre>

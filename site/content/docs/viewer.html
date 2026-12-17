@@ -71,7 +71,7 @@ desc: Opening, fitting, zooming, rotating and panning pictures in rsimgv, plus t
 <dl>
   <dt><code>nearest</code></dt><dd>Keeps pixels sharp. Good for pixel art.</dd>
   <dt><code>linear</code></dt><dd>Smooths them. This is the default and is done by GTK.</dd>
-  <dt><code>cubic</code></dt><dd>Smooths them with more detail. Done by OpenCV.</dd>
+  <dt><code>cubic</code></dt><dd>Smooths them with more detail. Done by the built-in resampler.</dd>
   <dt><code>linear-sharp</code>, <code>cubic-sharp</code></dt><dd>As above, then sharpened with an unsharp mask.</dd>
 </dl>
 <p>When a picture is enlarged, <em>Smooth upscaling</em> (<code>image.smooth-upscaling</code>) chooses between smoothing the pixels and drawing them as blocks, which uses nearest.</p>

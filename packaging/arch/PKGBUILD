@@ -18,12 +18,10 @@ depends=(
   'gtk4>=4.14'
   'libadwaita>=1.6'
   'mpv'
-  'opencv'
   'glib2'
 )
 makedepends=(
   'cargo'
-  'clang'
   'meson'
   'ninja'
   'pkgconf'

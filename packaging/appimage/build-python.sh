@@ -4,12 +4,11 @@
 #   packaging/appimage/build-python.sh WORK
 #
 # The interpreter is built from a pinned tarball, not taken from the distribution, so that its version does not change
-# with the build environment: the Flatpak runs on the GNOME runtime's CPython, and PYTHON_VERSION must stay on the
-# same minor version as that. The result is kept between runs and only rebuilt
+# with the build environment. The result is kept between runs and only rebuilt
 # when the pinned versions change.
 #
 # CPython 3.13 does not support OpenSSL 4, so where a distribution ships it beside OpenSSL 3 (Arch's openssl-3
-# package), the interpreter is built against that one. Debian 13 has OpenSSL 3.5 alone.
+# package), the interpreter is built against that one. Debian has OpenSSL 3 alone.
 # Needs what install-deps.sh installs: a compiler, curl, and the development files of OpenSSL, libffi, zlib, bzip2, xz,
 # sqlite, expat, cairo and GObject introspection.
 set -euo pipefail

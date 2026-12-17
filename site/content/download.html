@@ -1,12 +1,11 @@
 title: Download
-desc: Download an AppImage or Flatpak, package rsimgv for Arch Linux, or build it from source.
+desc: Download an AppImage, package rsimgv for Arch Linux, or build it from source.
 ---
 <h1>Get rsimgv</h1>
-<p class="lead">rsimgv is in early development. Each version is published on GitHub with an AppImage, a Flatpak bundle and a source archive. It also builds with Meson, and an Arch Linux package recipe is included in the repository.</p>
+<p class="lead">rsimgv is in early development. Each version is published on GitHub with an AppImage and a source archive. It also builds with Meson, and an Arch Linux package recipe is included in the repository.</p>
 
 <div class="cards">
-  <div class="card"><h3>AppImage</h3><p>A single file that bundles GTK, libadwaita, mpv and OpenCV. It needs glibc 2.41 or newer, as in Debian 13.</p><p><a class="more" href="https://github.com/topher-au/rsimgv/releases/latest">Latest release →</a></p></div>
-  <div class="card"><h3>Flatpak</h3><p>A bundle built on the GNOME 50 runtime, installed with <code>flatpak install --user rsimgv.flatpak</code>.</p><p><a class="more" href="https://github.com/topher-au/rsimgv/releases/latest">Latest release →</a></p></div>
+  <div class="card"><h3>AppImage</h3><p>A single file that bundles GTK, libadwaita and mpv. It needs glibc 2.43 or newer, as in Debian 14.</p><p><a class="more" href="https://github.com/topher-au/rsimgv/releases/latest">Latest release →</a></p></div>
   <div class="card"><h3>Source</h3><p>Clone the repository from GitHub.</p><p><a class="more" href="https://github.com/topher-au/rsimgv">github.com/topher-au/rsimgv →</a></p></div>
   <div class="card"><h3>Build and install</h3><p>Meson wraps the Rust build, compiles the stylesheets, builds the SVP plugins and installs the schema, icons and bundled plugins.</p><a class="more" href="docs/getting-started.html">Getting started →</a></div>
   <div class="card"><h3>Arch Linux</h3><p><code>packaging/arch/PKGBUILD</code> builds a package from a source archive that <code>scripts/dist.sh</code> writes.</p><a class="more" href="docs/getting-started.html#arch-linux">Package recipe →</a></div>
@@ -14,7 +13,7 @@ desc: Download an AppImage or Flatpak, package rsimgv for Arch Linux, or build i
 
 <h2>Build from source</h2>
 <ol class="steps">
-  <li><strong>Install the build dependencies</strong><br>Rust with <code>cargo</code>, a C compiler and <code>pkg-config</code>, Meson 1.2+ and Ninja, GTK 4.14+, libadwaita 1.6+, libmpv, OpenCV 4.5+ with Clang, and <code>sassc</code>.</li>
+  <li><strong>Install the build dependencies</strong><br>Rust with <code>cargo</code>, a C compiler and <code>pkg-config</code>, Meson 1.2+ and Ninja, GTK 4.14+, libadwaita 1.6+, libmpv, and <code>sassc</code>.</li>
   <li><strong>Build</strong>
 <pre><code>meson setup builddir --prefix=/usr/local
 meson compile -C builddir</code></pre></li>
@@ -24,7 +23,7 @@ meson compile -C builddir</code></pre></li>
 <pre><code>rsimgv ~/Pictures</code></pre></li>
 </ol>
 
-<div class="callout"><strong>Plugins in the AppImage and Flatpak</strong><p>Both include Python plugin support, so the bundled plugins, including the MCP server, work in all of them. The Flatpak runs in a sandbox and cannot start programs installed on your system, so plugins that need them, such as AI Upscale, do not work there.</p></div>
+<div class="callout"><strong>Plugins in the AppImage</strong><p>It includes Python plugin support, so the bundled plugins, including the MCP server, work in it.</p></div>
 
 <div class="callout warn"><strong>Early development</strong><p>Expect rough edges. General file operations such as copy and move are not built yet, apart from deleting a playlist item from disk, and the application is still changing quickly. Python plugins need <code>python3-embed</code> and <code>pygobject-3.0</code> at build time; without them the rest of rsimgv still works.</p></div>
 

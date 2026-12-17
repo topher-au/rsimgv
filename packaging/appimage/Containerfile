@@ -1,8 +1,25 @@
-# The AppImage's build environment: Debian 13, so the bundle needs glibc 2.41 or newer on the host.
-# Built and run by build-in-container.sh.
-FROM docker.io/library/debian:trixie
+# The AppImage's build environment: Debian 14 (forky), so the bundle needs glibc 2.43 or newer on the host.
+# Built locally by build-in-container.sh; the appimage-builder workflow publishes it to Docker Hub
+# (topherau/rsimgv-appimage-builder) and the release workflow pulls it from there.
+#
+# Forky rather than Debian 13: 13's GTK 4.18 segfaults in gtk_init on compositors advertising
+# linux-dmabuf v6 (KWin does), because it binds v6 but that version no longer sends the main_device
+# event its dmabuf-feedback handling dereferences. GTK 4.20+ binds at most v5, and forky ships 4.24.
+#
+# The Rust toolchain is imported from the official Rust image instead of being downloaded with rustup
+# here: its layers pull already-compressed from the registry, where a rustup install downloads and
+# unpacks the same toolchain again on every cold build. There is no rust image for forky yet, so the
+# trixie one is imported; its binaries need only glibc 2.41 symbols and run on forky's 2.43.
+# RUST_VERSION tracks rust-toolchain.toml; build-in-container.sh and the workflows pass it.
+ARG RUST_VERSION=1.99.1
+FROM docker.io/library/rust:${RUST_VERSION}-trixie AS rust
+FROM docker.io/library/debian:forky
 ARG RUST_TOOLCHAINS
+COPY --from=rust /usr/local/rustup /opt/rustup
+COPY --from=rust /usr/local/cargo /opt/cargo
 COPY install-deps.sh /tmp/install-deps.sh
 ENV CARGO_HOME=/opt/cargo RUSTUP_HOME=/opt/rustup PATH=/opt/cargo/bin:$PATH
-# The build runs as an ordinary user, which cannot install a toolchain, so every one a build asks for is installed here.
+# The build runs as an ordinary user, which cannot install a toolchain, so every one a build asks for beyond
+# the imported default is installed here (the SVP plugins pin one of their own). install-deps.sh finds the
+# imported rustup on PATH and skips its own installation.
 RUN /tmp/install-deps.sh && for toolchain in $RUST_TOOLCHAINS; do rustup toolchain install "$toolchain" --profile minimal; done
