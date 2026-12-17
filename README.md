@@ -128,7 +128,7 @@ The easiest way to run rsimgv is the prebuilt AppImage from the
 
 <div align="center">
 
-[![Download rsimgv for Linux](https://img.shields.io/github/v/release/topher-au/rsimgv?style=for-the-badge&label=Download&labelColor=24292f&color=0969da)](https://github.com/topher-au/rsimgv/releases/latest/download/rsimgv-26.12.0-x86_64.AppImage)
+[![Download rsimgv for Linux](https://img.shields.io/github/v/release/topher-au/rsimgv?style=for-the-badge&label=Download&labelColor=24292f&color=0969da&logo=linux&logoColor=white)](https://github.com/topher-au/rsimgv/releases/latest)
 
 </div>
 
