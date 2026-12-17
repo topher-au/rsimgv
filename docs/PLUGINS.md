@@ -1,12 +1,13 @@
 # Plugins
 
 rsimgv can load Python plugins that add actions, keybindings, menus, events, sidebar panels and filesystems. The
-plugin system is optional at build time (`-Dpython=auto|enabled|disabled`) and is enabled by default when
-`python3-embed` and `pygobject-3.0` are found.
+plugin system is optional at build time (the `python` Cargo feature, on by default; build with
+`--no-default-features` to leave it out) and needs Python 3 development headers and PyGObject
+(`pygobject-3.0`).
 
 The bundled **LLM Screenshot** plugin is installed with the application. It sends the viewer's current
 picture or video frame to an OpenAI-compatible vision model and shows the description in an overlay
-notification. Configure it on **Preferences → Integration → Plugins**.
+notification. Configure it on **Preferences → Plugins**.
 
 ## Writing your first plugin
 
@@ -73,7 +74,7 @@ the viewer changes to. The reference sections below explain each part.
    ```
 
 4. **Run it.** Start `rsimgv` from the shell where you set `RSIMGV_PLUGINS`, with `--verbose` to see the log.
-   Open **Preferences → Integration → Plugins**: Hello is listed there. Open a picture and press <kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>G</kbd>. The key can be changed in the
+   Open **Preferences → Plugins**: Hello is listed there. Open a picture and press <kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>G</kbd>. The key can be changed in the
    keybinding editor, where the action is named `plugin.com.example.hello.greet`.
 
 5. **Edit and reload.** Change the notification text and save. With reloading allowed and `plugins.auto-reload` on, the plugin reloads on its own; otherwise send `plugins.reload` over the remote control server. A plugin action
