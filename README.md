@@ -87,9 +87,18 @@ See the [documentation](https://topher-au.github.io/rsimgv/docs/index.html) for 
 
 ### Prebuilt packages
 
-An AppImage build is attached to each version on the
-[releases page](https://github.com/topher-au/rsimgv/releases). It includes Python plugin support, so the
+An AppImage build, along with Arch and Debian packages, is attached to each version on the
+[releases page](https://github.com/topher-au/rsimgv/releases). The AppImage includes Python plugin support, so the
 bundled plugins, including the MCP server, work in it.
+
+### Debian
+
+```sh
+sudo apt install ./rsimgv-VERSION-ARCH.deb
+```
+
+The `.deb` is built on Debian 13. To build it yourself, install the build dependencies with
+`packaging/debian/install-deps.sh` (as root), then run `packaging/debian/build.sh dist`.
 
 ### Arch Linux
 
@@ -197,10 +206,10 @@ lists every method. The TCP and HTTP transports require an IPC token, generated 
 
 Tests need a display. On a machine without one, run them under `xvfb-run -a`.
 
-Pushing a `v*` tag builds the source archive and an AppImage in separate GitHub workflows and attaches
-each to the release. The AppImage workflow also runs on pushes to `main` that touch the build, to keep its
-caches warm in the default branch's scope, which tag builds can restore from. The website in
-[`site/`](site) is a static site built by `python3 site/build.py`.
+Pushing a `v*` tag builds the source archive, an AppImage, an Arch package and a Debian package in
+separate GitHub workflows and attaches each to the release. The AppImage workflow also runs on pushes to
+`main` that touch the build, to keep its caches warm in the default branch's scope, which tag builds can restore
+from. The website in [`site/`](site) is a static site built by `python3 site/build.py`.
 
 ## Project layout
 
@@ -228,7 +237,7 @@ data/
   rsimgv.gresource.xml  bundle manifest
 build-aux/           build helpers that run cargo from Meson
 clients/open-webui/  an Open WebUI tool that speaks the remote control interface
-packaging/           Arch and AppImage recipes
+packaging/           Arch, Debian and AppImage recipes
 site/                the website and documentation
 ```
 

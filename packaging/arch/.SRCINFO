@@ -13,6 +13,8 @@ pkgbase = rsimgv
 	depends = libadwaita>=1.6
 	depends = mpv
 	depends = glib2
+	depends = python
+	depends = python-gobject
 	options = !lto
 	source = rsimgv-0.1.3.tar.gz
 	sha256sums = SKIP

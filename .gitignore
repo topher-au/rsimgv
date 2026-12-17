@@ -3,6 +3,7 @@
 /target/
 /build/
 /build-appimage*/
+/build-debian/
 /dist/
 # Packaging outputs
 /packaging/arch/src/

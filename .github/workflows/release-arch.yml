@@ -1,0 +1,74 @@
+name: release-arch
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# A newer push to the same ref replaces a run still going; a tag ref is
+# pushed once, so this never cancels a release build in practice.
+concurrency:
+  group: release-arch-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  arch:
+    runs-on: ubuntu-latest
+    container: archlinux:latest
+    steps:
+      # actions/checkout needs git in the container before it can check out. The packages are the PKGBUILD's
+      # depends and makedepends, which makepkg would install itself with -s but for running as root.
+      - name: Install build dependencies
+        run: |
+          pacman -Syu --noconfirm --needed \
+            base-devel cargo git meson ninja pkgconf sassc \
+            glib2 gtk4 libadwaita mpv python python-gobject
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - name: Check the tag matches the project version
+        if: startsWith(github.ref, 'refs/tags/')
+        run: |
+          version=$(scripts/version.sh)
+          if [ "v$version" != "$GITHUB_REF_NAME" ]; then
+            echo "error: tag $GITHUB_REF_NAME does not match the Cargo.toml version $version" >&2
+            exit 1
+          fi
+      - name: Build the source archive
+        run: scripts/dist.sh
+      - name: Build the Arch package
+        # makepkg refuses to run as root, so it runs as builder; the workspace is handed to it so that
+        # makepkg can write src/ and pkg/ beside the PKGBUILD.
+        run: |
+          useradd --create-home builder
+          chown -R builder "$GITHUB_WORKSPACE"
+          su builder -c 'cd packaging/arch && makepkg -Cf'
+      - uses: actions/upload-artifact@v4
+        with:
+          name: arch
+          path: packaging/arch/*.pkg.tar.zst
+          if-no-files-found: error
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/')
+    needs: arch
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: arch
+          path: dist
+      - name: Attach to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          # The release workflows run in parallel; whichever finishes first creates the release.
+          gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1 \
+            || gh release create "$GITHUB_REF_NAME" --title "$GITHUB_REF_NAME" --generate-notes --verify-tag \
+            || gh release view "$GITHUB_REF_NAME" >/dev/null
+          gh release upload "$GITHUB_REF_NAME" dist/*.pkg.tar.zst --clobber
