@@ -248,14 +248,18 @@ done
 # mpv dlopens libvsscript by name when its vapoursynth filter is used, trying
 # libvapoursynth-script.so first. Both names link to the bundled copy in the interpreter's
 # site-packages, so it comes from the bundle and not from the host, whose libpython may be
-# another minor than the bundled interpreter's. libvapoursynth.so.4 sits beside it for the
-# SVP plugins rsimgv writes to the runtime directory and loads through VapourSynth: they are
-# far from usr/lib, so the loader must be able to find the core library there.
+# another minor than the bundled interpreter's.
+#
+# Deliberately not linked into usr/lib alongside them: libvapoursynth.so.4. VapourSynth finds
+# its filter libraries (libvapoursynthfilters.so and variants) in the directory its core
+# library was loaded from, so a usr/lib symlink would send it looking there and fail fatally.
+# Nothing needs the symlink either: the python module finds the core through its $ORIGIN
+# rpath in site-packages, libvsscript loads the core beside itself, and the SVP plugins
+# rsimgv writes to the runtime directory take the VapourSynth API from the host core rather
+# than linking it.
 vs_dir="python$py_minor/site-packages/vapoursynth"
 ln -sf "$vs_dir/libvsscript.so" "$lib/libvsscript.so"
 ln -sf "$vs_dir/libvsscript.so" "$lib/libvapoursynth-script.so"
-ln -sf "$vs_dir/libvapoursynth.so.4" "$lib/libvapoursynth.so.4"
-ln -sf "$vs_dir/libvapoursynth.so.4" "$lib/libvapoursynth.so"
 
 # Download linuxdeploy and its GTK plugin once, then run them extracted: CI-style containers
 # have no FUSE to mount an AppImage. The downloads run here rather than in the background;
@@ -355,9 +359,13 @@ grep -a -qi vapoursynth "$appdir/usr/lib/libmpv.so.2" || {
     echo "the bundled libmpv has no vapoursynth filter support; SVP would not work" >&2
     exit 1
 }
-env -i HOME=/tmp PATH="$appdir/usr/bin:/usr/bin:/bin" \
-    LD_LIBRARY_PATH="$lib" GI_TYPELIB_PATH="$typelibs" \
-    "$appdir/usr/bin/python3" -I -c '
+# The import check runs on a tree rooted at $1 (AppDir below, the extracted AppImage after
+# packaging): the bundled interpreter must import what plugins and SVP need, including
+# creating a VapourSynth core, which is what loads the filter libraries.
+import_checks() {
+    env -i HOME=/tmp PATH="$1/usr/bin:/usr/bin:/bin" \
+        LD_LIBRARY_PATH="$1/usr/lib" GI_TYPELIB_PATH="$1/usr/lib/girepository-1.0" \
+        "$1/usr/bin/python3" -I -c '
 import cairo, gi, vapoursynth as vs
 gi.require_version("Gtk", "4.0")
 gi.require_version("Adw", "1")
@@ -366,10 +374,23 @@ import http.server, sqlite3, ssl, zipfile
 assert vs.core, "VapourSynth core did not load"
 print("bundled python, PyGObject, cairo and VapourSynth import cleanly")
 '
+}
+import_checks "$appdir"
 
 # linuxdeploy writes the AppImage into its working directory, so this run (like the extraction
 # and the deploy above) happens in the tools directory and the result is moved out of it.
 (cd "$tools" && "$tools/squashfs-root/AppRun" "${deploy_args[@]}" --output appimage)
+
+# Verify what was actually packaged, not just the AppDir it was packaged from: the second
+# linuxdeploy run can change usr/lib under the symlinks above, and an AppDir that imports
+# cleanly has shipped an AppImage whose VapourSynth core could not find its filters. Extract
+# the AppImage and run the same imports plus the binary's own --version through its AppRun.
+verify_dir=$work/verify-appimage
+rm -rf "$verify_dir"
+mkdir -p "$verify_dir"
+(cd "$verify_dir" && "$tools/rsimgv-$version-x86_64.AppImage" --appimage-extract > /dev/null)
+import_checks "$verify_dir/squashfs-root"
+env -i HOME=/tmp PATH="/usr/bin:/bin" "$verify_dir/squashfs-root/AppRun" --version
 
 mv "$tools/rsimgv-$version-x86_64.AppImage" "$out/"
 chmod +x "$out/rsimgv-$version-x86_64.AppImage"
