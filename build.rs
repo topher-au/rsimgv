@@ -232,7 +232,40 @@ fn generate_svp_plugins(manifest_dir: &Path, out_dir: &Path) {
     println!("cargo:rustc-env=RSIMGV_SVP_PLUGINS={}", plugins_dir.display());
 }
 
+/// Checks that the version Cargo.toml declares follows rsimgv's calendar scheme, YY.MM.R: the
+/// two-digit year, the month, and the revision within the month starting at 0, so 26.12.0 is
+/// December 2026's first release. Months 1-9 carry no leading zero, as Cargo versions must be
+/// valid SemVer. Every consumer (`--version`, the preferences, plugins, the website, the
+/// AppImage name and the release tag) derives the version from Cargo.toml, so this is the one
+/// place the shape is enforced.
+fn check_version() {
+    let version = std::env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| {
+        panic!("CARGO_PKG_VERSION is not set in the build script environment; Cargo sets it for every build script")
+    });
+    let mut parts = version.split('.');
+    let valid = match (parts.next(), parts.next(), parts.next(), parts.next()) {
+        (Some(year), Some(month), Some(revision), None) => {
+            let digits = |part: &str| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit());
+            year.len() == 2
+                && digits(year)
+                && digits(month)
+                && !month.starts_with('0')
+                && month.parse::<u32>().is_ok_and(|month| (1..=12).contains(&month))
+                && digits(revision)
+        }
+        _ => false,
+    };
+    if !valid {
+        panic!(
+            "rsimgv is versioned by calendar as YY.MM.R (two-digit year, month, revision within \
+             the month starting at 0, e.g. 26.12.0 for December 2026's first release; months 1-9 \
+             have no leading zero), but Cargo.toml's version is {version:?}"
+        );
+    }
+}
+
 fn main() {
+    check_version();
     ensure_embedded_assets();
     println!("cargo:rerun-if-changed=native/backend.c");
 

@@ -279,7 +279,7 @@ rsimgv.ui.disconnect_all()
 
 rsimgv.notify(text, level="info", seconds=4)
 rsimgv.request_reload()
-rsimgv.__version__            # the version of rsimgv, such as "1.2.3"
+rsimgv.__version__            # the version of rsimgv, such as "26.12.0"
 rsimgv.action_done(result, token=None)
 
 rsimgv.vfs.open(uri) -> file          # any location, read-only: read, seek, tell, close
