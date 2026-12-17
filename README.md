@@ -122,8 +122,12 @@ See the [documentation](https://topher-au.github.io/rsimgv/docs/index.html) for 
 
 ### AppImage
 
-A self-contained AppImage can be built inside an Arch container, so the build does not depend on the
-host's distribution or Python:
+The easiest way to run rsimgv is the prebuilt AppImage from the
+[latest release](https://github.com/topher-au/rsimgv/releases/latest): download
+`rsimgv-<version>-x86_64.AppImage`, make it executable (`chmod +x`) and run it — nothing to install.
+
+To build your own instead, a self-contained AppImage can be built inside an Arch container, so the build
+does not depend on the host's distribution or Python:
 
 ```sh
 packaging/appimage/build-in-container.sh
