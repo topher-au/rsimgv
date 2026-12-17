@@ -1,9 +1,7 @@
 //! Compiles the GSettings backend's GObject subclass (native/backend.c) into the crate.
 //!
-//! The crate also embeds the GResource bundle and the SVP plugins. The Meson build produces
-//! those and passes their locations through `RSIMGV_GRESOURCE` / `RSIMGV_SVP_PLUGINS`; a plain
-//! Cargo build has no Meson, so when either variable is absent the missing artifact is generated
-//! into `OUT_DIR` here and its path is passed to the crate with `cargo:rustc-env`.
+//! The crate also embeds the GResource bundle and the SVP plugins, so both are generated into
+//! `OUT_DIR` here and their paths are passed to the crate with `cargo:rustc-env`.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -60,12 +58,6 @@ fn pkg_config_cflags(build: &mut cc::Build, package: &str) {
     }
 }
 
-/// Whether the environment variable `name` is set to a non-empty value. An empty value cannot
-/// name a bundle or a directory, so it is treated as absent and the fallback below replaces it.
-fn env_is_set(name: &str) -> bool {
-    std::env::var_os(name).map_or(false, |value| !value.is_empty())
-}
-
 /// The value of a variable Cargo always sets for build scripts (`CARGO_MANIFEST_DIR`, `OUT_DIR`).
 fn build_script_path(name: &str) -> PathBuf {
     std::env::var_os(name)
@@ -120,37 +112,24 @@ fn run_command(command: &mut Command, description: &str) {
     }
 }
 
-/// Generates whichever embedded artifact the Meson environment has not already provided.
-///
-/// Each variable is handled on its own: the Meson and `dev.sh` flows set both and are left
-/// untouched, while a plain `cargo build` sets neither and gets both from `OUT_DIR`.
-/// `rerun-if-env-changed` is emitted unconditionally so that switching between the two flows
-/// reruns this script instead of reusing the other flow's `cargo:rustc-env` lines.
+/// Generates the embedded assets the crate embeds: the GResource bundle and the SVP plugins.
 fn ensure_embedded_assets() {
-    println!("cargo:rerun-if-env-changed=RSIMGV_GRESOURCE");
-    println!("cargo:rerun-if-env-changed=RSIMGV_SVP_PLUGINS");
-
     let manifest_dir = build_script_path("CARGO_MANIFEST_DIR");
     let out_dir = build_script_path("OUT_DIR");
 
-    if !env_is_set("RSIMGV_GRESOURCE") {
-        generate_gresource(&manifest_dir, &out_dir);
-    }
-    if !env_is_set("RSIMGV_SVP_PLUGINS") {
-        generate_svp_plugins(&manifest_dir, &out_dir);
-    }
+    generate_gresource(&manifest_dir, &out_dir);
+    generate_svp_plugins(&manifest_dir, &out_dir);
 }
 
-/// Replicates Meson's `gnome.compile_resources(..., gresource_bundle: true)` step for a plain
-/// Cargo build: compile `data/style/main.scss` to the `style.css` the resource description aliases,
-/// then bundle `data/rsimgv.gresource.xml` with `glib-compile-resources`, searching `data/` for the
-/// UI files and icons and `OUT_DIR` for the stylesheet, as Meson's `source_dir` does.
+/// Compiles `data/style/main.scss` to the `style.css` the resource description aliases, then
+/// bundles `data/rsimgv.gresource.xml` with `glib-compile-resources`, searching `data/` for the
+/// UI files and icons and `OUT_DIR` for the stylesheet.
 fn generate_gresource(manifest_dir: &Path, out_dir: &Path) {
     let xml = manifest_dir.join("data/rsimgv.gresource.xml");
     if !xml.is_file() {
         panic!(
-            "RSIMGV_GRESOURCE is not set and no resource description was found at {}; \
-             a plain Cargo build needs data/rsimgv.gresource.xml beside Cargo.toml",
+            "no resource description was found at {}; \
+             the build needs data/rsimgv.gresource.xml beside Cargo.toml",
             xml.display()
         );
     }
@@ -162,15 +141,15 @@ fn generate_gresource(manifest_dir: &Path, out_dir: &Path) {
     let main_scss = manifest_dir.join("data/style/main.scss");
     if !main_scss.is_file() {
         panic!(
-            "RSIMGV_GRESOURCE is not set and no stylesheet entry point was found at {}; \
-             a plain Cargo build needs data/style/main.scss beside Cargo.toml",
+            "no stylesheet entry point was found at {}; \
+             the build needs data/style/main.scss beside Cargo.toml",
             main_scss.display()
         );
     }
     let style_css = out_dir.join("style.css");
     let mut command = Command::new("sassc");
     command.arg("--style=expanded").arg(&main_scss).arg(&style_css);
-    run_command(&mut command, "sassc (to compile data/style/main.scss for a plain Cargo build)");
+    run_command(&mut command, "sassc (to compile data/style/main.scss)");
 
     let bundle = out_dir.join("rsimgv.gresource");
     let mut command = Command::new("glib-compile-resources");
@@ -182,7 +161,7 @@ fn generate_gresource(manifest_dir: &Path, out_dir: &Path) {
         .arg(&xml);
     run_command(
         &mut command,
-        "glib-compile-resources (to bundle data/rsimgv.gresource.xml for a plain Cargo build)",
+        "glib-compile-resources (to bundle data/rsimgv.gresource.xml)",
     );
     if !bundle.is_file() {
         panic!("glib-compile-resources reported success but did not create {}", bundle.display());
@@ -190,20 +169,19 @@ fn generate_gresource(manifest_dir: &Path, out_dir: &Path) {
     println!("cargo:rustc-env=RSIMGV_GRESOURCE={}", bundle.display());
 }
 
-/// Replicates the Meson `svpflow` custom target for a plain Cargo build: build open-svpflow's
-/// VapourSynth plugins from `third_party/open-svpflow` and copy the libraries beside each other
-/// in `OUT_DIR`, for `include_bytes!` to embed. The inner Cargo build runs with a target directory
-/// under `OUT_DIR`, separate from the outer build's, so the two Cargo processes cannot contend for
-/// the lock on the outer target directory; clearing `CARGO_ENCODED_RUSTFLAGS` keeps the outer
-/// build's encoded flags out of this one, leaving the SSSE3 flag appended below in control.
+/// Builds open-svpflow's VapourSynth plugins from `third_party/open-svpflow` and copies the
+/// libraries beside each other in `OUT_DIR`, for `include_bytes!` to embed. The inner Cargo
+/// build runs with a target directory under `OUT_DIR`, separate from the outer build's, so the
+/// two Cargo processes cannot contend for the lock on the outer target directory; clearing
+/// `CARGO_ENCODED_RUSTFLAGS` keeps the outer build's encoded flags out of this one, leaving the
+/// SSSE3 flag appended below in control.
 fn generate_svp_plugins(manifest_dir: &Path, out_dir: &Path) {
     let source = manifest_dir.join("third_party/open-svpflow");
     let source_manifest = source.join("Cargo.toml");
     if !source_manifest.is_file() {
         panic!(
-            "RSIMGV_SVP_PLUGINS is not set and the open-svpflow submodule was not found at {} \
-             (expected {}); run `git submodule update --init` to fetch it, \
-             or build through Meson or dev.sh",
+            "the open-svpflow submodule was not found at {} (expected {}); \
+             run `git submodule update --init` to fetch it",
             source.display(),
             source_manifest.display()
         );
@@ -219,8 +197,8 @@ fn generate_svp_plugins(manifest_dir: &Path, out_dir: &Path) {
     let cargo = std::env::var_os("CARGO")
         .filter(|value| !value.is_empty())
         .unwrap_or_else(|| std::ffi::OsString::from("cargo"));
-    // As in build-aux/svpflow-build.sh: RUSTFLAGS replaces the target-cpu in open-svpflow's own
-    // Cargo config, and svpflow1 only imports some SSE2 intrinsics with SSSE3 or AVX2 enabled.
+    // RUSTFLAGS replaces the target-cpu in open-svpflow's own Cargo config, and svpflow1 only
+    // imports some SSE2 intrinsics with SSSE3 or AVX2 enabled.
     let mut rustflags = std::env::var_os("RUSTFLAGS").unwrap_or_default();
     if !rustflags.is_empty() {
         rustflags.push(" ");

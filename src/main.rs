@@ -94,7 +94,7 @@ fn location_for_arg(command_line: &gio::ApplicationCommandLine, arg: &std::ffi::
     command_line.create_file_for_arg(arg).path().and_then(|path| path.canonicalize().ok()).map(Location::local)
 }
 
-// Path is provided by the Meson build via RSIMGV_GRESOURCE.
+// Path is provided by build.rs via RSIMGV_GRESOURCE.
 static RESOURCES: &[u8] = include_bytes!(env!("RSIMGV_GRESOURCE"));
 
 fn main() -> glib::ExitCode {
