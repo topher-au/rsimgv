@@ -26,3 +26,12 @@ libc = "0.2"
 
 [build-dependencies]
 cc = "1"
+# open-svpflow's VapourSynth plugins, from git because they are not published to crates.io yet:
+# publishing rsimgv there needs svpflow1 and svpflow2 published upstream first, at the version
+# named here, which `cargo publish` then uses in place of the git specification. The revision
+# is the commit the `v0.1.6` tag points to, which also restored baseline x86-64 builds
+# (before it, svpflow1 only compiled with SSSE3 or AVX2 enabled globally, as open-svpflow's
+# own Cargo config sets, which a dependency does not inherit). They are build dependencies
+# because nothing in the crate calls them: build.rs embeds the cdylibs Cargo builds from them.
+svpflow1 = { version = "0.1.6", git = "https://github.com/Z1xus/open-svpflow", rev = "badc0de43f58be9468edc98631fef612edfbab27" }
+svpflow2 = { version = "0.1.6", git = "https://github.com/Z1xus/open-svpflow", rev = "badc0de43f58be9468edc98631fef612edfbab27" }
