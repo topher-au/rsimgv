@@ -95,9 +95,24 @@ filesystems. They are off until enabled in **Preferences → Plugins**; bundled 
 Stash, describe and upscale pictures, chat about them, serve the SVP socket and provide an MCP server
 (see the table under [Plugins and automation](#plugins-and-automation)).
 
-Around them: a hundred bindable built-in actions (<kbd>F1</kbd> shows them, seven contexts), shell scripts
-on the current item, and remote control over Unix socket, TCP or HTTP with an Open WebUI tool in
-[`clients/open-webui`](clients/open-webui).
+Around them, shell scripts run on the current item, and remote control over Unix socket, TCP or HTTP with
+an Open WebUI tool in [`clients/open-webui`](clients/open-webui) lets other programs drive the app.
+
+### Keybindings
+
+Almost anything you can do has a key, and the assignments are yours to change: a hundred built-in actions,
+your scripts and any plugin actions can each be bound to any chords you like, in the contexts where they
+apply. Press <kbd>F1</kbd> anywhere to see the keys in force there, and edit them under
+**Preferences → Controls**.
+
+- Seven contexts — global, browsing, viewer, image, video, playlist and folder tree. One chord can mean
+  different things in each context, and where contexts overlap the deeper one wins.
+- Each binding chooses its chord, its context and, where the action takes one, a target or value: a move
+  direction, a fit mode, seek seconds, a playback speed, a volume change, a script to run. The editor warns
+  about clashes and says which binding wins; rebinding a chord in the same context replaces the old binding.
+- Bindings are stored in `keybindings.yaml` beside the settings file — only the ones differing from the
+  defaults are written, and the file can be edited by hand. Bindings from older versions are migrated to the
+  current action names, and problems in the file are printed rather than silently ignored.
 
 See the [documentation](https://topher-au.github.io/rsimgv/docs/index.html) for each feature in detail.
 
