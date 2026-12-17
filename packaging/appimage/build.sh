@@ -215,8 +215,8 @@ find "$appdir/usr/share/rsimgv/plugins" -name __pycache__ -prune -exec rm -rf {}
 lib=$appdir/usr/lib
 cp -a "$python/lib/python$py_minor" "$python/lib/libpython$py_minor.so.1.0" "$lib/"
 ln -sf "libpython$py_minor.so.1.0" "$lib/libpython$py_minor.so"
-install -m755 "$python/bin/python3.$py_minor" "$appdir/usr/bin/"
-ln -sf "python3.$py_minor" "$appdir/usr/bin/python3"
+install -m755 "$python/bin/python$py_minor" "$appdir/usr/bin/"
+ln -sf "python$py_minor" "$appdir/usr/bin/python3"
 (
     cd "$lib/python$py_minor"
     rm -rf test idlelib tkinter turtledemo ensurepip config-* lib-dynload/_tkinter* \
