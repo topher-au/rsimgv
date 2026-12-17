@@ -59,8 +59,14 @@ mkdir -p "$out" "$work/cargo-home"
 
 # The build runs as the calling user, so what it leaves in the source tree and the work
 # directory belongs to them, not to root. HOME is /tmp because the container has no user
-# account for the calling uid.
-"$engine" run --rm --user "$(id -u):$(id -g)" \
+# account for the calling uid. Under podman keep-id is needed for that to work at all:
+# without it the container uid maps into the host subuid range, the bind-mounted directories
+# appear owned by an overflow uid, and creating files in them fails.
+userns_args=()
+if [ "$engine" = podman ]; then
+    userns_args+=(--userns="keep-id:uid=$(id -u),gid=$(id -g)")
+fi
+"$engine" run --rm --user "$(id -u):$(id -g)" "${userns_args[@]}" \
     -v "$root:/src" -v "$work:/work" -v "$out:/out" \
     -e HOME=/tmp -e CARGO_HOME=/work/cargo-home -e RSIMGV_APPIMAGE_WORK=/work \
     -w /src \
