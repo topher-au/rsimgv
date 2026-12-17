@@ -205,6 +205,13 @@ lists every method. The TCP and HTTP transports require an IPC token, generated 
 
 Tests need a display. On a machine without one, run them under `xvfb-run -a`.
 
+**Versioning.** rsimgv is versioned by calendar, as `YY.MM.R`: the two-digit year, the month, and the revision
+within the month starting at 0, so `26.12.0` is the first release of December 2026 and `26.12.1` the second.
+Months 1–9 carry no leading zero (`27.1.0`), because Cargo requires valid SemVer, which forbids them. The
+version in `[package]` in `Cargo.toml` is the one place it is written down: `--version`, the preferences'
+About row, `rsimgv.__version__` for plugins, the website, the AppImage file name and the release tag
+(`v26.12.0`) all derive from it, so a release bumps it there (and in `Cargo.lock`) and tags `v<version>`.
+
 The website in [`site/`](site) is a static site built by `python3 site/build.py`.
 
 ## Project layout

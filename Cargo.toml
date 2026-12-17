@@ -1,6 +1,9 @@
 [package]
 name = "rsimgv"
-version = "0.1.4"
+# Calendar versioning: YY.MM.R, the two-digit year, the month, and the revision within
+# the month starting at 0 (26.12.0 is December 2026's first release). Months 1-9 carry
+# no leading zero, because Cargo versions must be valid SemVer. build.rs enforces this.
+version = "26.12.0"
 edition = "2021"
 license = "GPL-3.0-or-later"
 description = "Integrated file explorer and media viewer"

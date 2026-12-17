@@ -644,7 +644,7 @@ dependencies = [
 
 [[package]]
 name = "rsimgv"
-version = "0.1.4"
+version = "26.12.0"
 dependencies = [
  "anyhow",
  "cc",
