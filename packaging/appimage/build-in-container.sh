@@ -1,5 +1,5 @@
 #!/bin/bash
-# Builds the rsimgv AppImage inside a Debian container, so the build does not depend on the
+# Builds the rsimgv AppImage inside an Arch container, so the build does not depend on the
 # host's distribution, toolchain or Python. The image is built from Containerfile (cached
 # between runs), and build.sh runs inside it: it builds a pinned CPython with PyGObject for
 # the Python plugins, VapourSynth against that interpreter for SVP, then rsimgv itself with
@@ -15,6 +15,9 @@
 # the downloaded tools, the built Python and VapourSynth, Cargo's caches and target dir). It
 # is mounted into the container at /work, so it may be anywhere.
 # RSIMGV_APPIMAGE_IMAGE sets the builder image's name (default: rsimgv-appimage-builder).
+# RSIMGV_APPIMAGE_SKIP_IMAGE_BUILD=1 reuses an image already present under that name instead
+# of building it (the release workflow restores one from its cache this way); it is the
+# caller's responsibility that the image matches the current Containerfile and toolchains.
 set -euo pipefail
 
 cd "$(dirname "$0")/../.."
@@ -46,14 +49,18 @@ fi
 if [ ! -f third_party/open-svpflow/Cargo.toml ]; then
     git submodule update --init third_party/open-svpflow
 fi
-toolchains=$(sed -n 's/^channel = "\(.*\)"$/\1/p' \
-    rust-toolchain.toml third_party/open-svpflow/rust-toolchain.toml | sort -u | tr '\n' ' ')
-rust_version=$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)
+if [ -n "${RSIMGV_APPIMAGE_SKIP_IMAGE_BUILD:-}" ]; then
+    echo "RSIMGV_APPIMAGE_SKIP_IMAGE_BUILD is set: reusing the existing $image image"
+else
+    toolchains=$(sed -n 's/^channel = "\(.*\)"$/\1/p' \
+        rust-toolchain.toml third_party/open-svpflow/rust-toolchain.toml | sort -u | tr '\n' ' ')
+    rust_version=$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)
 
-"$engine" build \
-    --build-arg "RUST_VERSION=$rust_version" \
-    --build-arg "RUST_TOOLCHAINS=$toolchains" \
-    -t "$image" -f packaging/appimage/Containerfile packaging/appimage
+    "$engine" build \
+        --build-arg "RUST_VERSION=$rust_version" \
+        --build-arg "RUST_TOOLCHAINS=$toolchains" \
+        -t "$image" -f packaging/appimage/Containerfile packaging/appimage
+fi
 
 mkdir -p "$out" "$work/cargo-home"
 
