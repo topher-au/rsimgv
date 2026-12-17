@@ -186,7 +186,7 @@ SECTIONS = [
         "start.location", "start.directory", "start.last-directory", "start.last-file",
     ]),
     ("Browsing", [
-        "browse.show-hidden", "browse.media-only", "browse.show-images", "browse.show-videos",
+        "browse.show-hidden", "browse.media-only", "browse.show-images", "browse.show-videos", "browse.favourites-only",
         "browse.show-directories", "browse.collapse-on-navigate", "browse.item-size",
         "browse.filename-display", "browse.video-frame-previews", "browse.rating-badges", "browse.remote-titles",
         "browse.info.layout", "browse.info.fields",
@@ -205,6 +205,7 @@ SECTIONS = [
         "viewer.status-bar.shown", "viewer.status-bar.overlay-position",
         "viewer.thumbnail-bar.side", "viewer.thumbnail-bar.shown", "viewer.thumbnail-bar.overlay",
         "viewer.thumbnail-bar.pinned", "viewer.thumbnail-bar.size", "viewer.thumbnail-bar.names",
+        "screenshot.directory", "screenshot.filename",
     ]),
     ("Pictures", [
         "image.fit", "image.keep-fit", "image.original-focus", "image.unlock-minimum-zoom",
@@ -230,6 +231,7 @@ SECTIONS = [
     ("Viewing history", [
         "history.enabled", "history.images", "history.image-seconds", "history.videos",
         "history.video-seconds", "history.video-percent", "history.count-paused", "history.heatmap", "history.heatmap-min-percent", "history.heatmap-per-play", "history.show-stats",
+        "history.dialog-sort-column", "history.dialog-sort-descending",
     ]),
     ("Playlist", [
         "playlist.fetch-in-background", "playlist.repeat", "playlist.shown", "playlist.width",

@@ -28,7 +28,7 @@ script, or drive from another program.
 > **Status:** early development. Browsing, viewing, playlists, plugins and remote control work
 > today. General file operations such as copy and move are not built yet, and the project is still changing quickly.
 
-![rsimgv showing the folder tree, the home folder, and the navigation and path bar](docs/screenshots/main-window.png)
+![rsimgv showing the sidebar with the folder tree rooted at home, the Pictures folder in the thumbnail grid, and the navigation and path bar](docs/screenshots/main-window.png)
 
 ## Contents
 
@@ -38,48 +38,82 @@ script, or drive from another program.
 - [Configuration](#configuration)
 - [Plugins and automation](#plugins-and-automation)
 - [Development](#development)
-- [Project layout](#project-layout)
 - [License](#license)
 
 ## Features
 
-**Browse**
+### Browser
 
-- A folder tree rooted at `/` or home, with bookmarks, tabs and back, forward and up navigation with history.
-- A thumbnail grid with folders first in natural order, adjustable item size, and folder previews that cascade
-  the first pictures and videos inside each folder.
-- Search by name, any attribute, or one attribute such as size, modified time or type, optionally through every
-  folder below the current one.
-- A path bar with clickable breadcrumbs and manual location entry.
-- Servers and devices through GVfs (`sftp://`, `smb://` and so on), and `.zip` and `.cbz` archives opened as
-  folders with a bundled plugin.
+A filesystem browser with a tree-style folder overview and a customizable media view.
 
-**View**
+- Sidebar folder tree rooted at `/` or home, with bookmarks, places, tabs, history and a clickable path bar.
+  Servers and devices come through GVfs (`sftp://`, `smb://` …), archives through the Zip Archives plugin.
+- Thumbnail grid, folders first in natural order: adjustable item size, folder placement, filename display,
+  info fields (size, dates, type, resolution, duration, codec, views, rating …), sorting and filters
+  (hidden files, media only, favourites only). Multi-select, properties, and scripts on the cursor item.
+- Folder previews cascading a folder's first media, video previews as frame sequences or an embedded player,
+  and search by name or attribute, optionally through subfolders.
 
-- A picture viewer with fit modes, zoom, pan, rotate and mirror, a thumbnail bar and preloading of neighbouring
-  pictures.
-- Video playback with libmpv: crop, aspect ratio, a blurred backdrop, a seek display, per-file positions and
-  timed video settings, with optional SVP frame interpolation built from open-svpflow.
-- A slideshow, in order or shuffled, with a countdown you can place and style, and a configurable overlay.
-- Viewing history: how often and for how long each item has been viewed.
+### Media Viewer
 
-**Organise**
+The shared picture/video viewer, reached from browsing or the playlist.
 
-- A playlist from any folder, kept between runs, with shuffle and saved orders. It loads and saves M3U, M3U8,
-  PLS and XSPF, and it can be detached into its own window.
-- Favourites: <kbd>H</kbd> (or the heart button in the video controls) marks the item under the cursor or being viewed.
-  Favourites show a red heart in the browse view and at the right of their name in the playlist, the Favourites place
-  in the sidebar lists them all, and the heart toggle in the header shows only them in the folder being browsed.
-- Scripts: shell commands run on the item under the cursor or the one being viewed.
-- Over 150 actions with keybindings in seven contexts, shown by <kbd>F1</kbd> and editable in the preferences.
+- Thumbnail bar: show/hide, pin or float, dock on any side, resize, with or without names.
+- Optional status bar and a customizable overlay (volume, speed, zoom and status displays, countdown,
+  history, messages) you can place and style.
+- Slideshow in order or shuffled, screenshot saving, viewing history, favourites (<kbd>H</kbd>), star
+  ratings, and tag/performer/property editors where the filesystem supports them.
 
-**Extend**
+### Image Viewer
 
-- Python plugins add actions, keybindings, menus, events, sidebar panels, settings and filesystems. They are off
-  until each is enabled. Bundled plugins open archives, describe pictures with a vision model, upscale them, chat about them, and serve
-  rsimgv over the Model Context Protocol.
-- A remote control interface over a Unix socket, TCP or HTTP, with an Open WebUI tool in
-  [`clients/open-webui`](clients/open-webui).
+- Fit modes — window, width, height, cover (crops the overhang), original size — with fit cycling.
+- Zoom (centre or pointer, adjustable step, remembering placement per picture), pan, rotate in quarter
+  turns, mirror horizontally or vertically.
+- Resampling quality choices, small-image enlargement, neighbour preloading, optional blurred background,
+  and switching to an upscaled copy with side-by-side comparison when one exists.
+
+### Video Viewer
+
+Playback via libmpv (or GTK/GStreamer): play/pause, seek by time, frame or chapter, speed, volume, repeat.
+
+- Framing: automatic or manual crop (lockable per file), aspect ratios, optional blurred backdrop.
+- Optional SVP frame interpolation (embedded open-svpflow or your own SVP plugins), with per-file
+  remembered settings, timed settings from a chosen position, and a choosable thumbnail frame.
+
+### Playlist
+
+- Build with <kbd>I</kbd> from viewed, marked or folder items (recursive, no duplicates); played from where
+  it was left, wrapping at the ends, with shuffle kept alongside the made order.
+- One playlist for all windows, kept between runs as XSPF; loads and saves M3U, M3U8, PLS and XSPF.
+- Searchable, sortable columns, reordering, and docking beside browsing or detaching into its own window.
+
+### Plugins
+
+- Python plugins add actions and keybindings, menus, sidebar/viewer panels, settings, events and whole
+  filesystems of their own (the bundled ones serve `zip://` archives and a Stash server's `stash://`).
+- Off until enabled in **Preferences → Plugins**, where their settings live; reloading while developing is
+  opt-in under the **Advanced** tab.
+- Bundled plugins open archives, browse and sync Stash, describe and upscale pictures, chat about them with
+  voice, serve the SVP socket and provide an MCP server — see the table under
+  [Plugins and automation](#plugins-and-automation).
+- Around them, shell scripts run on the current item, and remote control over Unix socket, TCP or HTTP with
+  an Open WebUI tool in [`clients/open-webui`](clients/open-webui) lets other programs drive the app.
+
+### Keybindings
+
+- Almost anything you can do has a key, and the assignments are yours to change: a hundred built-in actions,
+  your scripts and any plugin actions can each be bound to any chords you like, in the contexts where they
+  apply.
+- Press <kbd>F1</kbd> anywhere to see the keys in force there, and edit them under **Preferences → Controls**.
+
+- Seven contexts — global, browsing, viewer, image, video, playlist and folder tree. One chord can mean
+  different things in each context, and where contexts overlap the deeper one wins.
+- Each binding chooses its chord, its context and, where the action takes one, a target or value: a move
+  direction, a fit mode, seek seconds, a playback speed, a volume change, a script to run. The editor warns
+  about clashes and says which binding wins; rebinding a chord in the same context replaces the old binding.
+- Bindings are stored in `keybindings.yaml` beside the settings file — only the ones differing from the
+  defaults are written, and the file can be edited by hand. Bindings from older versions are migrated to the
+  current action names, and problems in the file are printed rather than silently ignored.
 
 See the [documentation](https://topher-au.github.io/rsimgv/docs/index.html) for each feature in detail.
 
@@ -87,32 +121,33 @@ See the [documentation](https://topher-au.github.io/rsimgv/docs/index.html) for 
 
 ### AppImage
 
-A self-contained AppImage can be built inside an Arch container, so the build does not depend on the
-host's distribution or Python:
+The easiest way to run rsimgv is the prebuilt AppImage from the
+[latest release](https://github.com/topher-au/rsimgv/releases/latest): download
+`rsimgv-<version>-x86_64.AppImage`, make it executable (`chmod +x`) and run it — nothing to install.
 
-```sh
-packaging/appimage/build-in-container.sh
-```
+<div align="center">
 
-This needs podman or docker, and writes `dist/rsimgv-<version>-x86_64.AppImage`. The bundle contains
-GTK, libadwaita, libmpv and a pinned CPython with PyGObject and VapourSynth, so Python plugins and SVP
-frame interpolation (through libmpv's `vapoursynth` filter and the embedded open-svpflow plugins) work
-without anything installed. It does not contain glibc, so it runs only on systems whose glibc is at
-least as new as the build container's (Arch's current glibc). The cached build directory is
-`build-appimage/` in the repo; see the script's header for the variables that move it.
+[![Download rsimgv for Linux](https://img.shields.io/github/v/release/topher-au/rsimgv?style=for-the-badge&label=Download&labelColor=24292f&color=0969da&logo=linux&logoColor=white)](https://github.com/topher-au/rsimgv/releases/latest)
+
+</div>
+
+The bundle contains GTK, libadwaita, libmpv and a pinned CPython with PyGObject and VapourSynth, so Python
+plugins and SVP frame interpolation (through libmpv's `vapoursynth` filter and the embedded open-svpflow
+plugins) work without anything installed. It does not contain glibc, so it runs only on systems whose glibc
+is at least as new as the build container's (Arch's current glibc).
 
 ### From source
 
 Build-time requirements:
 
-- Rust (stable) with `cargo`
+- Rust with `cargo` (the exact channel is pinned in `rust-toolchain.toml`; rustup selects it automatically)
 - A C compiler and `pkg-config`
 - GTK 4.14 or newer (`gtk4`) and libadwaita 1.6 or newer (`libadwaita-1`)
 - libmpv (`mpv`)
 - `sassc`, to compile the stylesheets
 - `glib-compile-resources` and `glib-compile-schemas` (part of GLib)
-- Optional: `python3-embed` and `pygobject-3.0` for plugins. They are built by default; pass
-  `--no-default-features` to `cargo build` to leave them out.
+- Optional: Python 3 development headers and PyGObject (`pygobject-3.0`) for plugins. They are built by
+  default; pass `--no-default-features` to `cargo build` to leave them out.
 
 ```sh
 git clone --recurse-submodules https://github.com/topher-au/rsimgv.git
@@ -131,31 +166,32 @@ cp -a data/plugins "$prefix/share/rsimgv/"
 
 Installing copies the binary, the GSettings schema, the application icons, the desktop file and the bundled
 plugins into the prefix. The program embeds its interface, stylesheets and icons, so it needs nothing else
-installed beside the libraries it links.
+installed beside the libraries it links. Cloning without `--recurse-submodules` also works: run
+`git submodule update --init` before building, as the build needs `third_party/open-svpflow`.
+
+Alternatively, `packaging/appimage/build-in-container.sh` builds an AppImage inside an Arch container
+(needs podman or docker) and writes `dist/rsimgv-<version>-x86_64.AppImage`.
 
 ## Usage
 
 ```sh
-rsimgv [FILE_FOLDER_OR_URI...]
+rsimgv [OPTION...] [FILE_OR_FOLDER...]
 ```
 
-Each argument opens in a new tab of the open window, or of a new window if none is open. A folder opens in its
-tab, and a file opens in a tab on its folder with the file selected. A picture or video also opens in the viewer.
-A running rsimgv takes the arguments of a second launch. `rsimgv --version` prints the version, and
-`rsimgv --verbose` prints debug output.
+Each argument names a file, folder or URI: a folder opens in its tab, a file in a tab on its folder with the
+file selected (a picture or video also opens in the viewer), the first in the current tab and the rest in new
+tabs. `--new-tab`, `--new-window` and `--select-item` change where arguments open, and a running rsimgv takes
+a second launch's arguments. The [command-line reference](https://topher-au.github.io/rsimgv/docs/command-line.html)
+lists every option.
 
 Press <kbd>F1</kbd> for the keys in force where you are, <kbd>Ctrl</kbd>+<kbd>,</kbd> for the preferences,
 and <kbd>I</kbd> to add the item under the cursor to the [playlist](https://topher-au.github.io/rsimgv/docs/playlist.html).
 
 ## Configuration
 
-Settings are YAML in `~/.config/rsimgv/rsimgv.conf` (`RSIMGV_CONFIG` selects another file) and are applied the
-moment they change, whether from the preferences dialog, the menu or the file. Metadata and the viewing history are
-kept in `media-index.sqlite3` in the user's data directory (`RSIMGV_DATA` overrides its folder). A file that cannot
-be parsed makes the settings read-only until it parses again, so it is never overwritten; external edits are picked
-up even when an editor saves by replacing the file. Concurrent instances serialise their settings writes with a
-`<file>.lock` beside the settings file. A `media-index.sqlite3` written by a newer build is refused (with a log
-line) rather than rebuilt, so its history is preserved for that build.
+Settings are YAML in `~/.config/rsimgv/rsimgv.conf` (`RSIMGV_CONFIG` selects another file) and apply the moment
+they change. Metadata and viewing history are kept in `media-index.sqlite3` in the user's data directory
+(`RSIMGV_DATA` overrides its folder).
 
 ```yaml
 window:
@@ -173,25 +209,13 @@ The [settings reference](https://topher-au.github.io/rsimgv/docs/settings.html) 
 
 ## Plugins and automation
 
-Plugins are Python packages found in `~/.local/share/rsimgv/plugins` or any `$XDG_DATA_DIRS/rsimgv/plugins`. None
-runs until it is switched on in **Preferences → Plugins**, where each plugin's settings also live. Reloading
-plugins is opt-in, under the **Advanced** tab. See [docs/PLUGINS.md](docs/PLUGINS.md) for the manifest, the Python
-API and the IPC behaviour.
-
-| Bundled plugin | What it does |
-| --- | --- |
-| **Zip Archives** | Opens `.zip` and `.cbz` files as folders. |
-| **Stash** | Browses and plays the scenes and images of a Stash server. |
-| **LLM Screenshot** | Sends the viewer's picture or video frame to an OpenAI-compatible vision model and shows the description. |
-| **AI Upscale** | Keeps upscaled copies of pictures, shown in the viewer, with a side-by-side comparison. |
-| **LLM Chat** | A chat about the current picture in the sidebar and viewer, with memories, viewer control and voice. |
-| **MCP Server** | Serves the Model Context Protocol so clients such as Claude Code or Open WebUI can drive rsimgv. |
+Plugins are off until enabled in **Preferences → Plugins** (see [Features](#features) for what the bundled
+ones do); discovery, the manifest and the Python API are in [docs/PLUGINS.md](docs/PLUGINS.md).
 
 The remote control interface is off by default. Enable a Unix socket, TCP or HTTP transport under
-**General → Remote control**; the [remote control reference](https://topher-au.github.io/rsimgv/docs/remote-control.html)
-lists every method. The TCP and HTTP transports require an IPC token, generated at
-`~/.config/rsimgv/ipc-token` (mode 0600) the first time one is enabled, or taken from the
-`RSIMGV_IPC_TOKEN` environment variable; the Unix socket needs none.
+**Preferences → Integration → Remote control**; the [remote control reference](https://topher-au.github.io/rsimgv/docs/remote-control.html)
+lists every method. TCP and HTTP require an IPC token (`~/.config/rsimgv/ipc-token`, mode 0600, generated the
+first time one is enabled, or the `RSIMGV_IPC_TOKEN` environment variable); the Unix socket needs none.
 
 ## Development
 
@@ -205,46 +229,8 @@ lists every method. The TCP and HTTP transports require an IPC token, generated 
 
 Tests need a display. On a machine without one, run them under `xvfb-run -a`.
 
-**Versioning.** rsimgv is versioned by calendar, as `YY.MM.R`: the two-digit year, the month, and the revision
-within the month starting at 0, so `26.12.0` is the first release of December 2026 and `26.12.1` the second.
-Months 1–9 carry no leading zero (`27.1.0`), because Cargo requires valid SemVer, which forbids them. The
-version in `[package]` in `Cargo.toml` is the one place it is written down: `--version`, the preferences'
-About row, `rsimgv.__version__` for plugins, the website, the AppImage file name and the release tag
-(`v26.12.0`) all derive from it, so a release bumps it there (and in `Cargo.lock`) and tags `v<version>`.
-
-The website in [`site/`](site) is a static site built by `python3 site/build.py`.
-
-## Project layout
-
-```
-src/
-  main.rs            application startup, actions, icon theme registration
-  fs/                directory entries, lazy tree nodes, natural sort, folder sorting, thumbnails
-  vfs/               locations, filesystem providers (local, GVfs) and cached copies
-  keybindings/       keybinding table, chords and actions
-  media/             picture orientation and resampling
-  mpv/               libmpv player, video framing, and SVP frame interpolation
-  overlay/           on-screen overlay templates
-  playlist/          the playlist and its file formats
-  services/          IPC, the remote control server and user scripts
-  settings/          GSettings settings and YAML storage
-  storage/           atomic file writes, bookmarks, per-file settings, the metadata and viewing-history database
-  ui/                widgets: window, folder tree, browse view, path bar, navigation bar, preferences, split view
-native/              GObject subclass for GSettings (backend.c)
-data/
-  ui/                GTK XML templates for every window and widget
-  style/             SCSS, compiled to CSS at build time
-  icons/             application and symbolic icons (hicolor theme layout)
-  plugins/           the bundled plugins
-  *.gschema.xml      GSettings schema
-  rsimgv.gresource.xml  bundle manifest
-clients/open-webui/  an Open WebUI tool that speaks the remote control interface
-site/                the website and documentation
-```
-
-The GObject subclass that connects GSettings to the YAML file is written in C (`native/backend.c`), because the
-Rust bindings do not expose the trait needed to subclass `GSettingsBackend`. The application ID is
-`au.topher.rsimgv`.
+For the source layout, technology, versioning and design notes, see the
+[development documentation](https://topher-au.github.io/rsimgv/docs/development.html).
 
 ## License
 

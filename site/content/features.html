@@ -62,9 +62,9 @@ desc: Everything rsimgv does, with screenshots: browsing, searching, viewing, vi
     <h3>Fit, zoom and pan</h3>
     <p>Pictures open fitted to the window, to its width or height, filled to cover it, or at their own size. Zoom in steps you choose, pan with the arrow keys, and focus one-to-one at the centre, the top or the point under the pointer.</p>
     <p>Scaling can be nearest-neighbour, bilinear or bicubic, optionally sharpened. The bicubic and sharpening paths are computed by the built-in resampler.</p>
-    <p><a href="docs/viewer.html">The picture viewer →</a></p>
+    <p><a href="docs/viewer.html">The media viewer →</a></p>
   </div>
-  {{shot viewer-zoom "A picture zoomed to 156%, with the zoom indicator showing"}}
+  {{shot viewer-zoom "A picture zoomed to 213%, with the zoom indicator showing"}}
 </div>
 <div class="split flip">
   <div>
@@ -119,7 +119,7 @@ desc: Everything rsimgv does, with screenshots: browsing, searching, viewing, vi
 <div class="split flip">
   <div>
     <h3>A playlist from anywhere</h3>
-    <p>Collect pictures and videos from any folder into one list, reorder it, shuffle it, and save or load it as M3U, PLS or XSPF. The panel sits opposite the sidebar, can be detached into its own window, and keeps the made order, the shuffled order, what has been played and where you left off.</p>
+    <p>Collect pictures and videos from any folder into one list, reorder it, shuffle it, and save or load it as M3U, M3U8, PLS or XSPF. The panel sits opposite the sidebar, can be detached into its own window, and keeps the made order, the shuffled order, what has been played and where you left off.</p>
     <p><a href="docs/playlist.html">The playlist →</a></p>
   </div>
   {{shot playlist-panel "The playlist panel beside the browse view"}}
@@ -127,7 +127,7 @@ desc: Everything rsimgv does, with screenshots: browsing, searching, viewing, vi
 <div class="split">
   <div>
     <h3>Viewing history</h3>
-    <p>rsimgv counts how many times each picture or video has been viewed, and how long it has been watched, measured by an in-app timer. The totals show in the viewer and the browse grid, and Viewing History lists recent files. A view can need a few seconds, a share of a video, or both, and you choose.</p>
+    <p>rsimgv counts how many times each picture or video has been viewed, and how long it has been watched, measured by an in-app timer. The totals show in the viewer and the browse grid, and Viewing History lists recent files. A picture counts after a few seconds on screen; a video counts at a few seconds watched or a share of its length, whichever comes first.</p>
     <p><a href="docs/history.html">Viewing history →</a></p>
   </div>
   {{shot history-dialog "The Viewing History dialog"}}
@@ -177,10 +177,10 @@ desc: Everything rsimgv does, with screenshots: browsing, searching, viewing, vi
 <div class="split flip">
   <div>
     <h3>Plugins</h3>
-    <p>Python plugins add actions, keybindings, menus, events, sidebar panels and their own settings. Each is off until you switch it on, and reloading is opt-in. The bundled plugins send the viewer's picture or frame to an OpenAI-compatible vision model, upscale pictures, chat about what you are looking at, with memories and voice, and serve rsimgv to MCP clients such as Claude Code.</p>
+    <p>Python plugins add actions, keybindings, menus, events, sidebar panels, their own settings and whole filesystems. Each is off until you switch it on, and reloading is opt-in. The bundled plugins open archives and browse a Stash server, send the viewer's picture or frame to an OpenAI-compatible vision model, upscale pictures, chat about what you are looking at with memories and voice, emulate the SVP manager socket, and serve rsimgv to MCP clients such as Claude Code.</p>
     <p><a href="docs/plugins.html">Plugins →</a></p>
   </div>
-  {{shot prefs-plugins "The Plugins page under Integration"}}
+  {{shot prefs-plugins "The Plugins page of the preferences"}}
 </div>
 <div class="split">
   <div>
@@ -188,7 +188,7 @@ desc: Everything rsimgv does, with screenshots: browsing, searching, viewing, vi
     <p>A JSON interface served over a Unix socket, TCP or HTTP. Run any action, open tabs, select files, read the current item, take a screenshot, read file metadata and thumbnails, get and set file state, change settings, drive plugins, and show messages over the window. An Open WebUI tool and an MCP server build on it.</p>
     <p><a href="docs/remote-control.html">Remote control →</a></p>
   </div>
-  {{shot prefs-remote-control "The Remote control tab of the general preferences"}}
+  {{shot prefs-remote-control "The Remote control tab under Integration in the preferences"}}
 </div>
 
 <h2 id="more">More screenshots</h2>
@@ -197,7 +197,7 @@ desc: Everything rsimgv does, with screenshots: browsing, searching, viewing, vi
   {{shot prefs-browsing-thumbnails "Browsing: thumbnails"}}
   {{shot prefs-browsing-folders "Browsing: folders"}}
   {{shot prefs-images "Images"}}
-  {{shot prefs-advanced "Performance"}}
+  {{shot prefs-advanced "Plugins: advanced (reloading)"}}
   {{shot keybinds-overlay-browse "Keys in force while browsing"}}
   {{shot bookmark-dialog "Bookmarking a folder"}}
   {{shot prefs-general "General preferences"}}

@@ -1,11 +1,11 @@
 title: Plugins
 desc: Python plugins in rsimgv: discovery, the manifest, the Python API, actions, menus, events, panels, settings, filesystems and the bundled plugins.
 ---
-<p class="lead">Plugins extend rsimgv with Python: they can add actions, keybindings, menus, events, sidebar panels and <a href="#filesystems">filesystems</a>, and declare their own settings. Six plugins are bundled: <strong>Stash</strong> browses a Stash server, <strong>Zip Archives</strong> opens <code>.zip</code> and <code>.cbz</code> files as folders, <strong>LLM Screenshot</strong> sends the viewer's picture or video frame to an OpenAI-compatible vision model, <strong>AI Upscale</strong> enlarges pictures, <strong>LLM Chat</strong> is a chat about what you are looking at, and <strong>MCP Server</strong> lets MCP clients drive rsimgv. Every plugin is off until you switch it on.</p>
+<p class="lead">Plugins extend rsimgv with Python: they can add actions, keybindings, menus, events, sidebar panels and <a href="#filesystems">filesystems</a>, and declare their own settings. Seven plugins are bundled: <strong>Stash</strong> browses a Stash server, <strong>Zip Archives</strong> opens <code>.zip</code> and <code>.cbz</code> files as folders, <strong>LLM Screenshot</strong> sends the viewer's picture or video frame to an OpenAI-compatible vision model, <strong>AI Upscale</strong> enlarges pictures, <strong>LLM Chat</strong> is a chat about what you are looking at, <strong>SVP Manager Socket</strong> emulates the SVP manager's socket for SVP's own libraries, and <strong>MCP Server</strong> lets MCP clients drive rsimgv. Every plugin is off until you switch it on.</p>
 
-{{shot prefs-plugins "The Plugins page under Integration"}}
+{{shot prefs-plugins "The Plugins page of the preferences"}}
 
-<div class="callout"><strong>Python support is a build option</strong><p>Python plugin support is built by default when <code>python3-embed</code> and <code>pygobject-3.0</code> are available. Configure with <code>-Dpython=auto</code>, <code>-Dpython=enabled</code> or <code>-Dpython=disabled</code>.</p></div>
+<div class="callout"><strong>Python support is a build option</strong><p>Python plugin support is built by default (the <code>python</code> Cargo feature) and needs Python 3 development headers and PyGObject (<code>pygobject-3.0</code>). Pass <code>--no-default-features</code> to <code>cargo build</code> to leave it out.</p></div>
 
 <h2>Writing your first plugin</h2>
 <p>This builds a plugin that shows a notification naming the picture or video in the viewer, and logs each item the viewer changes to.</p>
@@ -238,7 +238,7 @@ rsimgv.vfs.notify(uri, kind, to=None) # added, changed, removed, moved, unmounte
 <p>The plugin's README lists its settings.</p>
 
 <h2>The bundled MCP Server plugin</h2>
-<p><code>au.topher.mcp-server</code> serves the <a href="https://modelcontextprotocol.io">Model Context Protocol</a> on <code>http://127.0.0.1:8765/mcp</code> (streamable HTTP), so an MCP client can browse folders, drive the viewer, read what it shows and change settings. It offers 38 tools, each annotated as read-only or not, and rsimgv must be running with a window open.</p>
+<p><code>au.topher.mcp-server</code> serves the <a href="https://modelcontextprotocol.io">Model Context Protocol</a> on <code>http://127.0.0.1:8765/mcp</code> (streamable HTTP), so an MCP client can browse folders, drive the viewer, read what it shows and change settings. It offers 40 tools (the raw <code>call_method</code> tool stays hidden unless its setting is on), each annotated as read-only or not, and rsimgv must be running with a window open.</p>
 <ul>
   <li><strong>Look:</strong> <code>get_status</code> is the place to start, then <code>view_info</code>, <code>view_screenshot</code>, <code>get_thumbnails</code>, file information and state, the playlist and the marked files.</li>
   <li><strong>Browse and view:</strong> list and search files, open folders, step through them, open items, and control the picture and video viewer, slideshow and playlist.</li>
@@ -247,6 +247,9 @@ rsimgv.vfs.notify(uri, kind, to=None) # added, changed, removed, moved, unmounte
 <p>Connect Claude Code with:</p>
 <pre><code>claude mcp add --transport http rsimgv http://127.0.0.1:8765/mcp</code></pre>
 <p>The plugin's settings, opened from the button on its row, set the port, the listen address, a bearer token and a read-only mode that hides every tool that changes anything. It listens on the loopback interface only by default. A non-loopback address, such as <code>0.0.0.0</code> for Open WebUI in a container, requires a token, and the server refuses to start without one. The tools can run actions and change settings, and the server speaks plain HTTP, so keep it off untrusted networks. In Open WebUI, add it under <em>Admin Settings → External Tools</em> as an MCP (Streamable HTTP) server with the token as a bearer credential. The plugin's README and <code>TOOLS.md</code> list every tool and its arguments.</p>
+
+<h2>The bundled SVP Manager Socket plugin</h2>
+<p><code>au.topher.svp-manager</code> emulates the SVP manager's Unix socket (<code>/tmp/com.svpteam.svp</code> by default, changeable in its settings) so SVP's own flow library and control plugin can finish their handshake without SVP Manager running. It answers handshakes and per-frame reports on a thread of its own, and reports rather than displaces another program already listening on the socket. The bundled open-svpflow plugins do not need it; it matters when <em>Plugin libraries</em> points at SVP's own libraries. See <a href="svp.html#svp-s-manager-socket">SVP's manager socket</a>.</p>
 
 <h2>Limits</h2>
 <ul>

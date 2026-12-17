@@ -67,6 +67,9 @@ third_party/         open-svpflow
 scripts/test.sh   # the same, or only tests whose names contain an argument</code></pre>
 <p>The tests need a display. On a machine without one, <code>scripts/test.sh</code> runs them under <code>xvfb-run -a</code>. They run on a single thread, because GTK runs on one.</p>
 
+<h2>Versioning</h2>
+<p>rsimgv is versioned by calendar, as <code>YY.MM.R</code>: the two-digit year, the month, and the revision within the month starting at 0, so <code>26.12.0</code> is the first release of December 2026 and <code>26.12.1</code> the second. Months 1–9 carry no leading zero (<code>27.1.0</code>), because Cargo requires valid SemVer, which forbids them. The version in <code>[package]</code> in <code>Cargo.toml</code> is the one place it is written down: <code>--version</code>, the preferences' About row, <code>rsimgv.__version__</code> for plugins, this website, the AppImage file name and the release tag (<code>v26.12.0</code>) all derive from it, so a release bumps it there (and in <code>Cargo.lock</code>) and tags <code>v&lt;version&gt;</code>.</p>
+
 <h2>Design notes</h2>
 <ul>
   <li><strong>The browse grid is its own widget.</strong> Only the items on screen have widgets, rows are filled left to right and the block of rows is centred, so folders with many files stay responsive.</li>

@@ -24,6 +24,7 @@
 <tr><td><code>browse.media-only</code><br><span class="muted">media-only</span></td><td>on</td><td>on or off</td><td>Only show pictures and videos in the browse view</td></tr>
 <tr><td><code>browse.show-images</code><br><span class="muted">show-images</span></td><td>on</td><td>on or off</td><td>Show pictures in the browse view</td></tr>
 <tr><td><code>browse.show-videos</code><br><span class="muted">show-videos</span></td><td>on</td><td>on or off</td><td>Show videos in the browse view</td></tr>
+<tr><td><code>browse.favourites-only</code><br><span class="muted">favourites-only</span></td><td>off</td><td>on or off</td><td>Only show favourited items in the browse view</td></tr>
 <tr><td><code>browse.show-directories</code><br><span class="muted">show-directories</span></td><td><code>first-last</code></td><td><code>none</code>, <code>first-last</code>, <code>inline</code></td><td>Where folders are listed: not at all, before and after the files as the sort order says, or among the files</td></tr>
 <tr><td><code>browse.collapse-on-navigate</code><br><span class="muted">collapse-on-navigate</span></td><td>off</td><td>on or off</td><td>Collapse folders outside the current path when navigating</td></tr>
 <tr><td><code>browse.item-size</code><br><span class="muted">item-size</span></td><td><code>128</code></td><td>32 to 2048</td><td>Size in pixels of the visual part of each browse item</td></tr>
@@ -75,6 +76,8 @@
 <tr><td><code>viewer.thumbnail-bar.pinned</code><br><span class="muted">pinned</span></td><td>off</td><td>on or off</td><td>Keep the floating thumbnail bar shown, rather than only while the pointer is near it</td></tr>
 <tr><td><code>viewer.thumbnail-bar.size</code><br><span class="muted">size</span></td><td><code>80</code></td><td>24 to 256</td><td>The size of the thumbnails in the viewer&#x27;s thumbnail bar, in pixels</td></tr>
 <tr><td><code>viewer.thumbnail-bar.names</code><br><span class="muted">names</span></td><td>off</td><td>on or off</td><td>Show each file&#x27;s name under its thumbnail in the viewer&#x27;s thumbnail bar, shortened to fit</td></tr>
+<tr><td><code>screenshot.directory</code><br><span class="muted">directory</span></td><td><code>&quot;&quot;</code></td><td>text</td><td>The folder screenshots are saved in; while empty, the Pictures folder</td></tr>
+<tr><td><code>screenshot.filename</code><br><span class="muted">filename</span></td><td><code>${name}_${date}_${time}</code></td><td>text</td><td>A template for the screenshot&#x27;s file name, without the extension: ${name} is the item&#x27;s name, ${date} and ${time} are when it is taken, and ${timestamp} is both in one</td></tr>
 </tbody></table></div>
 <h2 id="pictures">Pictures</h2>
 <div class="table-wrap"><table>
@@ -157,6 +160,8 @@
 <tr><td><code>history.heatmap-min-percent</code><br><span class="muted">heatmap-min-percent</span></td><td><code>25</code></td><td>1 to 100</td><td>How much of a part of a video a visit has to watch before it heats that part, as a percentage, in any pieces</td></tr>
 <tr><td><code>history.heatmap-per-play</code><br><span class="muted">heatmap-per-play</span></td><td><code>10</code></td><td>1 to 100</td><td>How much heat a part of a video gains each time it is watched through, at any speed; a part starts at 1 and tops out at 100</td></tr>
 <tr><td><code>history.show-stats</code><br><span class="muted">show-stats</span></td><td>on</td><td>on or off</td><td>Show the views and time watched for the item shown in the viewer&#x27;s status bar and overlays</td></tr>
+<tr><td><code>history.dialog-sort-column</code><br><span class="muted">dialog-sort-column</span></td><td><code>none</code></td><td><code>none</code>, <code>filename</code>, <code>views</code>, <code>watched</code></td><td>The column the viewing history dialog is sorted by; none keeps the most recently viewed first</td></tr>
+<tr><td><code>history.dialog-sort-descending</code><br><span class="muted">dialog-sort-descending</span></td><td>off</td><td>on or off</td><td>Whether the viewing history dialog sorts its column from the largest or last value down</td></tr>
 </tbody></table></div>
 <h2 id="playlist">Playlist</h2>
 <div class="table-wrap"><table>

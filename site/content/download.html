@@ -1,17 +1,27 @@
 title: Download
-desc: Build rsimgv from source with Cargo.
+desc: Download the rsimgv AppImage or build rsimgv from source with Cargo.
 ---
 <h1>Get rsimgv</h1>
-<p class="lead">rsimgv is in early development. Its source is on GitHub, and it builds with Cargo.</p>
+<p class="lead">rsimgv is in early development. The easiest way to run it is the prebuilt AppImage; its source is on GitHub and builds with Cargo.</p>
 
 <div class="cards">
+  <div class="card"><h3>AppImage</h3><p>A self-contained <code>rsimgv-&lt;version&gt;-x86_64.AppImage</code> with GTK, libadwaita, libmpv and a pinned Python bundled. Download it from the latest release, <code>chmod +x</code> it and run it — nothing to install.</p><p><a class="more" href="https://github.com/topher-au/rsimgv/releases/latest">Latest release →</a></p></div>
   <div class="card"><h3>Source</h3><p>Clone the repository from GitHub.</p><p><a class="more" href="https://github.com/topher-au/rsimgv">github.com/topher-au/rsimgv →</a></p></div>
   <div class="card"><h3>Build and install</h3><p>Cargo builds the crate, compiles the stylesheets and builds the SVP plugins; the schema, icons and bundled plugins are installed from <code>data/</code> by hand.</p><a class="more" href="docs/getting-started.html">Getting started →</a></div>
 </div>
 
+<h2>AppImage</h2>
+<ol class="steps">
+  <li><strong>Download</strong> <code>rsimgv-&lt;version&gt;-x86_64.AppImage</code> from the <a href="https://github.com/topher-au/rsimgv/releases/latest">latest release</a>.</li>
+  <li><strong>Make it executable and run it</strong>
+<pre><code>chmod +x rsimgv-*.AppImage
+./rsimgv-*.AppImage ~/Pictures</code></pre></li>
+</ol>
+<p>The bundle contains GTK, libadwaita, libmpv and a pinned CPython with PyGObject and VapourSynth, so Python plugins and SVP frame interpolation (through libmpv's <code>vapoursynth</code> filter and the embedded open-svpflow plugins) work without anything installed. It does not contain glibc, so it runs only on systems whose glibc is at least as new as the build container's (Arch's current glibc). To build your own instead, <code>packaging/appimage/build-in-container.sh</code> builds one inside an Arch container (needs podman or docker) and writes <code>dist/rsimgv-&lt;version&gt;-x86_64.AppImage</code>.</p>
+
 <h2>Build from source</h2>
 <ol class="steps">
-  <li><strong>Install the build dependencies</strong><br>Rust with <code>cargo</code>, a C compiler and <code>pkg-config</code>, GTK 4.14+, libadwaita 1.6+, libmpv, and <code>sassc</code>.</li>
+  <li><strong>Install the build dependencies</strong><br>Rust with <code>cargo</code> (the channel is pinned in <code>rust-toolchain.toml</code>), a C compiler and <code>pkg-config</code>, GTK 4.14+, libadwaita 1.6+, libmpv, <code>sassc</code>, and the GLib tools (<code>glib-compile-resources</code>, <code>glib-compile-schemas</code>).</li>
   <li><strong>Build</strong>
 <pre><code>git clone --recurse-submodules https://github.com/topher-au/rsimgv.git
 cd rsimgv
@@ -29,7 +39,7 @@ cp -a data/plugins "$prefix/share/rsimgv/"</code></pre></li>
 <pre><code>rsimgv ~/Pictures</code></pre></li>
 </ol>
 
-<div class="callout warn"><strong>Early development</strong><p>Expect rough edges. General file operations such as copy and move are not built yet, apart from deleting a playlist item from disk, and the application is still changing quickly. Python plugins are built by default and need <code>python3-embed</code> and <code>pygobject-3.0</code> at build time; pass <code>--no-default-features</code> to <code>cargo build</code> to build without them, and the rest of rsimgv still works.</p></div>
+<div class="callout warn"><strong>Early development</strong><p>Expect rough edges. General file operations such as copy and move are not built yet, apart from deleting a playlist item from disk, and the application is still changing quickly. Python plugins are built by default and need Python 3 development headers and PyGObject (<code>pygobject-3.0</code>) at build time; pass <code>--no-default-features</code> to <code>cargo build</code> to build without them, and the rest of rsimgv still works. The AppImage needs neither.</p></div>
 
 <h2>Licence</h2>
 <p>rsimgv is released under the GNU General Public Licence, version 3 or later.</p>
