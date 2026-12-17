@@ -126,6 +126,12 @@ The easiest way to run rsimgv is the prebuilt AppImage from the
 [latest release](https://github.com/topher-au/rsimgv/releases/latest): download
 `rsimgv-<version>-x86_64.AppImage`, make it executable (`chmod +x`) and run it — nothing to install.
 
+<div align="center">
+
+[![Download rsimgv for Linux](https://img.shields.io/github/v/release/topher-au/rsimgv?style=for-the-badge&label=Download&labelColor=24292f&color=0969da)](https://github.com/topher-au/rsimgv/releases/latest)
+
+</div>
+
 The bundle contains GTK, libadwaita, libmpv and a pinned CPython with PyGObject and VapourSynth, so Python
 plugins and SVP frame interpolation (through libmpv's `vapoursynth` filter and the embedded open-svpflow
 plugins) work without anything installed. It does not contain glibc, so it runs only on systems whose glibc
