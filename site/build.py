@@ -37,7 +37,7 @@ DOCS = [
     ("Using rsimgv", [
         ("browsing", "Browsing and searching"),
         ("navigation", "Navigation, tabs and bookmarks"),
-        ("viewer", "The picture viewer"),
+        ("viewer", "The media viewer"),
         ("video", "Playing video"),
         ("playlist", "The playlist"),
         ("svp", "SVP frame interpolation"),
