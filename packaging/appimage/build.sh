@@ -283,7 +283,7 @@ export LINUXDEPLOY_OUTPUT_VERSION=$version
 # in current libraries: strip fails on them, and patchelf corrupts them so the loader segfaults.
 # Swap in the container's tools.
 rm -rf "$tools/squashfs-root"
-"$tools/linuxdeploy-x86_64.AppImage" --appimage-extract > /dev/null
+(cd "$tools" && "$tools/linuxdeploy-x86_64.AppImage" --appimage-extract > /dev/null)
 ln -sf "$(command -v patchelf)" "$tools/squashfs-root/usr/bin/patchelf"
 ln -sf "$(command -v strip)" "$tools/squashfs-root/usr/bin/strip"
 
@@ -309,7 +309,7 @@ deploy_args=(
 mkdir -p "$(pkg-config --variable=libdir gtk4)/gtk-4.0" \
     "$(pkg-config --variable=gdk_pixbuf_moduledir gdk-pixbuf-2.0)"
 
-"$tools/squashfs-root/AppRun" "${deploy_args[@]}" --plugin gtk
+(cd "$tools" && "$tools/squashfs-root/AppRun" "${deploy_args[@]}" --plugin gtk)
 
 # linuxdeploy's GTK hook copies this machine's schemas into the bundle, replacing ours with
 # any older copy installed here. Put ours back and recompile before the AppImage is written;
@@ -367,7 +367,9 @@ assert vs.core, "VapourSynth core did not load"
 print("bundled python, PyGObject, cairo and VapourSynth import cleanly")
 '
 
-"$tools/squashfs-root/AppRun" "${deploy_args[@]}" --output appimage
+# linuxdeploy writes the AppImage into its working directory, so this run (like the extraction
+# and the deploy above) happens in the tools directory and the result is moved out of it.
+(cd "$tools" && "$tools/squashfs-root/AppRun" "${deploy_args[@]}" --output appimage)
 
 mv "$tools/rsimgv-$version-x86_64.AppImage" "$out/"
 chmod +x "$out/rsimgv-$version-x86_64.AppImage"
