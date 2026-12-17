@@ -90,20 +90,22 @@ Playback via libmpv (or GTK/GStreamer): play/pause, seek by time, frame or chapt
 
 ### Plugins
 
-Python plugins add actions and keybindings, menus, sidebar/viewer panels, settings, events and whole
-filesystems. They are off until enabled in **Preferences → Plugins**; bundled ones open archives, browse
-Stash, describe and upscale pictures, chat about them, serve the SVP socket and provide an MCP server
-(see the table under [Plugins and automation](#plugins-and-automation)).
-
-Around them, shell scripts run on the current item, and remote control over Unix socket, TCP or HTTP with
-an Open WebUI tool in [`clients/open-webui`](clients/open-webui) lets other programs drive the app.
+- Python plugins add actions and keybindings, menus, sidebar/viewer panels, settings, events and whole
+  filesystems of their own (the bundled ones serve `zip://` archives and a Stash server's `stash://`).
+- Off until enabled in **Preferences → Plugins**, where their settings live; reloading while developing is
+  opt-in under the **Advanced** tab.
+- Bundled plugins open archives, browse and sync Stash, describe and upscale pictures, chat about them with
+  voice, serve the SVP socket and provide an MCP server — see the table under
+  [Plugins and automation](#plugins-and-automation).
+- Around them, shell scripts run on the current item, and remote control over Unix socket, TCP or HTTP with
+  an Open WebUI tool in [`clients/open-webui`](clients/open-webui) lets other programs drive the app.
 
 ### Keybindings
 
-Almost anything you can do has a key, and the assignments are yours to change: a hundred built-in actions,
-your scripts and any plugin actions can each be bound to any chords you like, in the contexts where they
-apply. Press <kbd>F1</kbd> anywhere to see the keys in force there, and edit them under
-**Preferences → Controls**.
+- Almost anything you can do has a key, and the assignments are yours to change: a hundred built-in actions,
+  your scripts and any plugin actions can each be bound to any chords you like, in the contexts where they
+  apply.
+- Press <kbd>F1</kbd> anywhere to see the keys in force there, and edit them under **Preferences → Controls**.
 
 - Seven contexts — global, browsing, viewer, image, video, playlist and folder tree. One chord can mean
   different things in each context, and where contexts overlap the deeper one wins.
