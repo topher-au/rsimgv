@@ -1,22 +1,22 @@
 title: Getting started
 desc: Requirements, building and installing rsimgv, and what happens the first time you run it.
 ---
-<p class="lead">rsimgv is built from source with Cargo.</p>
+<p class="lead">rsimgv is built from source with Cargo — or run as the prebuilt AppImage from the <a href="https://github.com/topher-au/rsimgv/releases/latest">latest release</a>: download <code>rsimgv-&lt;version&gt;-x86_64.AppImage</code>, <code>chmod +x</code> it and run it; it bundles GTK, libadwaita, libmpv and a pinned Python, though not glibc, so it needs a system glibc at least as new as Arch's current one. The rest of this page is for building from source.</p>
 
 <h2>Requirements for building</h2>
 <h3>Build time</h3>
 <ul>
-  <li>Rust (stable) with <code>cargo</code></li>
+  <li>Rust with <code>cargo</code> (the exact channel is pinned in <code>rust-toolchain.toml</code>; rustup selects it automatically)</li>
   <li>A C compiler and <code>pkg-config</code></li>
   <li>GTK 4.14 or newer with development headers (<code>gtk4</code>)</li>
   <li>libadwaita 1.6 or newer (<code>libadwaita-1</code>)</li>
-  <li>libmpv 2.0 or newer (<code>mpv</code>), which videos are played with</li>
+  <li>libmpv (<code>mpv</code>), which videos are played with</li>
     <li><code>sassc</code>, to compile the stylesheets</li>
   <li><code>glib-compile-resources</code> and <code>glib-compile-schemas</code>, which are part of GLib</li>
 </ul>
 <h3>Optional</h3>
 <ul>
-  <li>Python plugin support needs <code>python3-embed</code> 3.10 or newer and <code>pygobject-3.0</code> 3.50 or newer. It is built by default; pass <code>--no-default-features</code> to <code>cargo build</code> to leave it out.</li>
+  <li>Python plugin support needs Python 3 development headers and PyGObject (<code>pygobject-3.0</code>). It is built by default; pass <code>--no-default-features</code> to <code>cargo build</code> to leave it out.</li>
   <li>The SVP plugins are built from the open-svpflow source in <code>third_party/</code> and embedded, so no separate SVP installation is needed. See <a href="svp.html">SVP frame interpolation</a>.</li>
 </ul>
 <h3>Run time</h3>
@@ -37,11 +37,13 @@ cp -a data/icons/hicolor "$prefix/share/icons/"
 cp -a data/plugins "$prefix/share/rsimgv/"</code></pre>
 <p>Installing copies the binary, the GSettings schema, the application icons, the desktop file and the bundled plugins into the prefix. The desktop file lets rsimgv open pictures and videos from other applications.</p>
 
-<h3>Helper script</h3>
-<p>The <code>scripts/</code> folder has one helper:</p>
+<h3>Helper scripts</h3>
+<p>The <code>scripts/</code> folder has two helpers:</p>
 <dl>
   <dt><code>scripts/test.sh</code></dt><dd>Compiles the GSettings schema into the target directory and runs the test suite, under <code>xvfb-run</code> when there is no display.</dd>
+  <dt><code>scripts/get_screenshot.py</code></dt><dd>Asks a running rsimgv over its HTTP interface what the viewer shows and saves a PNG of the picture or frame.</dd>
 </dl>
+<p>To build an AppImage yourself instead of installing from source, <code>packaging/appimage/build-in-container.sh</code> builds one inside an Arch container (needs podman or docker) and writes <code>dist/rsimgv-&lt;version&gt;-x86_64.AppImage</code>.</p>
 
 <h2>Running from the source tree</h2>
 <p>For development, <code>dev.sh</code> compiles the GSettings schema into the target directory, rebuilds with Cargo, and runs the app from it:</p>
