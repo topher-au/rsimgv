@@ -13,7 +13,7 @@ desc: Source layout, building, testing and the technology behind rsimgv.
 <thead><tr><th>Part</th><th>Used for</th></tr></thead>
 <tbody>
 <tr><td>Rust, <code>gtk4</code> 0.11 and <code>libadwaita</code> 0.9</td><td>The application and its interface.</td></tr>
-<tr><td>Meson</td><td>The build, which runs Cargo, compiles the stylesheets with <code>sassc</code>, builds the GResource bundle and installs everything.</td></tr>
+<tr><td>Cargo (and <code>build.rs</code>)</td><td>The build. <code>build.rs</code> compiles the stylesheets with <code>sassc</code>, builds the GResource bundle and the SVP plugins, and compiles the C helpers.</td></tr>
 <tr><td>GSettings with a custom backend</td><td>Settings, stored as YAML. The backend is a GObject subclass in C (<code>native/backend.c</code>) because the Rust bindings do not expose what is needed to subclass <code>GSettingsBackend</code>.</td></tr>
 <tr><td>libmpv</td><td>Video playback, rendered in software or with OpenGL into memory for GTK to show.</td></tr>
 <tr><td>Built-in resampling</td><td>Bicubic resampling and sharpening of pictures (<code>src/media/resample.rs</code>).</td></tr>
@@ -53,9 +53,8 @@ data/
   plugins/           the bundled plugins: LLM Screenshot, AI Upscale, LLM Chat and MCP Server
   *.gschema.xml      GSettings schema
   rsimgv.gresource.xml  bundle manifest
-build-aux/           build helpers that run cargo and build open-svpflow from Meson
 clients/open-webui/  an Open WebUI tool that speaks the remote control interface
-scripts/             build and test helpers
+scripts/             test and screenshot helpers
 .github/workflows/   GitHub Pages
 site/                this website and its build script
 third_party/         open-svpflow
@@ -64,7 +63,7 @@ third_party/         open-svpflow
 <h2>Building and testing</h2>
 <pre><code>./dev.sh          # rebuild and run rsimgv
 ./dev.sh test     # rebuild and run the test suite
-./dev.sh cargo check  # run a Cargo command in the build environment
+./dev.sh cargo check  # run a Cargo command with the schema set up
 scripts/test.sh   # the same, or only tests whose names contain an argument</code></pre>
 <p>The tests need a display. On a machine without one, <code>scripts/test.sh</code> runs them under <code>xvfb-run -a</code>. They run on a single thread, because GTK runs on one.</p>
 

@@ -106,16 +106,23 @@ layout: home
 <section class="block alt">
   <div class="wrap">
     <h2>Install</h2>
-    <p class="sub">Build from source with Meson.</p>
+    <p class="sub">Build from source with Cargo.</p>
     <div class="cards">
       <div class="card"><h3>Source</h3><p>Clone the repository from GitHub.</p><a class="more" href="download.html">Download →</a></div>
-      <div class="card"><h3>Build and install</h3><p>Meson wraps the Rust build and installs the schema, icons and bundled plugins.</p><a class="more" href="docs/getting-started.html">Getting started →</a></div>
+      <div class="card"><h3>Build and install</h3><p>Cargo builds the crate; install the binary and the schema, icons and bundled plugins from <code>data/</code>.</p><a class="more" href="docs/getting-started.html">Getting started →</a></div>
     </div>
 <pre><code>git clone --recurse-submodules https://github.com/topher-au/rsimgv.git
 cd rsimgv
-meson setup builddir --prefix=/usr/local
-meson compile -C builddir
-meson install -C builddir</code></pre>
-    <p>You need Rust, Meson, GTK 4.14+, libadwaita 1.6+ and libmpv. Python plugin support is built when its dependencies are found, and the SVP plugins are built from source. <a href="docs/getting-started.html">The full list and other ways to build are in Getting started →</a></p>
+cargo build --release
+
+prefix=/usr/local
+install -Dm755 target/release/rsimgv "$prefix/bin/rsimgv"
+install -Dm644 data/au.topher.rsimgv.desktop "$prefix/share/applications/au.topher.rsimgv.desktop"
+install -Dm644 data/au.topher.rsimgv.gschema.xml "$prefix/share/glib-2.0/schemas/au.topher.rsimgv.gschema.xml"
+glib-compile-schemas "$prefix/share/glib-2.0/schemas"
+install -d "$prefix/share/icons" "$prefix/share/rsimgv"
+cp -a data/icons/hicolor "$prefix/share/icons/"
+cp -a data/plugins "$prefix/share/rsimgv/"</code></pre>
+    <p>You need Rust, GTK 4.14+, libadwaita 1.6+ and libmpv. Python plugin support is built by default, and the SVP plugins are built from source. <a href="docs/getting-started.html">The full list and other ways to build are in Getting started →</a></p>
   </div>
 </section>

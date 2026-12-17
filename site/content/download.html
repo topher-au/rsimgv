@@ -1,27 +1,35 @@
 title: Download
-desc: Build rsimgv from source with Meson.
+desc: Build rsimgv from source with Cargo.
 ---
 <h1>Get rsimgv</h1>
-<p class="lead">rsimgv is in early development. Its source is on GitHub, and it builds with Meson.</p>
+<p class="lead">rsimgv is in early development. Its source is on GitHub, and it builds with Cargo.</p>
 
 <div class="cards">
   <div class="card"><h3>Source</h3><p>Clone the repository from GitHub.</p><p><a class="more" href="https://github.com/topher-au/rsimgv">github.com/topher-au/rsimgv →</a></p></div>
-  <div class="card"><h3>Build and install</h3><p>Meson wraps the Rust build, compiles the stylesheets, builds the SVP plugins and installs the schema, icons and bundled plugins.</p><a class="more" href="docs/getting-started.html">Getting started →</a></div>
+  <div class="card"><h3>Build and install</h3><p>Cargo builds the crate, compiles the stylesheets and builds the SVP plugins; the schema, icons and bundled plugins are installed from <code>data/</code> by hand.</p><a class="more" href="docs/getting-started.html">Getting started →</a></div>
 </div>
 
 <h2>Build from source</h2>
 <ol class="steps">
-  <li><strong>Install the build dependencies</strong><br>Rust with <code>cargo</code>, a C compiler and <code>pkg-config</code>, Meson 1.2+ and Ninja, GTK 4.14+, libadwaita 1.6+, libmpv, and <code>sassc</code>.</li>
+  <li><strong>Install the build dependencies</strong><br>Rust with <code>cargo</code>, a C compiler and <code>pkg-config</code>, GTK 4.14+, libadwaita 1.6+, libmpv, and <code>sassc</code>.</li>
   <li><strong>Build</strong>
-<pre><code>meson setup builddir --prefix=/usr/local
-meson compile -C builddir</code></pre></li>
+<pre><code>git clone --recurse-submodules https://github.com/topher-au/rsimgv.git
+cd rsimgv
+cargo build --release</code></pre></li>
   <li><strong>Install</strong>
-<pre><code>meson install -C builddir</code></pre></li>
+<pre><code>prefix=/usr/local
+install -Dm755 target/release/rsimgv "$prefix/bin/rsimgv"
+install -Dm644 data/au.topher.rsimgv.desktop "$prefix/share/applications/au.topher.rsimgv.desktop"
+install -Dm644 data/au.topher.rsimgv.gschema.xml "$prefix/share/glib-2.0/schemas/au.topher.rsimgv.gschema.xml"
+glib-compile-schemas "$prefix/share/glib-2.0/schemas"
+install -d "$prefix/share/icons" "$prefix/share/rsimgv"
+cp -a data/icons/hicolor "$prefix/share/icons/"
+cp -a data/plugins "$prefix/share/rsimgv/"</code></pre></li>
   <li><strong>Run it</strong>
 <pre><code>rsimgv ~/Pictures</code></pre></li>
 </ol>
 
-<div class="callout warn"><strong>Early development</strong><p>Expect rough edges. General file operations such as copy and move are not built yet, apart from deleting a playlist item from disk, and the application is still changing quickly. Python plugins need <code>python3-embed</code> and <code>pygobject-3.0</code> at build time; without them the rest of rsimgv still works.</p></div>
+<div class="callout warn"><strong>Early development</strong><p>Expect rough edges. General file operations such as copy and move are not built yet, apart from deleting a playlist item from disk, and the application is still changing quickly. Python plugins are built by default and need <code>python3-embed</code> and <code>pygobject-3.0</code> at build time; pass <code>--no-default-features</code> to <code>cargo build</code> to build without them, and the rest of rsimgv still works.</p></div>
 
 <h2>Licence</h2>
 <p>rsimgv is released under the GNU General Public Licence, version 3 or later.</p>

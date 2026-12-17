@@ -2,7 +2,7 @@
 
 The images in `assets/screenshots/` were captured from a real rsimgv build, on synthetic demo media.
 
-1. Build rsimgv (`./dev.sh` in its checkout is enough; this uses `builddir/`).
+1. Build rsimgv (`./dev.sh` in its checkout is enough; this uses `target/debug/rsimgv` and the schema compiled into `target/gschema/`).
 2. `python3 make_demo_media.py /tmp/demo/home && ./make_demo_videos.sh /tmp/demo/home`
 3. `Xvfb :99 -screen 0 1400x900x24 &` and `export DISPLAY=:99`
 4. Seed a 1280×800 window, then launch in the sandbox:

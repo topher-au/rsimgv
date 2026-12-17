@@ -15,8 +15,8 @@ rm -rf "$state"; mkdir -p "$state/config/rsimgv" "$state/cache" "$state/data" "$
 state=$(realpath "$state")
 [ -n "${SEED:-}" ] && cp "$SEED" "$state/config/rsimgv/rsimgv.conf"
 export HOME=/home/demo XDG_CONFIG_HOME="$state/config" XDG_CACHE_HOME="$state/cache" XDG_DATA_HOME="$state/data" XDG_RUNTIME_DIR="$state/run"
-export GSETTINGS_SCHEMA_DIR="$repo/builddir/data" RSIMGV_GRESOURCE="$repo/builddir/rsimgv.gresource"
+export GSETTINGS_SCHEMA_DIR="$repo/target/gschema"
 export GDK_BACKEND=x11 GSK_RENDERER=cairo
 exec bwrap --ro-bind / / --dev-bind /dev /dev --proc /proc --tmpfs /home --tmpfs /mnt \
   --bind "$demo" /home/demo --tmpfs /tmp --bind /tmp/.X11-unix /tmp/.X11-unix \
-  --bind "$state" "$state" --bind "$repo" "$repo" "$repo/builddir/rsimgv" "$@"
+  --bind "$state" "$state" --bind "$repo" "$repo" "$repo/target/debug/rsimgv" "$@"

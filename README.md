@@ -91,24 +91,30 @@ Build-time requirements:
 
 - Rust (stable) with `cargo`
 - A C compiler and `pkg-config`
-- Meson 1.2 or newer, and Ninja
 - GTK 4.14 or newer (`gtk4`) and libadwaita 1.6 or newer (`libadwaita-1`)
 - libmpv (`mpv`)
 - `sassc`, to compile the stylesheets
 - `glib-compile-resources` and `glib-compile-schemas` (part of GLib)
-- Optional: `python3-embed` and `pygobject-3.0` for plugins. Configure with `-Dpython=auto` (the default),
-  `-Dpython=enabled` or `-Dpython=disabled`.
+- Optional: `python3-embed` and `pygobject-3.0` for plugins. They are built by default; pass
+  `--no-default-features` to `cargo build` to leave them out.
 
 ```sh
 git clone --recurse-submodules https://github.com/topher-au/rsimgv.git
 cd rsimgv
-meson setup builddir --prefix=/usr/local
-meson compile -C builddir
-meson install -C builddir
+cargo build --release
+
+prefix=/usr/local
+install -Dm755 target/release/rsimgv "$prefix/bin/rsimgv"
+install -Dm644 data/au.topher.rsimgv.desktop "$prefix/share/applications/au.topher.rsimgv.desktop"
+install -Dm644 data/au.topher.rsimgv.gschema.xml "$prefix/share/glib-2.0/schemas/au.topher.rsimgv.gschema.xml"
+glib-compile-schemas "$prefix/share/glib-2.0/schemas"
+install -d "$prefix/share/icons" "$prefix/share/rsimgv"
+cp -a data/icons/hicolor "$prefix/share/icons/"
+cp -a data/plugins "$prefix/share/rsimgv/"
 ```
 
-Installing copies the GSettings schema, the application icons, the desktop file and the bundled plugins into
-the system data directories. The program embeds its interface, stylesheets and icons, so it needs nothing else
+Installing copies the binary, the GSettings schema, the application icons, the desktop file and the bundled
+plugins into the prefix. The program embeds its interface, stylesheets and icons, so it needs nothing else
 installed beside the libraries it links.
 
 ## Usage
@@ -173,12 +179,12 @@ lists every method. The TCP and HTTP transports require an IPC token, generated 
 
 ## Development
 
-`dev.sh` sets up the build directory if needed, rebuilds, and runs the app from it:
+`dev.sh` compiles the GSettings schema into the target directory, rebuilds with Cargo, and runs the app:
 
 ```sh
 ./dev.sh              # rebuild and run rsimgv
 ./dev.sh test         # rebuild and run the test suite
-./dev.sh cargo check  # run a Cargo command in the build environment
+./dev.sh cargo check  # run a Cargo command with the schema set up
 ```
 
 Tests need a display. On a machine without one, run them under `xvfb-run -a`.
@@ -209,7 +215,6 @@ data/
   plugins/           the bundled plugins
   *.gschema.xml      GSettings schema
   rsimgv.gresource.xml  bundle manifest
-build-aux/           build helpers that run cargo from Meson
 clients/open-webui/  an Open WebUI tool that speaks the remote control interface
 site/                the website and documentation
 ```
