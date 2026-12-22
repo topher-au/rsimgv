@@ -2764,6 +2764,18 @@ impl BrowseView {
         }
     }
 
+    /// Shows again the info of the items shown, as what it reports has changed elsewhere: the views and
+    /// watched time of an item watched in the viewer, for instance, which are read when its cell is bound
+    /// and would otherwise stay as they were until the folder is listed again.
+    pub fn refresh_item_info(&self) {
+        for cell in self.imp().grid.shown_cells() {
+            let Some(cell) = cell.downcast_ref::<gtk::Box>() else { continue };
+            if let (Some(entry), Some(info)) = (entry_in(self, cell), info_label_of(cell)) {
+                update_info(self, cell, &entry, &info);
+            }
+        }
+    }
+
     /// Gives the item at `location`, if shown, this remote title, as it was changed elsewhere.
     pub fn set_entry_title(&self, location: &Location, title: Option<String>) {
         let Some(model) = self.imp().grid.model() else { return };
@@ -2783,6 +2795,11 @@ impl BrowseView {
             let Some(cell) = cell.downcast_ref::<gtk::Box>() else { continue };
             if let Some(entry) = entry_in(self, cell) {
                 update_favourite(self, cell, &entry);
+                // A rating learnt or changed elsewhere is shown by the info's rating field too, which the
+                // badge above does not cover.
+                if let Some(info) = info_label_of(cell) {
+                    update_info(self, cell, &entry, &info);
+                }
             }
         }
         // With only favourites shown, one made or taken back joins or leaves the items shown.
