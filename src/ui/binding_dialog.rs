@@ -187,10 +187,13 @@ pub fn show(
             gtk::DropDown::from_strings(&pages.iter().map(|(_, title)| *title).collect::<Vec<_>>());
         page_picker.set_selected(pages.iter().position(|(value, _)| *value == current_page).unwrap_or(0) as u32);
         page_picker.set_hexpand(true);
-        let tab_picker = gtk::DropDown::from_strings(&["Whole page"]);
+        let tab_picker = gtk::DropDown::from_strings(&[]);
         tab_picker.set_hexpand(true);
         let tab_values: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
-        fill_settings_tabs(&info, current_page, &tab_picker, &tab_values);
+        let tab_row = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+        tab_row.append(&gtk::Label::new(Some("Tab")));
+        tab_row.append(&tab_picker);
+        tab_row.set_visible(fill_settings_tabs(&info, current_page, &tab_picker, &tab_values));
         if let Some(tab) = current_tab {
             let wanted = format!("{current_page}/{tab}");
             if let Some(position) = tab_values.borrow().iter().position(|value| value == &wanted) {
@@ -200,18 +203,20 @@ pub fn show(
         page_picker.connect_selected_notify({
             let tab_picker = tab_picker.clone();
             let tab_values = tab_values.clone();
+            let tab_row = tab_row.clone();
             move |picker| {
                 let page = pages.get(picker.selected() as usize).map_or(info.default, |(value, _)| *value);
-                fill_settings_tabs(&info, page, &tab_picker, &tab_values);
-                tab_picker.set_selected(0);
+                tab_row.set_visible(fill_settings_tabs(&info, page, &tab_picker, &tab_values));
+                if !tab_values.borrow().is_empty() {
+                    tab_picker.set_selected(0);
+                }
             }
         });
-        for (label, picker) in [("Page", &page_picker), ("Tab", &tab_picker)] {
-            let row = gtk::Box::new(gtk::Orientation::Horizontal, 12);
-            row.append(&gtk::Label::new(Some(label)));
-            row.append(picker);
-            content.append(&row);
-        }
+        let page_row = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+        page_row.append(&gtk::Label::new(Some("Page")));
+        page_row.append(&page_picker);
+        content.append(&page_row);
+        content.append(&tab_row);
         (tab_picker, tab_values)
     });
     let settings_option = (action.name == "win.settings-option").then(|| {
@@ -423,16 +428,19 @@ fn settings_tabs(info: &TargetInfo, page: &str) -> Vec<(String, String)> {
         .collect()
 }
 
-/// Fills the tab dropdown for `page`: the page itself first, then each of its tabs, keeping their values in
-/// `tab_values` in the same order.
+/// Fills the tab dropdown for `page` with its tabs, keeping their values in `tab_values` in the same order.
+/// Returns whether the tab dropdown should be shown at all: it is hidden where a page has no choice of tabs --
+/// the Default page, which has none, and pages with a single tab.
 fn fill_settings_tabs(
     info: &TargetInfo,
     page: &str,
     tab_picker: &gtk::DropDown,
     tab_values: &RefCell<Vec<String>>,
-) {
+) -> bool {
     let tabs = settings_tabs(info, page);
-    let titles: Vec<&str> = std::iter::once("Whole page").chain(tabs.iter().map(|(_, title)| title.as_str())).collect();
+    let shown = tabs.len() > 1;
+    let titles: Vec<&str> = tabs.iter().map(|(_, title)| title.as_str()).collect();
     tab_picker.set_model(Some(&gtk::StringList::new(&titles)));
-    *tab_values.borrow_mut() = std::iter::once(page.to_string()).chain(tabs.into_iter().map(|(value, _)| value)).collect();
+    *tab_values.borrow_mut() = tabs.into_iter().map(|(value, _)| value).collect();
+    shown
 }

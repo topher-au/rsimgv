@@ -5148,6 +5148,7 @@ impl Window {
                     dialog
                 }
             };
+            let target = target.filter(|target| *target != "default");
             let last = self.imp().preferences_target.borrow().clone();
             if let Some(target) = target.or(last.as_deref()) {
                 dialog.show_target(target);

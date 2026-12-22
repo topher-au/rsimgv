@@ -476,6 +476,7 @@ pub fn value_info(name: &str) -> Option<ValueInfo> {
 /// Where the Settings action can open the preferences: a section, or a tab in one, each named by the path
 /// to it -- `section`, `section/tab` -- and shown behind that path. From preferences.ui sections and tab pages.
 const SETTINGS_PLACES: &[(&str, &str)] = &[
+    ("default", "Default"),
     ("general", "General"),
     ("general/General", "General › General"),
     ("general/Per-File Settings", "General › Per-File Settings"),
@@ -677,7 +678,7 @@ pub const ACTIONS: &[ActionInfo] = &[
         "preferences-system-symbolic",
         "Open the settings window on the page or tab the binding chooses.",
     )
-    .choosing(targets("Where", "general", SETTINGS_PLACES))
+    .choosing(targets("Where", "default", SETTINGS_PLACES))
     .keys(keys!["ctrl+comma", "ctrl+shift+comma" => "keybindings"]),
     action(
         "win.settings-option",
