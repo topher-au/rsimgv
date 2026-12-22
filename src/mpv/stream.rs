@@ -280,6 +280,11 @@ mod imp {
         /// look was at, so a paused video is not looked at again until it moves.
         pub(super) crop_settled: Cell<u32>,
         pub(super) crop_looked_at: Cell<Option<i64>>,
+        /// Callbacks waiting for async screenshots, in the order they were asked for.
+        pub(super) screenshot_pending: RefCell<Vec<Box<dyn FnOnce(Option<gdk::Texture>)>>>,
+        /// Captures asked for while a seek is still landing, issued once it has: a capture asked for in
+        /// that window can leave the core waiting on a frame the seek has yet to produce.
+        pub(super) screenshot_held: RefCell<Vec<Box<dyn FnOnce(Option<gdk::Texture>)>>>,
     }
 
     #[glib::object_subclass]
@@ -671,6 +676,12 @@ impl MpvStream {
             timer.remove();
         }
         self.imp().transition.take();
+        // A capture still waiting on the player will never be answered now; tell its waiters, so none is left waiting.
+        let mut pending: Vec<_> = self.imp().screenshot_pending.borrow_mut().drain(..).collect();
+        pending.extend(self.imp().screenshot_held.borrow_mut().drain(..));
+        for callback in pending {
+            callback(None);
+        }
         let Some(player) = self.imp().player.take() else { return };
         let _ = player.command(&["stop"]);
         // The player now plays for no stream, unless a later stream has already taken it over.
@@ -1076,18 +1087,55 @@ impl MpvStream {
         self.imp().zoom.get()
     }
 
-    /// The current frame at the video's own size, captured by mpv, if it is playing for this stream.
-    pub fn screenshot(&self) -> Option<gdk::Texture> {
-        let player = self.imp().player.borrow().clone()?;
-        let frame = match player.screenshot() {
-            Ok(frame) => frame,
-            Err(err) => {
-                eprintln!("rsimgv: mpv: could not capture a frame: {err}");
-                return None;
-            }
+    /// Asks mpv for the current frame at the video's own size and calls `callback` with it when the reply
+    /// comes back, or with `None` when there is no frame to capture. Asked without waiting, as waiting for
+    /// the core on this thread can deadlock against a seek that is still landing (see
+    /// `Player::screenshot_async`).
+    pub fn screenshot_async(&self, callback: impl FnOnce(Option<gdk::Texture>) + 'static) {
+        let Some(player) = self.imp().player.borrow().clone() else {
+            callback(None);
+            return;
         };
-        let bytes = glib::Bytes::from_owned(frame.pixels);
-        Some(gdk::MemoryTexture::new(frame.width, frame.height, gdk::MemoryFormat::B8g8r8a8, &bytes, frame.stride).upcast())
+        // A capture asked for while a seek is still landing waits for it to land: asked for in that
+        // window, the core can be left waiting on a frame the seek has yet to produce, and the capture
+        // (and with the old synchronous form, the whole application) never came back. The frame it
+        // catches is the seek's target's, which is also what a capture after a seek is asking for.
+        if self.imp().seeking.get() {
+            self.imp().screenshot_held.borrow_mut().push(Box::new(callback));
+            return;
+        }
+        self.dispatch_screenshot(&player, Box::new(callback));
+    }
+
+    /// Issues one capture with the player, calling its callback with `None` at once if the command
+    /// could not be queued, as no reply would then be coming for it.
+    fn dispatch_screenshot(&self, player: &Rc<Player>, callback: Box<dyn FnOnce(Option<gdk::Texture>)>) {
+        self.imp().screenshot_pending.borrow_mut().push(callback);
+        if let Err(err) = player.screenshot_async() {
+            eprintln!("rsimgv: mpv: could not capture a frame: {err}");
+            // The command was never queued, so no reply is coming for the callback just pushed.
+            let callback = self.imp().screenshot_pending.borrow_mut().pop();
+            if let Some(callback) = callback {
+                callback(None);
+            }
+        }
+    }
+
+    /// Issues the captures held back for a seek, now it has landed.
+    fn flush_held_screenshots(&self) {
+        let held: Vec<_> = self.imp().screenshot_held.borrow_mut().drain(..).collect();
+        if held.is_empty() {
+            return;
+        }
+        let Some(player) = self.imp().player.borrow().clone() else {
+            for callback in held {
+                callback(None);
+            }
+            return;
+        };
+        for callback in held {
+            self.dispatch_screenshot(&player, callback);
+        }
     }
 
     /// The video's chapters, in order; none when the file has none or has not loaded.
@@ -1226,6 +1274,26 @@ impl MpvStream {
                 }
             }
             Event::Crop(found) => self.crop_detected(found),
+            Event::Screenshot(frame) => {
+                let texture = match frame {
+                    Ok(frame) => {
+                        let bytes = glib::Bytes::from_owned(frame.pixels);
+                        Some(gdk::MemoryTexture::new(frame.width, frame.height, gdk::MemoryFormat::B8g8r8a8, &bytes, frame.stride).upcast())
+                    }
+                    Err(err) => {
+                        eprintln!("rsimgv: mpv: could not capture a frame: {err}");
+                        None
+                    }
+                };
+                // Replies come back in the order they were asked for.
+                let callback = {
+                    let mut pending = self.imp().screenshot_pending.borrow_mut();
+                    (!pending.is_empty()).then(|| pending.remove(0))
+                };
+                if let Some(callback) = callback {
+                    callback(texture);
+                }
+            }
             // The speed stays across files.
             Event::Double(SPEED, speed) => imp.speed.set(speed),
             // Until its own file has loaded, what the player reports is about the file before.
@@ -1243,6 +1311,7 @@ impl MpvStream {
                 if imp.seeking.replace(false) {
                     self.report_position(true);
                     self.seek_success();
+                    self.flush_held_screenshots();
                 }
             }
             Event::Double(ESTIMATED_FPS, fps) => imp.estimated_fps.set(fps),

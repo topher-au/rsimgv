@@ -172,6 +172,8 @@ const HEAT_MAX: f64 = 100.0;
 const SKIP_PEEK: std::time::Duration = std::time::Duration::from_millis(2000);
 /// How long the playback speed has to stay put before SVP is rebuilt for it, as each rebuild holds up the video.
 const SVP_SPEED_SETTLE: std::time::Duration = std::time::Duration::from_millis(300);
+/// How long a screenshot may wait for the player before it gives up, as its reply should come with the next frame.
+const SCREENSHOT_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
 /// How long, in milliseconds, a video waits to start by default after the viewer steps to it.
 const DEFAULT_VIDEO_START_DELAY: u64 = 150;
 
@@ -2919,9 +2921,37 @@ impl MediaViewer {
     pub fn screenshot(&self) -> Option<gdk::Texture> {
         let imp = self.imp();
         let Some(media) = imp.media.borrow().clone() else { return imp.canvas.texture() };
-        // mpv captures the frame itself, at the video's own size.
+        // mpv captures the frame itself, at the video's own size. The capture is asked for without waiting
+        // and waited for in a nested loop instead, so the events it waits behind (a seek landing, the frame
+        // after it) keep being read while it is outstanding: waiting on the player outright here froze the
+        // whole application after a seek, as the player could not finish the capture until this thread had
+        // read those events and let the frame be rendered.
         if let Some(stream) = media.downcast_ref::<crate::mpv::MpvStream>() {
-            return stream.screenshot();
+            let loop_ = glib::MainLoop::new(None, false);
+            let captured = std::rc::Rc::new(RefCell::new(None::<Option<gdk::Texture>>));
+            let timeout_loop = loop_.clone();
+            let timeout = glib::timeout_add_local_once(SCREENSHOT_WAIT, move || {
+                timeout_loop.quit();
+            });
+            let (done_loop, done) = (loop_.clone(), captured.clone());
+            stream.screenshot_async(move |texture| {
+                *done.borrow_mut() = Some(texture);
+                done_loop.quit();
+            });
+            if captured.borrow().is_none() {
+                // Let go of the GIL while waiting, if this thread holds it (a plugin asking over the
+                // idle pump does): the player's VapourSynth filter runs Python in this same interpreter,
+                // and a seek landing can need it at once, so holding it here would leave the seek -- and
+                // this capture behind it -- waiting on this thread itself.
+                #[cfg(feature = "python")]
+                if pyo3::Python::try_attach(|py| py.detach(|| loop_.run())).is_none() {
+                    loop_.run();
+                }
+                #[cfg(not(feature = "python"))]
+                loop_.run();
+            }
+            unsafe { glib::ffi::g_source_remove(timeout.as_raw()) };
+            return captured.borrow_mut().take().flatten();
         }
         let frame = media.current_image();
         if let Ok(texture) = frame.clone().downcast::<gdk::Texture>() {

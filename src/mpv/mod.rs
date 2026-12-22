@@ -46,6 +46,8 @@ pub enum Event {
     Flag(u64, Option<bool>),
     /// What the cropdetect filter had found when `Player::request_detected_crop` asked, if it had found anything.
     Crop(Option<CropRect>),
+    /// The frame an async `screenshot-raw` command captured, or why it could not.
+    Screenshot(Result<Frame, String>),
     Shutdown,
     Other,
 }
@@ -57,6 +59,8 @@ const REPLY_CROP: u64 = 1 << 32;
 /// handles both itself, as a frame may not be rendered until the rotation is known to be none.
 const OBSERVE_ROTATION: u64 = 1 << 33;
 const REPLY_ROTATION: u64 = 1 << 34;
+/// The id an async screenshot-raw command's reply comes back under.
+const REPLY_SCREENSHOT: u64 = 1 << 35;
 
 /// How many times the player tries to turn rotation back off, after a check finds the output rotated, before it gives up on
 /// rendering until the video is reconfigured.
@@ -437,6 +441,12 @@ pub struct Frame {
     pub height: i32,
     pub stride: usize,
     pub pixels: Vec<u8>,
+}
+
+impl std::fmt::Debug for Frame {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Frame").field("width", &self.width).field("height", &self.height).field("stride", &self.stride).field("pixels", &self.pixels.len()).finish()
+    }
 }
 
 /// The frame in a `screenshot-raw` result: a map with `w`, `h`, `stride` and the `data` bytes.
@@ -864,19 +874,16 @@ impl Player {
         (code >= 0).then_some(value != 0)
     }
 
-    /// The video's current frame, at its own size, as mpv's `screenshot-raw` command captures it, with
-    /// subtitles as they are shown. Its pixels are 4 bytes each, in BGRA order.
-    pub fn screenshot(&self) -> Result<Frame, String> {
+    /// Asks for the video's current frame, at its own size, as mpv's `screenshot-raw` command captures it,
+    /// with subtitles as they are shown. The frame comes back as `Event::Screenshot`. Asking without waiting
+    /// matters: the synchronous form waits for the core on the calling thread, and the core cannot finish a
+    /// capture taken just after a seek until the events of that seek have been read and the frame after it
+    /// rendered, which is that same thread's work, so the wait never ended and the application froze.
+    pub fn screenshot_async(&self) -> Result<(), String> {
         let args: Vec<CString> = ["screenshot-raw", "subtitles", "bgra"].iter().map(|arg| CString::new(*arg).expect("no nul")).collect();
         let mut pointers: Vec<*const c_char> = args.iter().map(|arg| arg.as_ptr()).chain(std::iter::once(std::ptr::null())).collect();
-        // SAFETY: the node is filled in by libmpv, read while it is valid, and freed once read.
-        unsafe {
-            let mut node: sys::mpv_node = std::mem::zeroed();
-            check(sys::mpv_command_ret(self.handle, pointers.as_mut_ptr(), &mut node))?;
-            let frame = read_frame(&node);
-            sys::mpv_free_node_contents(&mut node);
-            frame
-        }
+        // SAFETY: a null-terminated array of strings that outlive the call, as in `command`.
+        check(unsafe { sys::mpv_command_async(self.handle, REPLY_SCREENSHOT, pointers.as_mut_ptr()) })
     }
 
     pub fn set_flag(&self, name: &str, value: bool) {
@@ -1041,6 +1048,17 @@ impl Player {
                         .then(|| read_crop(&*(property.data as *const sys::mpv_node)))
                         .flatten();
                     Event::Crop(found)
+                }
+                sys::MPV_EVENT_COMMAND_REPLY if event.reply_userdata == REPLY_SCREENSHOT => {
+                    let mut node = std::ptr::read(&(*(event.data as *const sys::mpv_event_command)).result);
+                    let frame = if event.error >= 0 {
+                        let frame = read_frame(&node);
+                        sys::mpv_free_node_contents(&mut node);
+                        frame
+                    } else {
+                        Err(error_text(event.error))
+                    };
+                    Event::Screenshot(frame)
                 }
                 sys::MPV_EVENT_END_FILE => {
                     let end = &*(event.data as *const sys::mpv_event_end_file);
