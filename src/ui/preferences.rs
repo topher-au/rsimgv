@@ -44,7 +44,7 @@ mod imp {
         #[template_child]
         pub thumbnail_bar_pinned_row: TemplateChild<adw::SwitchRow>,
         #[template_child]
-        pub thumbnail_bar_names_row: TemplateChild<adw::SwitchRow>,
+        pub thumbnail_bar_names_row: TemplateChild<adw::ComboRow>,
         #[template_child]
         pub thumbnail_bar_size_row: TemplateChild<adw::SpinRow>,
         #[template_child]
@@ -1285,7 +1285,6 @@ fn bind_switches(settings: &Settings, imp: &imp::PreferencesDialog) {
         ("viewer.thumbnail-bar.shown", &imp.thumbnail_bar_shown_row),
         ("viewer.thumbnail-bar.overlay", &imp.thumbnail_bar_overlay_row),
         ("viewer.thumbnail-bar.pinned", &imp.thumbnail_bar_pinned_row),
-        ("viewer.thumbnail-bar.names", &imp.thumbnail_bar_names_row),
         ("browse.badge-background", &imp.badge_background_row),
         ("browse.remote-titles", &imp.remote_titles_row),
         ("thumbnails.crop-video", &imp.thumbnail_crop_video_row),
@@ -1317,7 +1316,7 @@ const BADGE_LAYOUTS: [&str; 2] = ["line", "stack"];
 const MOUSE_ACTIONS: &[&str] = &["none", "play-pause", "mute", "fullscreen", "context-menu", "seek-back", "seek-forward", "previous-chapter", "next-chapter", "previous", "next", "back", "forward", "up"];
 
 fn bind_choices(settings: &Settings, imp: &imp::PreferencesDialog) {
-    let combos: [(&str, &glib::Object, &[&str]); 39] = [
+    let combos: [(&str, &glib::Object, &[&str]); 40] = [
         ("browse.tree-monitoring", imp.tree_monitoring_row.upcast_ref(), &["off", "expanded", "visible"]),
         ("browse.video-frame-previews", imp.video_frame_previews_row.upcast_ref(), &["none", "frames", "embedded"]),
         ("thumbnails.aggression", imp.thumbnail_aggression_row.upcast_ref(), &["low", "standard", "increased", "high", "extreme"]),
@@ -1342,6 +1341,7 @@ fn bind_choices(settings: &Settings, imp: &imp::PreferencesDialog) {
         ("mouse.drag-window-modifier", imp.drag_window_modifier_row.upcast_ref(), &["none", "ctrl", "shift", "alt", "super"]),
         ("video.backend", imp.video_backend_row.upcast_ref(), &["mpv", "gtk"]),
         ("viewer.thumbnail-bar.side", imp.thumbnail_bar_row.upcast_ref(), &["top", "left", "bottom", "right"]),
+        ("viewer.thumbnail-bar.names", imp.thumbnail_bar_names_row.upcast_ref(), &["none", "filename", "title"]),
         ("start.location", imp.start_location_row.upcast_ref(), &["last", "root", "home", "specific"]),
         ("browse.filename-display", imp.filename_row.upcast_ref(), &["off", "wrapped", "ellipsized"]),
         ("browse.show-directories", imp.show_directories_row.upcast_ref(), &["none", "first-last", "inline"]),

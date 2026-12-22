@@ -1017,9 +1017,18 @@
                                   </object>
                                 </child>
                                 <child>
-                                  <object class="AdwSwitchRow" id="thumbnail_bar_names_row">
+                                  <object class="AdwComboRow" id="thumbnail_bar_names_row">
                                     <property name="title">Show filenames</property>
                                     <property name="subtitle">Under each thumbnail, shortened to fit its width</property>
+                                    <property name="model">
+                                      <object class="GtkStringList">
+                                        <items>
+                                          <item>Do not show</item>
+                                          <item>Display as filename</item>
+                                          <item>Display as title</item>
+                                        </items>
+                                      </object>
+                                    </property>
                                   </object>
                                 </child>
                               </object>

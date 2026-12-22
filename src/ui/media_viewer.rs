@@ -31,7 +31,7 @@ use crate::mpv::framing::{CropRect, Framing};
 use super::backdrop::Backdrop;
 use super::media_overlay::{clock, fraction, Frame, MediaOverlay};
 use crate::overlay::{Layout, Trigger, TRIGGERS};
-use super::thumbnail_bar::ThumbnailBar;
+use super::thumbnail_bar::{LabelDisplay, ThumbnailBar};
 use crate::vfs::{self, Location};
 
 mod timed_settings;
@@ -1127,14 +1127,9 @@ impl MediaViewer {
         self.imp().thumbnail_bar.set_thumbnail_size(size);
     }
 
-    /// Shows the file name under each thumbnail, or not.
-    pub fn set_thumbnail_names(&self, shown: bool) {
-        self.imp().thumbnail_bar.set_names(shown);
-    }
-
-    /// Names each thumbnail by the title another system knows its file by where it has one, or by its file name.
-    pub fn set_remote_titles(&self, shown: bool) {
-        self.imp().thumbnail_bar.set_remote_titles(shown);
+    /// Shows `display` under each thumbnail in the thumbnail bar: nothing, the file name, or its title.
+    pub fn set_thumbnail_label_display(&self, display: LabelDisplay) {
+        self.imp().thumbnail_bar.set_names(display);
     }
 
     /// Shows the thumbnail bar for a moment, then leaves it to the pointer.
