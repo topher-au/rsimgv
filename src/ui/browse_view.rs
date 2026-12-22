@@ -2887,6 +2887,10 @@ impl BrowseView {
                 if let Some(name) = cell.first_child().and_then(|visual| visual.next_sibling()).and_downcast::<gtk::Label>() {
                     show_item_name(self, &name, &entry);
                 }
+                // A custom text may read the title just learnt.
+                if let Some(info) = info_label_of(cell) {
+                    update_info(self, cell, &entry, &info);
+                }
             }
         }
         // The search matches by title too, where titles are looked up after the filter last ran.

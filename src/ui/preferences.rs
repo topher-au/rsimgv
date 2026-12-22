@@ -1387,23 +1387,52 @@ fn rebuild_info_list(settings: &Settings, imp: &imp::PreferencesDialog) {
         item.set_action_and_target_value(Some("prefs.add-info"), Some(&field.key().to_variant()));
         menu.append_item(&item);
     }
+    // A line break and a custom text can be added any number of times, unlike a field: offered always.
+    for (label, key) in [("Line break", "break"), ("Custom text", "template:")] {
+        let item = gio::MenuItem::new(Some(label), None);
+        item.set_action_and_target_value(Some("prefs.add-info"), Some(&key.to_variant()));
+        menu.append_item(&item);
+    }
     imp.add_info_button.set_menu_model(Some(&menu));
 }
 
-/// One row of the info list: a drag handle, the field's name, and a remove button. Dropping another row
-/// onto it moves that field to this row's place.
+/// One row of the info list: a drag handle, the field's name (or, for a custom text, an entry for its
+/// template), and a remove button. Dropping another row onto it moves that field to this row's place.
+/// Rows are named by their place in the list, since a line break or a custom text may appear more than
+/// once and its saved key alone would not say which one a drag or a removal means.
 fn info_row(settings: &Settings, index: usize, field: InfoField) -> gtk::Box {
     let builder = gtk::Builder::from_resource("/au/topher/rsimgv/ui/info_field_row.ui");
     let row: gtk::Box = builder.object("row").expect("info_field_row.ui defines `row`");
     let handle: gtk::Image = builder.object("handle").expect("info_field_row.ui defines `handle`");
     let title: gtk::Label = builder.object("title").expect("info_field_row.ui defines `title`");
+    let template: gtk::Entry = builder.object("template").expect("info_field_row.ui defines `template`");
     let remove: gtk::Button = builder.object("remove").expect("info_field_row.ui defines `remove`");
     title.set_label(field.title());
+    if let InfoField::Template(source) = &field {
+        // The template is kept on leaving the entry (or pressing Enter), not on each keystroke: saving
+        // rebuilds the list, which would take the entry away mid-edit.
+        title.set_visible(false);
+        template.set_visible(true);
+        template.set_text(source);
+        template.set_placeholder_text(Some("Custom text, e.g. ${?duration:${duration}}"));
+        template.set_tooltip_text(Some("Shown as written, with ${name} for a value (duration, codec, views, ...) and ${?name:text} for text shown only while it has one"));
+        template.connect_activate({
+            let settings = settings.clone();
+            move |entry| save_template_text(&settings, index, &entry.text())
+        });
+        template.connect_notify_local(Some("has-focus"), {
+            let settings = settings.clone();
+            move |entry, _| {
+                if !entry.has_focus() {
+                    save_template_text(&settings, index, &entry.text())
+                }
+            }
+        });
+    }
 
     let drag = gtk::DragSource::new();
     drag.set_actions(gtk::gdk::DragAction::MOVE);
-    let drag_key = field.key();
-    drag.connect_prepare(move |_, _, _| Some(gtk::gdk::ContentProvider::for_value(&drag_key.to_value())));
+    drag.connect_prepare(move |_, _, _| Some(gtk::gdk::ContentProvider::for_value(&index.to_string().to_value())));
     handle.add_controller(drag);
 
     let drop = gtk::DropTarget::new(String::static_type(), gtk::gdk::DragAction::MOVE);
@@ -1411,8 +1440,11 @@ fn info_row(settings: &Settings, index: usize, field: InfoField) -> gtk::Box {
         let settings = settings.clone();
         move |_, value, _, _| {
             let Ok(dragged) = value.get::<String>() else { return false };
+            let Ok(from) = dragged.parse::<usize>() else { return false };
             let mut keys: Vec<String> = settings.strv("browse.info.fields").iter().map(|key| key.to_string()).collect();
-            let Some(from) = keys.iter().position(|key| *key == dragged) else { return false };
+            if from >= keys.len() {
+                return false;
+            }
             let moved = keys.remove(from);
             keys.insert(index.min(keys.len()), moved);
             let _ = settings.set_strv("browse.info.fields", keys.as_slice());
@@ -1424,13 +1456,27 @@ fn info_row(settings: &Settings, index: usize, field: InfoField) -> gtk::Box {
     remove.connect_clicked({
         let settings = settings.clone();
         move |_| {
-            let keys: Vec<String> =
-                settings.strv("browse.info.fields").iter().map(|key| key.to_string()).filter(|key| *key != field.key()).collect();
+            let mut keys: Vec<String> = settings.strv("browse.info.fields").iter().map(|key| key.to_string()).collect();
+            if index < keys.len() {
+                keys.remove(index);
+            }
             let _ = settings.set_strv("browse.info.fields", keys.as_slice());
         }
     });
 
     row
+}
+
+/// Keeps the custom text at `index` in the info list as the `text` its entry holds.
+fn save_template_text(settings: &Settings, index: usize, text: &str) {
+    let mut keys: Vec<String> = settings.strv("browse.info.fields").iter().map(|key| key.to_string()).collect();
+    let key = format!("template:{text}");
+    if let Some(slot) = keys.get_mut(index) {
+        if *slot != key {
+            *slot = key;
+            let _ = settings.set_strv("browse.info.fields", keys.as_slice());
+        }
+    }
 }
 
 /// Keeps the info list in step with the `info-fields` setting, and gives the add menu its action.
@@ -1452,7 +1498,8 @@ fn bind_info_fields(settings: &Settings, dialog: &PreferencesDialog) {
         move |_, key| {
             let Some(key) = key.and_then(|key| key.get::<String>()) else { return };
             let mut keys: Vec<String> = settings.strv("browse.info.fields").iter().map(|key| key.to_string()).collect();
-            if !keys.contains(&key) {
+            // A field is offered once, but a line break or a custom text may be added again.
+            if key == "break" || key.starts_with("template:") || !keys.contains(&key) {
                 keys.push(key);
                 let _ = settings.set_strv("browse.info.fields", keys.as_slice());
             }
