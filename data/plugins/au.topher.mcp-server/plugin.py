@@ -24,6 +24,7 @@ CALL_TIMEOUT = 130  # a little over the host's 120 s wait for plugin actions
 MAX_BODY = 1_000_000
 MAX_THUMBNAILS = 12
 MAX_METADATA_PATHS = 50
+MAX_PLAYLIST_PATHS = 200
 MAX_STEPS = 20
 LOCAL_HOSTS = {"127.0.0.1", "localhost", "::1"}
 DEFAULTS = {"port": 8765, "bind_address": "127.0.0.1", "token": "", "read_only": False,
@@ -290,6 +291,7 @@ def get_status(args):
     viewer = _try("view.info")
     return {"folder": window.get("current_path"), "selected_file": selected.get("name"),
             "selected_index": selected.get("index"), "tab": tab, "show_sidebar": window.get("show_sidebar"),
+            "playlist_shown": window.get("playlist_shown"),
             "viewer_open": viewer is not None, "viewer": viewer}
 
 
@@ -464,6 +466,60 @@ def get_marked_files(args):
     return host_call("files.marked")
 
 
+def _browse_item_paths():
+    listed = host_call("files.list").get("files", {})
+    return [info.get("path") for info in listed.values()]
+
+
+def _set_browse_marks(paths):
+    return host_call("files.set_marked", {"paths": paths}).get("marked", [])
+
+
+@tool("select_all", "Select all items",
+      "Mark every item in the current tab's browse view. The cursor does not move. Use get_marked_files to "
+      "read the marks afterwards.",
+      idempotent=True)
+def select_all(args):
+    paths = _browse_item_paths()
+    return {"selected": _set_browse_marks(paths), "total": len(paths)}
+
+
+@tool("select_none", "Select no items",
+      "Unmark every item in the current tab's browse view. The cursor does not move.",
+      idempotent=True)
+def select_none(args):
+    paths = _browse_item_paths()
+    return {"selected": _set_browse_marks([]), "total": len(paths)}
+
+
+@tool("select_range", "Select a range of items",
+      "Mark the items from start to end in the current tab's browse view, in either order. Positions are "
+      "0-based in the order list_files shows them; a negative position counts back from the end. By default "
+      "the range replaces the marks there were; with add, it is added to them. The cursor does not move.",
+      {"start": _INT, "end": _INT,
+       "add": {"type": "boolean", "default": False,
+               "description": "Add the range to the items already marked instead of replacing them."}},
+      ["start", "end"], idempotent=True)
+def select_range(args):
+    start, end = _integer(args, "start"), _integer(args, "end")
+    if start is None or end is None:
+        raise _ToolError("start and end are required")
+    paths = _browse_item_paths()
+    total = len(paths)
+
+    def resolve(index):
+        resolved = index + total if index < 0 else index
+        if not 0 <= resolved < total:
+            raise _ToolError(f"index {index} is out of range; the browse view has {total} items")
+        return resolved
+
+    first, last = sorted((resolve(start), resolve(end)))
+    wanted = paths[first:last + 1]
+    if _boolean(args, "add"):
+        wanted = list(dict.fromkeys([*(host_call("files.marked").get("paths", [])), *wanted]))
+    return {"range": [first, last], "selected": _set_browse_marks(wanted), "total": total}
+
+
 @tool("open_folder", "Open a folder", "Browse a folder in the current tab.", {"path": _STR}, ["path"],
       idempotent=True)
 def open_folder(args):
@@ -519,6 +575,60 @@ def close_viewer(args):
         return {"viewer_open": False, "changed": False}
     run_action("view.close")
     return {"viewer_open": False, "changed": True}
+
+
+SIDEBAR_PANELS = ("sidebar", "thumbnails", "playlist", "folder_tree")
+_PANEL_SETTINGS = {"thumbnails": "viewer.thumbnail-bar.shown",
+                   "folder_tree": "window.sidebar.filesystem-expanded"}
+
+
+def _panel_shown(panel):
+    if panel in ("sidebar", "playlist"):
+        window = _try("window.info") or {}
+        return bool(window.get("show_sidebar" if panel == "sidebar" else "playlist_shown"))
+    return bool((_try("settings.get", {"key": _PANEL_SETTINGS[panel]}) or {}).get("value"))
+
+
+def _set_panel_shown(panel, shown):
+    if panel == "sidebar":
+        host_call("window.set_show_sidebar", {"show": shown})
+    elif panel == "playlist":
+        host_call("window.set_playlist_shown", {"show": shown})
+    else:
+        host_call("settings.set", {"key": _PANEL_SETTINGS[panel], "value": shown})
+
+
+@tool("toggle_sidebar", "Toggle sidebar panels",
+      "Show, hide or toggle the sidebar and its companion panels. Give panel (sidebar, thumbnails, playlist "
+      "or folder_tree) with shown to set it, or just panel to toggle it. Or give sidebar, thumbnails, "
+      "playlist and/or folder_tree booleans to set several at once. With none of these, the main sidebar is "
+      "toggled. thumbnails is the viewer's thumbnail bar (a setting, so it applies next time the viewer "
+      "opens too); folder_tree is the folder tree section of the sidebar; playlist is the playlist panel "
+      "beside the page. Returns every panel's state afterwards.",
+      {"panel": _enum(SIDEBAR_PANELS),
+       "shown": {"type": "boolean", "description": "The state to set panel to. Left out, panel is toggled."},
+       "sidebar": {"type": "boolean", "description": "Show the main sidebar."},
+       "thumbnails": {"type": "boolean", "description": "Show the viewer's thumbnail bar."},
+       "playlist": {"type": "boolean", "description": "Show the playlist panel."},
+       "folder_tree": {"type": "boolean", "description": "Expand the folder tree section of the sidebar."}},
+      idempotent=True)
+def toggle_sidebar(args):
+    requested = {}
+    for panel in SIDEBAR_PANELS:
+        if args.get(panel) is not None:
+            requested[panel] = _boolean(args, panel)
+    panel = _choice(args, "panel", SIDEBAR_PANELS, required=False)
+    shown = _boolean(args, "shown") if args.get("shown") is not None else None
+    if panel is not None:
+        requested[panel] = shown if shown is not None else not _panel_shown(panel)
+    elif shown is not None and not requested:
+        requested["sidebar"] = shown
+    if not requested:
+        requested["sidebar"] = not _panel_shown("sidebar")
+    for name, wanted in requested.items():
+        if _panel_shown(name) != wanted:
+            _set_panel_shown(name, wanted)
+    return {name: _panel_shown(name) for name in SIDEBAR_PANELS}
 
 
 # Tabs and bookmarks -----------------------------------------------------------------
@@ -756,17 +866,94 @@ def playlist_toggle_item(args):
     return run_action("playlist.toggle")
 
 
-@tool("rate_item", "Rate the viewed item",
-      "Give the item the viewer shows a rating of 1 to 5 stars, or take its rating away with 0. The rating is "
-      "kept with the item's viewing history (get_history reports it scaled to 1 to 100) and shared with plugins "
-      "such as Stash. Fails when the viewer is not open.",
-      {"stars": {"type": "integer", "minimum": 0, "maximum": 5,
-                 "description": "1 to 5 stars, or 0 for no rating."}}, ["stars"])
+@tool("add_to_playlist", "Add to the playlist",
+      "Add one or more files to the end of the playlist. A folder adds every picture and video in and under "
+      "it. Files already in the playlist are skipped. Returns how many were added and the new total.",
+      {"paths": {"type": "array", "items": _STR, "minItems": 1, "maxItems": MAX_PLAYLIST_PATHS}},
+      ["paths"])
+def add_to_playlist(args):
+    return host_call("playlist.add", {"paths": _paths(args, MAX_PLAYLIST_PATHS)})
+
+
+@tool("remove_from_playlist", "Remove from the playlist",
+      "Remove one or more files from the playlist. A folder removes everything in and under it. Returns how "
+      "many were removed and the new total.",
+      {"paths": {"type": "array", "items": _STR, "minItems": 1, "maxItems": MAX_PLAYLIST_PATHS}},
+      ["paths"], idempotent=True)
+def remove_from_playlist(args):
+    return host_call("playlist.remove", {"paths": _paths(args, MAX_PLAYLIST_PATHS)})
+
+
+@tool("remove_from_playlist_by_position", "Remove a playlist item by position",
+      "Remove the item at a position in the order get_playlist shows, 0-based; a negative position counts "
+      "back from the end. Returns the position removed at, its path, and the new total.",
+      {"position": _INT}, ["position"])
+def remove_from_playlist_by_position(args):
+    position = _integer(args, "position")
+    if position is None:
+        raise _ToolError("position is required")
+    playlist = host_call("playlist.get")
+    total = playlist.get("total", len(playlist.get("items", [])))
+    index = position + total if position < 0 else position
+    if not 0 <= index < total:
+        raise _ToolError(f"position {position} is out of range; the playlist has {total} items")
+    result = host_call("playlist.remove_at", {"index": index})
+    return {"position": index, "removed": result.get("removed", False),
+            "path": result.get("path"), "total": result.get("total", total - 1)}
+
+
+@tool("clear_playlist", "Clear the playlist",
+      "Take every item off the playlist. The files stay where they are.",
+      destructive=True, idempotent=True)
+def clear_playlist(args):
+    return host_call("playlist.clear")
+
+
+@tool("save_playlist", "Save the playlist to a file",
+      "Save the playlist to a file, in the format its extension names (m3u, m3u8, pls or xspf; a name with "
+      "no extension becomes an .xspf file). Returns the file written and the playlist's total.",
+      {"path": _STR}, ["path"], idempotent=True)
+def save_playlist(args):
+    return host_call("playlist.save", {"path": _string(args, "path")})
+
+
+@tool("load_playlist", "Load a playlist file",
+      "Load a playlist file (m3u, m3u8, pls or xspf). With mode add (the default) its items are added to "
+      "the end of the playlist; with replace the current playlist is discarded first (the files are not "
+      "touched). Returns how many items it held, how many entries were left out for not being a picture or "
+      "video rsimgv can open, and the new total.",
+      {"path": _STR, "mode": _enum(["add", "replace"],
+                                    "add appends to the playlist; replace discards the current one first.")},
+      ["path"])
+def load_playlist(args):
+    mode = _choice(args, "mode", ("add", "replace"), required=False) or "add"
+    return host_call("playlist.load", {"path": _string(args, "path"), "replace": mode == "replace"})
+
+
+@tool("rate_item", "Rate an item",
+      "Give an item a rating of 1 to 5 stars, or take its rating away with 0 or by leaving stars unset. With "
+      "path, that file is rated, by its viewing-history entry, wherever it is; without one, the item the "
+      "viewer shows is rated, and the call fails when the viewer is not open. The rating is kept with the "
+      "item's viewing history (get_history reports it scaled to 1 to 100) and shared with plugins such as Stash.",
+      {"path": _STR,
+       "stars": {"type": ["integer", "null"], "minimum": 0, "maximum": 5,
+                 "description": "1 to 5 stars. 0, null or leaving it out takes the rating away."}})
 def rate_item(args):
-    stars = _integer(args, "stars", None, 0, 5)
-    if stars is None:
-        raise _ToolError("stars is required")
-    return run_action("item.rate", target="clear" if stars == 0 else str(stars))
+    raw_stars = args.get("stars")
+    if raw_stars is None or (isinstance(raw_stars, str) and raw_stars.lower() in ("", "none", "clear", "unset")):
+        stars = 0
+    else:
+        stars = _integer(args, "stars", None, 0, 5)
+    path = _string(args, "path", required=False)
+    rating = None if stars == 0 else stars * 20
+    if path:
+        history = host_call("history.set", {"path": path, "rating": rating})
+        return {"path": path, "stars": stars, "rating": history.get("rating"), "history": history}
+    viewer = _try("view.info")
+    if viewer is None:
+        raise _ToolError("no path given and the viewer is not open")
+    result = run_action("item.rate", target="clear" if stars == 0 else str(stars))
+    return {**result, "filename": viewer.get("filename"), "stars": stars, "rating": rating}
 
 
 # Settings and messages ----------------------------------------------------------------------
