@@ -37,9 +37,14 @@ class _ToolError(Exception):
 # Actions and settings that stay out of reach of MCP clients; see TOOLS.md for the reasons.
 EXCLUDED_ACTIONS = frozenset({
     "app.quit", "win.notify",
-    # Dialogs that wait for a person at the desktop.
-    "win.settings", "nav.open-folder", "nav.edit-location", "nav.bookmark",
+    # Dialogs and modal editors that wait for a person at the desktop.
+    "win.settings", "win.settings-option", "nav.open-folder", "nav.edit-location", "nav.bookmark",
     "playlist.load", "playlist.save", "playlist.clear", "browse.properties", "win.toggle-keybinds",
+    "item.edit-tags", "item.edit-performers", "item.edit-properties",
+    # Clearing a cache asks first, then deletes; it is not a thing to do on a model's say-so.
+    "cache.clear-thumbnails", "cache.clear-frames", "cache.clear-durations", "cache.clear-copies", "cache.clear-all",
+    # Needs the script its binding names; a remote call has no binding to take it from, and the host does not run it.
+    "script",
     # Need a pointer or a drag.
     "browse.show-tooltip", "video.edit-crop",
     # Keyboard cursor, marking and search, which depend on focus; select_file is the reliable route.
@@ -225,7 +230,7 @@ def _try(method, params=None):
         return None
 
 
-def run_action(name, value=None, target=None):
+def run_action(name, value=None, target=None, context=None):
     if _action_excluded(name, target):
         raise _ToolError(f"{name} is not available over MCP")
     params = {"name": name}
@@ -233,6 +238,8 @@ def run_action(name, value=None, target=None):
         params["value"] = value
     if target is not None:
         params["target"] = target
+    if context is not None:
+        params["context"] = context
     result = host_call("actions.run", params)
     return {"ran": name, **({"result": result} if result else {})}
 
@@ -287,9 +294,9 @@ def get_status(args):
 
 
 @tool("view_info", "Describe the viewed item",
-      "Describe the picture or video in the viewer: filename, size, and its state: playing, position, duration, fps, "
-      "speed, volume (percent), muted, repeat, slideshow, rotation, mirrored, zoom, fit. Fields that do not apply "
-      "are null. Fails when the viewer is not open.", read_only=True)
+      "Describe the picture or video in the viewer: directory, filename, size, mime_type, whether it is a favourite, "
+      "and its state: playing, position, duration, fps, speed, volume (percent), muted, repeat, slideshow, rotation, "
+      "mirrored, zoom, fit. Fields that do not apply are null. Fails when the viewer is not open.", read_only=True)
 def view_info(args):
     return host_call("view.info")
 
@@ -359,6 +366,15 @@ def list_favourites(args):
     return host_call("favourites.list")
 
 
+@tool("get_favourites", "Get favourites",
+      "Whether each of the given files is a favourite or not, in the order given. Lighter than get_file_info, "
+      "which also reads each file's metadata.",
+      {"paths": {"type": "array", "items": _STR, "minItems": 1, "maxItems": MAX_METADATA_PATHS}},
+      ["paths"], read_only=True)
+def get_favourites(args):
+    return host_call("favourites.get", {"paths": _paths(args, MAX_METADATA_PATHS)})
+
+
 @tool("set_favourite", "Set favourites",
       "Make files favourites, or take them back. Leave favourite out to toggle each file.",
       {"paths": {"type": "array", "items": _STR, "minItems": 1, "maxItems": MAX_METADATA_PATHS},
@@ -369,6 +385,32 @@ def set_favourite(args):
     if "favourite" in args:
         params["favourite"] = bool(args["favourite"])
     return host_call("favourites.set", params)
+
+
+@tool("get_history", "Get viewing history",
+      "What rsimgv keeps of how a file has been watched, by its content hash: rating (1 to 100, or null when "
+      "unrated), views, watched_seconds, plays (the time in seconds since the Unix epoch of each counted view), "
+      "and for a video heat: the seconds played in each part of its length, and heat_part_seconds, how long each "
+      "part is. Views and watched time count only visits that watched at least a quarter of a part.",
+      {"path": _STR}, ["path"], read_only=True)
+def get_history(args):
+    return host_call("history.get", {"path": _string(args, "path")})
+
+
+@tool("list_history", "List viewing history",
+      "The viewing history of every file rsimgv has watched, newest first, most of what get_history reports but "
+      "without the heat. query keeps only paths containing it. A file that was rated but never watched is not "
+      "here, as it has no path on record.",
+      {"query": {"type": "string", "description": "Keep paths containing this text, ignoring case."},
+       "limit": _LIMIT, "offset": _OFFSET}, read_only=True)
+def list_history(args):
+    query = (_string(args, "query", required=False) or "").lower()
+    limit = _integer(args, "limit", 100, 1, 500)
+    offset = _integer(args, "offset", 0, 0)
+    history = host_call("history.list").get("history", [])
+    if query:
+        history = [entry for entry in history if query in (entry.get("path") or "").lower()]
+    return {"total": len(history), "offset": offset, "history": history[offset:offset + limit]}
 
 
 # Browse and select ----------------------------------------------------------------
@@ -531,7 +573,8 @@ def remove_bookmark(args):
 VIEWER_NAVIGATE = ("previous", "next", "first", "last")
 # Each command is an action, with the target and the value it passes, if any.
 IMAGE_COMMANDS = {
-    "zoom_in": ("zoom.in", "center"), "zoom_out": ("zoom.out", "center"), "fit_window": ("image.fit", "window"),
+    "zoom_in": ("zoom.in", "center"), "zoom_out": ("zoom.out", "center"), "zoom_reset": ("zoom.reset", None),
+    "fit_window": ("image.fit", "window"),
     "fit_width": ("image.fit", "width"), "fit_height": ("image.fit", "height"), "fill": ("image.fit", "fill"),
     "original": ("image.fit", "original"), "cycle_fit": ("image.fit-cycle", None), "pan_up": ("view.pan", "up"),
     "pan_down": ("view.pan", "down"), "pan_left": ("view.pan", "left"), "pan_right": ("view.pan", "right"),
@@ -543,15 +586,21 @@ TRANSFORM_COMMANDS = {
     "set_rotation": ("view.set-rotation", None, None),
 }
 VIDEO_PLAYBACK_COMMANDS = {
-    "play_pause": "video.play-pause", "seek": "video.seek", "frame_step": "video.frame-seek",
-    "set_speed": "video.set-speed", "repeat": "video.repeat", "mute": "video.mute", "volume": "video.volume",
+    "play": "video.play-pause", "pause": "video.play-pause", "play_pause": "video.play-pause",
+    "seek": "video.seek", "frame_step": "video.frame-seek", "chapter": "video.chapter",
+    "set_speed": "video.set-speed", "adjust_speed": "video.adjust-speed", "repeat": "video.repeat",
+    "mute": "video.mute", "volume": "video.volume",
 }
 VIDEO_VIEW_COMMANDS = {
     "zoom_in": ("zoom.in", "center"), "zoom_out": ("zoom.out", "center"), "zoom_reset": ("zoom.reset", None),
     "pan_up": ("view.pan", "up"), "pan_down": ("view.pan", "down"), "pan_left": ("view.pan", "left"),
     "pan_right": ("view.pan", "right"), "toggle_crop": ("video.toggle-crop", None),
+    "cycle_crop": ("video.cycle-crop-ratio", None), "lock_crop": ("video.lock-crop", None),
     "toggle_backdrop": ("video.toggle-backdrop", None), "toggle_svp": ("video.toggle-svp", None),
     "set_aspect": ("video.set-aspect", None), "cycle_aspect": ("video.cycle-aspect", None),
+    "timeline_set": ("video.timeline-set", None), "timeline_remove": ("video.timeline-remove", None),
+    "timeline_clear": ("video.timeline-clear", None), "timeline_step": ("video.timeline-step", None),
+    "set_thumbnail_frame": ("video.set-thumbnail-frame", None),
 }
 ASPECTS = ("auto", "4:3", "16:9", "9:16", "1:1", "3:2", "2:3", "21:9")
 
@@ -564,15 +613,18 @@ def viewer_navigate(args):
 
 
 @tool("image_view", "Zoom and fit a picture",
-      "Zoom, fit mode and panning of a picture. Zoom and pan commands repeat `steps` times. The fit commands set "
-      "a mode; cycle_fit, toggle_upscaled and compare_upscaled switch state.",
+      "Zoom, fit mode and panning of a picture. Zoom and pan commands repeat `steps` times; zoom_reset puts "
+      "the picture back as it was before it was zoomed. The fit commands set a mode; cycle_fit, toggle_upscaled "
+      "and compare_upscaled switch state.",
       {"command": _enum(IMAGE_COMMANDS), "steps": {"type": "integer", "minimum": 1, "maximum": MAX_STEPS,
                                                     "default": 1}}, ["command"])
 def image_view(args):
     action, target = IMAGE_COMMANDS[_choice(args, "command", IMAGE_COMMANDS)]
     steps = _integer(args, "steps", 1, 1, MAX_STEPS)
+    # Zoom and pan act in the image's context, not wherever the desktop focus happens to be.
+    context = "image" if action in ("zoom.in", "zoom.out", "zoom.reset", "view.pan") else None
     for _ in range(steps):
-        result = run_action(action, target=target)
+        result = run_action(action, target=target, context=context)
     return {**result, "steps": steps}
 
 
@@ -593,39 +645,84 @@ def transform_view(args):
 
 
 @tool("video_playback", "Control video playback",
-      "Play or pause, seek, step frames, change speed, repeat, mute or change the volume. value is seconds for "
-      "seek (negative goes back), frames for frame_step, a multiple of normal speed for set_speed (0.05 to 16, "
-      "1 is normal) and a percentage change for volume (negative lowers). target says whether volume changes "
-      "the current video or the application.",
+      "Play, pause or toggle play, seek, step frames or chapters, set or adjust the speed, repeat, mute or change "
+      "the volume. play and pause read the viewer's playing state and do nothing when it already matches; "
+      "play_pause toggles either way. value is seconds for seek (negative goes back), frames for frame_step, a "
+      "multiple of normal speed for set_speed (0.05 to 16, 1 is normal), a percentage change for adjust_speed "
+      "(25 is 25% faster) and for volume (negative lowers). direction, next or previous, is for chapter. target "
+      "says whether volume changes the current video or the application.",
       {"command": _enum(VIDEO_PLAYBACK_COMMANDS), "value": {"type": "number"},
-       "target": _enum(["video", "application"])}, ["command"])
+       "target": _enum(["video", "application"]),
+       "direction": _enum(["next", "previous"],
+                           "For chapter: the chapter to go to.")}, ["command"])
 def video_playback(args):
     command = _choice(args, "command", VIDEO_PLAYBACK_COMMANDS)
-    value = _number(args, "value", required=command in ("seek", "frame_step", "set_speed", "volume"))
+    value = _number(args, "value", required=command in ("seek", "frame_step", "set_speed", "adjust_speed", "volume"))
     target = _choice(args, "target", ("video", "application"), required=False)
     if target and command != "volume":
         raise _ToolError("target applies to volume only")
+    direction = _choice(args, "direction", ("next", "previous"), required=False)
+    if direction and command != "chapter":
+        raise _ToolError("direction applies to chapter only")
+    if command == "chapter":
+        if direction is None:
+            raise _ToolError("direction is required for chapter")
+        return run_action(VIDEO_PLAYBACK_COMMANDS[command], target=direction)
+    if command in ("play", "pause"):
+        playing = (_try("view.info") or {}).get("playing")
+        if playing is None:
+            raise _ToolError("the viewer is not showing a video")
+        if playing == (command == "play"):
+            return {"playing": playing, "changed": False}
+        return {**run_action(VIDEO_PLAYBACK_COMMANDS[command]), "changed": True}
     return run_action(VIDEO_PLAYBACK_COMMANDS[command], value, target)
 
 
 @tool("video_view", "Frame a video",
-      "Zoom and pan a video, change its aspect ratio (set_aspect needs aspect; auto is the video's own), or "
-      "toggle crop detection, the blurred backdrop or SVP interpolation.",
-      {"command": _enum(VIDEO_VIEW_COMMANDS), "aspect": _enum(ASPECTS)}, ["command"])
+      "Zoom and pan a video, change its aspect ratio (set_aspect needs aspect; auto is the video's own), toggle "
+      "crop detection (cycle_crop steps its shape, lock_crop holds the crop it has), the blurred backdrop or SVP "
+      "interpolation, manage the settings that apply from a position on (timeline_set applies the video's turn, "
+      "mirror, zoom, crop and speed from here; timeline_step goes to the next or previous such position), or make "
+      "the frame shown now the video's thumbnail (set_thumbnail_frame).",
+      {"command": _enum(VIDEO_VIEW_COMMANDS), "aspect": _enum(ASPECTS),
+       "direction": _enum(["next", "previous", "forward", "backward", "reset"],
+                           "For cycle_crop: forward, backward or reset. For timeline_step: next or previous.")},
+      ["command"])
 def video_view(args):
     command = _choice(args, "command", VIDEO_VIEW_COMMANDS)
     action, target = VIDEO_VIEW_COMMANDS[command]
+    direction = args.get("direction")
     if command == "set_aspect":
         target = _choice(args, "aspect", ASPECTS)
-    return run_action(action, target=target)
+    elif command == "cycle_crop":
+        target = _choice(args, "direction", ("forward", "backward", "reset"), required=False) or "forward"
+    elif command == "timeline_step":
+        target = _choice(args, "direction", ("next", "previous"))
+    elif direction is not None:
+        raise _ToolError("direction applies to cycle_crop and timeline_step only")
+    # Zoom and pan act in the video's context, not wherever the desktop focus happens to be.
+    context = "video" if action in ("zoom.in", "zoom.out", "zoom.reset", "view.pan") else None
+    return run_action(action, target=target, context=context)
 
 
-@tool("slideshow", "Slideshow", "Start or stop the slideshow (toggle), or switch its shuffle order (toggle_shuffle). "
-      "There is no way to read whether it is running.", {"command": _enum(["toggle", "toggle_shuffle"])},
-      ["command"])
+@tool("slideshow", "Slideshow",
+      "Start, stop or toggle the slideshow, or switch its shuffle order (toggle_shuffle). start and stop read the "
+      "viewer's slideshow state (as view_info reports it) and do nothing when it already matches; toggle runs "
+      "either way. The shuffle order has no readback, so it can only be toggled.",
+      {"command": _enum(["start", "stop", "toggle", "toggle_shuffle"])}, ["command"])
 def slideshow(args):
-    command = _choice(args, "command", ("toggle", "toggle_shuffle"))
-    return run_action("view.toggle-slideshow" if command == "toggle" else "view.toggle-slideshow-shuffle")
+    command = _choice(args, "command", ("start", "stop", "toggle", "toggle_shuffle"))
+    if command == "toggle_shuffle":
+        return run_action("view.toggle-slideshow-shuffle")
+    if command == "toggle":
+        return run_action("view.toggle-slideshow")
+    viewer = _try("view.info")
+    if viewer is None:
+        raise _ToolError("the viewer is not open")
+    running = bool(viewer.get("slideshow"))
+    if running == (command == "start"):
+        return {"slideshow": running, "changed": False}
+    return {**run_action("view.toggle-slideshow"), "slideshow": command == "start", "changed": True}
 
 
 PLAYLIST_COMMANDS = ("play", "next", "previous", "first", "last", "shuffle")
@@ -659,6 +756,19 @@ def playlist_toggle_item(args):
     return run_action("playlist.toggle")
 
 
+@tool("rate_item", "Rate the viewed item",
+      "Give the item the viewer shows a rating of 1 to 5 stars, or take its rating away with 0. The rating is "
+      "kept with the item's viewing history (get_history reports it scaled to 1 to 100) and shared with plugins "
+      "such as Stash. Fails when the viewer is not open.",
+      {"stars": {"type": "integer", "minimum": 0, "maximum": 5,
+                 "description": "1 to 5 stars, or 0 for no rating."}}, ["stars"])
+def rate_item(args):
+    stars = _integer(args, "stars", None, 0, 5)
+    if stars is None:
+        raise _ToolError("stars is required")
+    return run_action("item.rate", target="clear" if stars == 0 else str(stars))
+
+
 # Settings and messages ----------------------------------------------------------------------
 
 @tool("describe_settings", "Describe settings",
@@ -677,7 +787,10 @@ def describe_settings(args):
 
 @tool("get_setting", "Read a setting", "Read one application setting.", {"key": _STR}, ["key"], read_only=True)
 def get_setting(args):
-    return host_call("settings.get", {"key": _string(args, "key")})
+    key = _string(args, "key")
+    if _setting_excluded(key):
+        raise _ToolError(f"{key} is not available over MCP")
+    return host_call("settings.get", {"key": key})
 
 
 @tool("set_setting", "Change a setting",
@@ -690,20 +803,47 @@ def set_setting(args):
     return host_call("settings.set", {"key": key, "value": args.get("value")})
 
 
-@tool("show_message", "Show a message", "Show a message over the rsimgv window, for the person at the desktop.",
+@tool("show_message", "Show a message",
+      "Show a message over the rsimgv window, for the person at the desktop. A persistent message stays until it "
+      "is dismissed (dismiss_message); otherwise it goes away after seconds. dismissible chooses whether it has "
+      "a close button. The result gives the message's id, for update_message and dismiss_message.",
       {"text": _STR, "level": _enum(["info", "success", "warning", "error", "plain"]),
        "seconds": {"type": "number", "exclusiveMinimum": 0, "default": 4},
-       "position": _enum(["top-left", "top-center", "top-right", "bottom-left", "bottom-center", "bottom-right"])},
+       "position": _enum(["top-left", "top-center", "top-right", "bottom-left", "bottom-center", "bottom-right"]),
+       "persistent": {"type": "boolean", "default": False,
+                      "description": "Keep the message up until it is dismissed. Ignored seconds then."},
+       "dismissible": {"type": "boolean",
+                       "description": "Whether the message has a close button. Left out, rsimgv's choice applies."}},
       ["text"])
 def show_message(args):
     params = {"text": _string(args, "text")}
     params.update(_pick(args, ("level", "position")))
+    for flag in ("persistent", "dismissible"):
+        if args.get(flag) is not None:
+            params[flag] = _boolean(args, flag)
     seconds = _number(args, "seconds")
     if seconds is not None:
         if seconds <= 0:
             raise _ToolError("seconds must be above 0")
         params["seconds"] = seconds
     return host_call("messages.show", params)
+
+
+@tool("update_message", "Update a message", "Change the text of a message that is still shown.",
+      {"id": _INT, "text": _STR}, ["id", "text"], idempotent=True)
+def update_message(args):
+    ident = _integer(args, "id")
+    if ident is None:
+        raise _ToolError("id is required")
+    return host_call("messages.update", {"id": ident, "text": _string(args, "text")})
+
+
+@tool("dismiss_message", "Dismiss a message",
+      "Take down one message shown over the window, or every message when id is left out.",
+      {"id": _INT}, destructive=True, idempotent=True)
+def dismiss_message(args):
+    ident = _integer(args, "id")
+    return host_call("messages.dismiss", {"id": ident} if ident is not None else {})
 
 
 # Discovery and the escape hatches ----------------------------------------------------------
@@ -714,7 +854,9 @@ SCOPES = ("global", "browse", "view", "image", "video", "playlist", "tree")
 @tool("list_actions", "Find actions",
       "Find actions for run_action by text in the name, label or description, optionally limited to a scope. "
       "Includes plugin actions. value and target are null unless the action takes one: value gives its unit "
-      "and range, target its choices. Most things have a dedicated tool; use this for the rest.",
+      "and range, target its choices. contexts lists the contexts the action can act in (global, browse, view, "
+      "image, video, playlist, tree), for run_action's context. Most things have a dedicated tool; use this "
+      "for the rest.",
       {"query": _STR, "scope": _enum(SCOPES), "limit": {"type": "integer", "minimum": 1, "maximum": 200,
                                                           "default": 50}}, read_only=True)
 def list_actions(args):
@@ -730,24 +872,28 @@ def list_actions(args):
             continue
         if query and not any(query in (action.get(key) or "").lower() for key in ("name", "label", "description")):
             continue
-        actions.append({key: action.get(key) for key in ("name", "label", "description", "scope", "value", "target")})
+        actions.append({key: action.get(key)
+                        for key in ("name", "label", "description", "scope", "contexts", "value", "target")})
     return {"total": len(actions), "actions": actions[:limit]}
 
 
 @tool("run_action", "Run an action",
       "Run an action by name (find it with list_actions). value is a number and target a string, for the few "
-      "actions that take them. Plugin actions can take up to two minutes.",
-      {"name": _STR, "value": {"type": "number"}, "target": _STR}, ["name"])
+      "actions that take them. context names the context the action acts in, for actions whose effect depends "
+      "on it (zoom.in enlarges the browse view's items in browse, the picture in image and the video in video). "
+      "Plugin actions can take up to two minutes.",
+      {"name": _STR, "value": {"type": "number"}, "target": _STR, "context": _enum(SCOPES)}, ["name"])
 def run_action_tool(args):
     name = _string(args, "name")
     value, target = _number(args, "value"), _string(args, "target", required=False)
-    if value is not None or target is not None:
-        _check_argument(name, value, target)
-    return run_action(name, value, target)
+    context = _choice(args, "context", SCOPES, required=False)
+    if value is not None or target is not None or context is not None:
+        _check_argument(name, value, target, context)
+    return run_action(name, value, target, context)
 
 
-def _check_argument(name, value, target):
-    """Rejects a value or target the action does not take, or that is outside what it takes."""
+def _check_argument(name, value, target, context=None):
+    """Rejects a value, target or context the action does not take, or that is outside what it takes."""
     action = next((action for action in host_call("actions.list").get("actions", [])
                    if action.get("name") == name), None)
     if action is None:
@@ -765,6 +911,9 @@ def _check_argument(name, value, target):
         names = [choice["name"] for choice in choices["choices"]]
         if target not in names:
             raise _ToolError(f"target for {name} must be one of: {', '.join(names)}")
+    if context is not None and context not in (action.get("contexts") or []):
+        contexts = ", ".join(action.get("contexts") or [])
+        raise _ToolError(f"{name} cannot act in the context {context}; it acts in: {contexts}")
 
 
 @tool("list_plugins", "List plugins", "List the plugins rsimgv has loaded.", read_only=True)

@@ -1,7 +1,7 @@
 api: 1
 id: au.topher.mcp-server
 name: MCP Server
-version: 0.1.0
+version: 0.2.0
 description: Let MCP clients such as Claude control rsimgv over a local HTTP endpoint.
 runtime: python
 entry: plugin.py
