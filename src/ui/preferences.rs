@@ -80,6 +80,18 @@ mod imp {
         #[template_child]
         pub ipc_external_row: TemplateChild<adw::SwitchRow>,
         #[template_child]
+        pub mcp_enabled_row: TemplateChild<adw::SwitchRow>,
+        #[template_child]
+        pub mcp_port_row: TemplateChild<adw::SpinRow>,
+        #[template_child]
+        pub mcp_bind_row: TemplateChild<adw::EntryRow>,
+        #[template_child]
+        pub mcp_token_row: TemplateChild<adw::EntryRow>,
+        #[template_child]
+        pub mcp_read_only_row: TemplateChild<adw::SwitchRow>,
+        #[template_child]
+        pub mcp_allow_raw_row: TemplateChild<adw::SwitchRow>,
+        #[template_child]
         pub collapse_on_navigate_row: TemplateChild<adw::SwitchRow>,
         #[template_child]
         pub tree_monitoring_row: TemplateChild<adw::ComboRow>,
@@ -491,6 +503,31 @@ impl PreferencesDialog {
                 let _ = settings.set_string("remote.socket.path", &row.text());
             }
         });
+
+        // The MCP server's rows: the rest mean nothing while it is off, and its address and token
+        // are saved when applied, a blank address meaning loopback.
+        settings.bind("remote.mcp.enabled", &*imp.mcp_enabled_row, "active").build();
+        for row in [
+            imp.mcp_port_row.upcast_ref::<gtk::Widget>(),
+            imp.mcp_bind_row.upcast_ref::<gtk::Widget>(),
+            imp.mcp_token_row.upcast_ref::<gtk::Widget>(),
+            imp.mcp_read_only_row.upcast_ref::<gtk::Widget>(),
+            imp.mcp_allow_raw_row.upcast_ref::<gtk::Widget>(),
+        ] {
+            settings.bind("remote.mcp.enabled", row, "sensitive").get_only().build();
+        }
+        bind_port(settings, &imp.mcp_port_row, "remote.mcp.port");
+        settings.bind("remote.mcp.read-only", &*imp.mcp_read_only_row, "active").build();
+        settings.bind("remote.mcp.allow-raw-methods", &*imp.mcp_allow_raw_row, "active").build();
+        for (row, key) in [(&*imp.mcp_bind_row, "remote.mcp.bind-address"), (&*imp.mcp_token_row, "remote.mcp.token")] {
+            row.set_text(&settings.string(key));
+            row.connect_apply({
+                let settings = settings.clone();
+                move |row| {
+                    let _ = settings.set_string(key, &row.text());
+                }
+            });
+        }
     }
 
     pub fn new(settings: &Settings) -> Self {
