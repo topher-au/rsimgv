@@ -1,11 +1,95 @@
-# MCP tool catalogue
+# MCP server
 
-What the MCP Server plugin exposes and what it leaves out, and why.
+rsimgv serves the [Model Context Protocol](https://modelcontextprotocol.io) itself (it is built in, not a
+plugin) so an MCP client can browse folders, drive the viewer, read what it shows and change settings.
+
+The endpoint is `http://127.0.0.1:8765/mcp` (streamable HTTP, JSON responses), served by
+`src/services/mcp.rs` whenever it is enabled. By default it listens on the loopback interface only and
+rejects requests whose `Host` or `Origin` is not local. The tools can change settings and run any action,
+so set a token if other local users share the machine.
+
+## Enabling and settings
+
+Enable it and set its options under **Preferences → Integration → Remote control → MCP server**. Changes
+apply at once. The same settings live under `remote.mcp.*` in `rsimgv.conf`:
+
+| Setting | Default | Meaning |
+| --- | --- | --- |
+| `enabled` | off | Serve MCP at all. |
+| `port` | 8765 | Listening port. |
+| `bind-address` | 127.0.0.1 | Address to listen on. `0.0.0.0` accepts connections from the network. |
+| `token` | empty | When set, clients must send it as a Bearer token. Required when `bind-address` is not loopback; the server refuses to start without one. |
+| `read-only` | off | Hides every tool that is not marked read-only: navigation, actions, settings changes. |
+| `allow-raw-methods` | off | Adds `call_method`, which reaches any host method and bypasses the limits below. |
+
+The server speaks plain HTTP. Do not expose it beyond a trusted network without a TLS reverse proxy.
+
+## Connect Claude Code
+
+```sh
+claude mcp add --transport http rsimgv http://127.0.0.1:8765/mcp
+```
+
+With a token: add `--header "Authorization: Bearer <token>"`.
+
+## Open WebUI
+
+1. Set the listen address to an address Open WebUI can reach (`0.0.0.0` for all), set a token, and enable
+   the server.
+2. In Open WebUI, open **Admin Settings → External Tools → Add**, choose type **MCP (Streamable HTTP)**, and
+   enter the URL, with auth **Bearer** and the token.
+   - Open WebUI in Docker on the same machine: `http://host.docker.internal:8765/mcp` (on Linux add
+     `--add-host=host.docker.internal:host-gateway`).
+   - Another machine: `http://<rsimgv-host>:8765/mcp`.
+3. Allow the port through the firewall if needed.
+
+Open WebUI calls the server from its backend, so the model needs no access to your browser.
+
+## Upgrading from the Python plugin
+
+The bundled Python plugin `au.topher.mcp-server` was replaced by this built-in server and removed from
+the bundled plugins. Its settings do not migrate: set the port, token and modes above instead. If you
+have your own copy of the plugin installed and enabled, disable or remove it — the two would fight over
+the same port, and the second to start would fail to listen.
+
+## Tools
+
+57 tools by default (58 with `call_method`), each with MCP annotations (`readOnlyHint`,
+`destructiveHint`, ...); the catalogue below lists them with their arguments, and what is deliberately
+left out. Two positioning tools are worth knowing apart: `video_playback`'s `seek` is **relative** (it
+moves by seconds from wherever playback is now), while `seek_to` goes to an absolute position from the
+start of the video.
+
+- **Look:** `get_status` (start here), `view_info`, `view_screenshot` and `get_thumbnails` (images; `format`
+  png or jpeg, `quality`, `max_size`, and for screenshots a fractional `crop` and `info` to include `view_info`'s result), `get_file_info`, `get_file_state`, `list_favourites`, `get_favourites`, `get_playlist`, `get_marked_files`, `get_history` and `list_history` (what rsimgv keeps of how files were watched: rating, views, watched time, plays, and a video's heat). `view_info` reports
+  state too: playing, volume, mute, repeat, slideshow, rotation, zoom, fit and whether the item is a favourite.
+- **Browse:** `list_files` (paged, filterable), `search_files` (the search bar's query language), `open_folder`, `navigate`, `step_folder`, `select_file`,
+  `open_item`, `close_viewer`, tabs, bookmarks and favourites (`set_favourite`). The browse view's marks are
+  `select_all`, `select_none` and `select_range` (by position, replacing or adding), read with `get_marked_files`.
+- **Viewer:** `viewer_navigate`, `image_view`, `transform_view`, `video_playback` (play, pause, relative seek, chapters, speed), `seek_to` (absolute position), `video_view` (aspect, crop, timed settings), `slideshow` (start, stop, toggle), `rate_item` (1 to 5 stars for a file by path, or for the viewed item; 0 or unset clears it),
+  `playlist_control`, `playlist_toggle_item`, and the playlist by paths and position: `add_to_playlist`, `remove_from_playlist`, `remove_from_playlist_by_position`, `clear_playlist`, `save_playlist`, `load_playlist`.
+  `toggle_sidebar` shows, hides or toggles the sidebar, the viewer's thumbnail bar, the playlist panel and the sidebar's folder tree.
+- **Messages:** `show_message` (optionally persistent, with a close button or not), `update_message` and
+  `dismiss_message`.
+- **Everything else:** `list_actions` finds an action by text and `run_action` runs it, by default in the
+  context it acts in. Actions that open
+  dialogs, quit, need a pointer or depend on keyboard focus are refused, and plugin and remote control
+  settings (`plugins.*`, `remote.*`) cannot be read or changed.
+
+rsimgv must be running with a window open; calls made without one return an error.
+
+## Tool catalogue
+
+What the built-in MCP server exposes and what it leaves out, and why.
 
 ## Implementation status
 
-Everything below is implemented in `plugin.py` (56 tools by default, 57 with `call_method`, 20 of them
-read-only), on top of the host changes under "Host gaps". Differences from the first draft of this list:
+Everything below is implemented in `src/services/mcp.rs` (57 tools by default, 58 with `call_method`,
+20 of them read-only), on top of the host methods in `src/services/remote.rs`. Changes from the
+Python plugin it replaced: `seek_to` (absolute position, over the `view.seek_to` host method) sits
+beside `video_playback`'s relative `seek`, whose description now says so; `image_view`'s `steps`
+repeats only the zoom and pan commands it always described; and the settings tools hide `remote.*`
+as well as `plugins.*`, because the server's own settings (token included) live there now. Differences from the first draft of this list:
 
 - `slideshow` has `start` and `stop` as well as `toggle`, because `view.info` now reports whether a slideshow
   is running (`slideshow`), so the plugin can read it and toggle only when the state does not already match.
@@ -23,7 +107,7 @@ read-only), on top of the host changes under "Host gaps". Differences from the f
 - `win.toggle-fullscreen` is allowed through `run_action`.
 - `viewer_navigate` and the other action wrappers return `{ran: <action>}`, not the new state, because the
   window may not have updated when the action returns. Call `get_status` to see the result.
-- `call_method` exists but is hidden unless the `allow_raw_methods` setting is on.
+- `call_method` exists but is hidden unless the Allow raw host methods setting is on.
 - Tool annotations (`readOnlyHint` and so on) are sent, and `read_only` mode hides every tool without
   `readOnlyHint`.
 
@@ -144,7 +228,8 @@ and validates `value` against the action's range before calling `actions.run`.
 | `viewer_navigate` | `to: previous\|next\|first\|last` | `{filename}` | Step through the folder (or playlist) in the viewer. `view.step` with the target. | W |
 | `image_view` | `command: zoom_in\|zoom_out\|zoom_reset\|fit_window\|fit_width\|fit_height\|fill\|original\|pan_up\|pan_down\|pan_left\|pan_right\|cycle_fit\|toggle_upscaled\|compare_upscaled`, `steps?: int` | `{ran, steps}` | Zoom, fit and pan a picture, in the image context. | W |
 | `transform_view` | `command: rotate_cw\|rotate_ccw\|set_rotation\|flip_h\|flip_v`, `degrees?: 0\|90\|180\|270` | `{}` | Rotation and mirroring for pictures and videos. | W |
-| `video_playback` | `command: play\|pause\|play_pause\|seek\|frame_step\|chapter\|set_speed\|adjust_speed\|repeat\|mute\|volume`, `value?: number`, `target?: video\|application`, `direction?: next\|previous` | `{ran}` or `{playing, changed}` | Seconds for `seek`, frames for `frame_step`, a multiple for `set_speed`, a percent change for `adjust_speed` and `volume`. `play`/`pause` read `playing` first; `chapter` needs `direction`. | W |
+| `video_playback` | `command: play\|pause\|play_pause\|seek\|frame_step\|chapter\|set_speed\|adjust_speed\|repeat\|mute\|volume`, `value?: number`, `target?: video\|application`, `direction?: next\|previous` | `{ran}` or `{playing, changed}` | `seek` is **relative**: seconds to move from the current position (negative back, clamped to the video); use `seek_to` for an absolute position. `frame_step` is likewise relative, in frames. A multiple for `set_speed`, a percent change for `adjust_speed` and `volume`. `play`/`pause` read `playing` first; `chapter` needs `direction`. | W |
+| `seek_to` | `seconds` | `{position}` | Go to an **absolute** position in the video, in seconds from its start (clamped to the end), unlike `video_playback`'s relative `seek`. Position is where playback lands. | W |
 | `video_view` | `command: zoom_in\|zoom_out\|zoom_reset\|pan_*\|set_aspect\|cycle_aspect\|toggle_crop\|cycle_crop\|lock_crop\|toggle_backdrop\|toggle_svp\|timeline_set\|timeline_remove\|timeline_clear\|timeline_step\|set_thumbnail_frame`, `aspect?: auto\|4:3\|16:9\|...`, `direction?: forward\|backward\|reset\|next\|previous` | `{ran}` | Framing of a video, in the video context; `cycle_crop` steps the crop shape, `timeline_*` manage settings that apply from a position on. | W |
 | `slideshow` | `command: start\|stop\|toggle\|toggle_shuffle` | `{ran}` or `{slideshow, changed}` | `start`/`stop` read `view.info`'s slideshow state first; the shuffle order has no readback. | W |
 | `rate_item` | `path?`, `stars?: 0-5` (unset clears) | `{path?, stars, rating, history?}` or `{ran, filename, stars, rating}` | Rate a file by path, or the viewed item with no path, 1 to 5 stars; 0 or unset clears. | W |
@@ -201,6 +286,10 @@ and validates `value` against the action's range before calling `actions.run`.
 
 `plugins.*` (disabled list, extra directories, auto-reload): these decide what code runs in the app.
 
+`remote.*` (the remote control transports and this server's own settings, token included): changeable
+in Preferences only; the host already refuses IPC writes to them, and the server hides them from its
+own settings tools so a client cannot read the token or reconfigure its own exposure.
+
 ### Actions (hidden from `list_actions`, refused by `run_action`)
 
 | Group | Actions | Why |
@@ -246,7 +335,9 @@ These were missing from `src/services/remote.rs`; each is now there:
    (with `playlist_shown` in `window.info`) were added so the typed tools above need no dialog and no
    focus-dependent action. Folder paths given to `playlist.add` expand to their pictures and videos, as
    the playlist toggle's targets do.
-8. **Explicit start and stop**: `view.info` reports `playing` and `slideshow`, so `video_playback`'s `play`
+8. **Absolute position**: `view.seek_to` goes to a position in seconds from the start, so `seek_to`
+   need not compute a relative move from a position that is advancing while the video plays.
+9. **Explicit start and stop**: `view.info` reports `playing` and `slideshow`, so `video_playback`'s `play`
    and `pause` and `slideshow`'s `start` and `stop` read the state and toggle only when it does not already
    match, instead of toggling blindly. The slideshow's shuffle order is still not reported.
 
@@ -256,4 +347,4 @@ These were missing from `src/services/remote.rs`; each is now there:
   wrappers cost about eight tool definitions; the benefit is reliability on small models.
 - Is `show_message` worth keeping, or does it only tempt models to narrate to an empty room?
 - Should `read_only` gate by annotation (proposed) or keep the explicit name list?
-- Do we want per-tool toggles in the plugin settings, as the Open WebUI tool has valves?
+- Do we want per-tool toggles in the MCP server settings, as the Open WebUI tool has valves?

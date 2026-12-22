@@ -384,11 +384,13 @@ spoken replies can use an HTTP endpoint or a local program such as `whisper-cli`
 voice conversation listens for speech, sends it and speaks the reply (`Ctrl+Alt+V`). See the
 plugin's README for settings.
 
-## Bundled MCP Server plugin
+## MCP server (built in, not a plugin)
 
-`au.topher.mcp-server` serves the Model Context Protocol on `http://127.0.0.1:8765/mcp`, so MCP clients such
-as Claude Code can drive the viewer, browse folders and change settings. The listen address (use `0.0.0.0` for remote clients such as Open WebUI, with a token), bearer token, port and read-only mode
-are set in the plugin's settings, from the button on its row in the Plugins tab. See the plugin's README.
+rsimgv serves the Model Context Protocol itself on `http://127.0.0.1:8765/mcp`, so MCP clients such
+as Claude Code can drive the viewer, browse folders and change settings. It is enabled and configured
+under Preferences → Integration → Remote control → MCP server (the listen address — use `0.0.0.0` for
+remote clients such as Open WebUI, with a token — bearer token, port and read-only mode included).
+See [MCP.md](MCP.md) for the endpoint, settings and tool catalogue.
 
 ## Limits
 

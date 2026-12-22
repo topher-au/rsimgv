@@ -215,6 +215,12 @@
 <tr><td><code>remote.tcp.port</code><br><span class="muted">port</span></td><td><code>9700</code></td><td>1 to 65535</td><td>The TCP port the JSON IPC is served on, when TCP is enabled</td></tr>
 <tr><td><code>remote.http.enabled</code><br><span class="muted">enabled</span></td><td>off</td><td>on or off</td><td>Serve the JSON IPC over HTTP</td></tr>
 <tr><td><code>remote.http.port</code><br><span class="muted">port</span></td><td><code>9780</code></td><td>1 to 65535</td><td>The HTTP port the JSON IPC is served on, when HTTP is enabled</td></tr>
+<tr><td><code>remote.mcp.enabled</code><br><span class="muted">enabled</span></td><td>off</td><td>on or off</td><td>Serve the Model Context Protocol over HTTP for MCP clients such as Claude</td></tr>
+<tr><td><code>remote.mcp.port</code><br><span class="muted">port</span></td><td><code>8765</code></td><td>1024 to 65535</td><td>The port the MCP server listens on, when enabled</td></tr>
+<tr><td><code>remote.mcp.bind-address</code><br><span class="muted">bind-address</span></td><td><code>127.0.0.1</code></td><td>text</td><td>The address the MCP server listens on; a non-loopback address needs a token</td></tr>
+<tr><td><code>remote.mcp.token</code><br><span class="muted">token</span></td><td><span class="muted">empty</span></td><td>text</td><td>The bearer token MCP clients must present; required for a non-loopback listen address</td></tr>
+<tr><td><code>remote.mcp.read-only</code><br><span class="muted">read-only</span></td><td>off</td><td>on or off</td><td>Offer only the MCP tools that look, not those that navigate, run actions or change settings</td></tr>
+<tr><td><code>remote.mcp.allow-raw-methods</code><br><span class="muted">allow-raw-methods</span></td><td>off</td><td>on or off</td><td>Offer the MCP call_method tool, which reaches any host method and bypasses the limits the other tools apply</td></tr>
 </tbody></table></div>
 <h2 id="scripts">Scripts</h2>
 <div class="table-wrap"><table>
