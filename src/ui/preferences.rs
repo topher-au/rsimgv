@@ -1610,8 +1610,10 @@ pub(crate) mod tests {
         // A target naming a tab, or a preference in one, finds its section and tab likewise.
         dialog.show_target("browsing/Folders/Contents/Show hidden files and folders");
         assert_eq!(imp.section_stack.visible_child_name().as_deref(), Some("browsing"), "a named preference finds its section");
+        assert_eq!(dialog.current_target(), "browsing/Folders", "and stands on the preference's tab");
         dialog.show_target("viewer/Display");
         assert_eq!(imp.section_stack.visible_child_name().as_deref(), Some("viewer"), "a named tab finds its section");
+        assert_eq!(dialog.current_target(), "viewer/Display");
         dialog.show_section("general");
 
         // Every page with groups stacks them with no gap.
@@ -1857,6 +1859,34 @@ impl PreferencesDialog {
             });
             glib::idle_add_local_once(move || scroll_to_row(&row));
         }
+    }
+
+    /// Where the dialog stands now, as a target names it: its section, and its tab where the section has more
+    /// than one to choose between. A search in progress stands at the section behind it, which the sidebar
+    /// still has selected.
+    pub fn current_target(&self) -> String {
+        let imp = self.imp();
+        let section = imp
+            .section_stack
+            .visible_child_name()
+            .as_deref()
+            .filter(|name| *name != SEARCH_PAGE)
+            .map(str::to_owned)
+            .or_else(|| {
+                imp.section_list
+                    .selected_row()
+                    .and_then(|row| SECTIONS.get(row.index() as usize))
+                    .map(|(name, _, _)| (*name).to_owned())
+            });
+        let Some(section) = section else { return String::new() };
+        if let Some(stack) = imp.section_stack.child_by_name(&section).and_downcast::<adw::ViewStack>() {
+            if stack.pages().n_items() > 1 {
+                if let Some(page) = stack.visible_child().and_then(|child| child.downcast::<adw::PreferencesPage>().ok()) {
+                    return format!("{section}/{}", page.title());
+                }
+            }
+        }
+        section
     }
 }
 

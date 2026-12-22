@@ -181,6 +181,9 @@ mod imp {
         /// The preferences dialog while it is open, so activating Preferences again raises it instead of
         /// building (and leaking the settings handlers of) a second one.
         pub(super) preferences_dialog: RefCell<Option<glib::WeakRef<PreferencesDialog>>>,
+        /// Where the preferences dialog last stood (a section, or a section and tab in it), reopened there
+        /// by default.
+        pub(super) preferences_target: RefCell<Option<String>>,
         /// The search bar under the header, which filters the browse view of the tab shown.
         pub(super) browse_search: std::cell::OnceCell<BrowseSearch>,
     }
@@ -1449,7 +1452,10 @@ impl Window {
             "app.quit" => {
                 let _ = WidgetExt::activate_action(self, "app.quit", None);
             }
-            "win.settings" | "win.settings-option" => self.present_preferences(Some(target)),
+            "win.settings" | "win.settings-option" => {
+                let unspecified = name == "win.settings" && call.target.is_none();
+                self.present_preferences(if unspecified { None } else { Some(target) })
+            }
             "win.toggle-fullscreen" => {
                 if self.is_fullscreen() {
                     self.unfullscreen();
@@ -5118,7 +5124,8 @@ impl Window {
     }
 
     /// Opens the preferences dialog where `target` names -- a page, a tab in it, or a preference row in a tab
-    /// to highlight -- or on the first page where it names none. While one is already
+    /// to highlight -- where it last stood where it names none, or on the first page where it never stood.
+    /// While one is already
     /// open it is raised instead of building another: each dialog wires its own settings handlers, so a
     /// second one would stack a duplicate set on the shared `Settings`.
     fn present_preferences(&self, target: Option<&str>) {
@@ -5132,10 +5139,17 @@ impl Window {
                     let dialog = PreferencesDialog::new(settings);
                     *self.imp().preferences_dialog.borrow_mut() = Some(dialog.downgrade());
                     dialog.close_on_outside_click(self.upcast_ref());
+                    let window = self.downgrade();
+                    adw::prelude::AdwDialogExt::connect_closed(&dialog, move |dialog| {
+                        if let Some(window) = window.upgrade() {
+                            *window.imp().preferences_target.borrow_mut() = Some(dialog.current_target());
+                        }
+                    });
                     dialog
                 }
             };
-            if let Some(target) = target {
+            let last = self.imp().preferences_target.borrow().clone();
+            if let Some(target) = target.or(last.as_deref()) {
                 dialog.show_target(target);
             }
             adw::prelude::AdwDialogExt::present(&dialog, Some(self));
