@@ -204,8 +204,15 @@ fn section(scope: Scope, rows: &[&(&'static ActionInfo, Binding)]) -> gtk::Box {
             None => shown.push((action, label, vec![binding])),
         }
     }
-    // The rows stand by friendly name, then by the parameter in their label, as in the editor's list.
-    shown.sort_by(|a, b| a.0.label.to_lowercase().cmp(&b.0.label.to_lowercase()).then_with(|| a.1.to_lowercase().cmp(&b.1.to_lowercase())));
+    // The rows stand by friendly name, then by the parameter they pass in the order the action defines its
+    // choices, then by their label, as in the editor's list.
+    shown.sort_by(|a, b| {
+        a.0.label
+            .to_lowercase()
+            .cmp(&b.0.label.to_lowercase())
+            .then_with(|| target_rank(a.0, a.2[0]).cmp(&target_rank(b.0, b.2[0])))
+            .then_with(|| a.1.to_lowercase().cmp(&b.1.to_lowercase()))
+    });
     for (row, (_, label, keys)) in shown.iter().enumerate() {
         let name = gtk::Label::new(Some(label));
         name.set_xalign(0.0);
@@ -220,6 +227,14 @@ fn section(scope: Scope, rows: &[&(&'static ActionInfo, Binding)]) -> gtk::Box {
     }
     section.append(&grid);
     section
+}
+
+/// Where the target `binding` chooses stands among the choices its action defines them in, so directions stand
+/// Up, Down, Left, Right, then Page Up, Page Down, then First, Last. An action taking no target ranks last.
+fn target_rank(action: &ActionInfo, binding: &Binding) -> usize {
+    let Some(info) = target_info(action.name) else { return usize::MAX };
+    let name = info.name(binding.target.as_deref());
+    info.choices.iter().position(|(choice, _)| *choice == name).unwrap_or(usize::MAX)
 }
 
 /// An action's name for the list, with what its binding chooses or passes after it: a target, a value, a script or a

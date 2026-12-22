@@ -602,12 +602,17 @@ fn sort_bindings(bindings: &mut Vec<(&'static ActionInfo, Binding)>) {
     });
 }
 
-/// How the parameters two bindings of one action pass order: a chosen target by its friendly title, a passed
-/// value numerically, and a script or notification message alphabetically. The action is the first binding's,
-/// which is the same action whenever the friendly names being compared are one action's.
+/// How the parameters two bindings of one action pass order: a chosen target by where it stands among the
+/// choices the action defines them in -- Up, Down, Left, Right together, then Page Up, Page Down, then First,
+/// Last -- a passed value numerically, and a script or notification message alphabetically. The action is the
+/// first binding's, which is the same action whenever the friendly names being compared are one action's.
 fn parameter_order(action: &ActionInfo, a: &Binding, b: &Binding) -> std::cmp::Ordering {
     if let Some(info) = target_info(action.name) {
-        return info.title(a.target.as_deref()).to_lowercase().cmp(&info.title(b.target.as_deref()).to_lowercase());
+        let rank = |binding: &Binding| {
+            let name = info.name(binding.target.as_deref());
+            info.choices.iter().position(|(choice, _)| *choice == name).unwrap_or(usize::MAX)
+        };
+        return rank(a).cmp(&rank(b));
     }
     if let Some(info) = value_info(action.name) {
         return a.value.unwrap_or(info.default).partial_cmp(&b.value.unwrap_or(info.default)).unwrap_or(std::cmp::Ordering::Equal);
@@ -1135,9 +1140,32 @@ mod tests {
             ordered,
             vec![
                 ("cursor.move", Some("up")),            // its context's subheading first
-                ("cursor.extend", Some("page-up")),     // then by friendly name within it, Extend Selection
-                ("cursor.extend", Some("up")),          // before Move Cursor; its bindings by parameter
+                ("cursor.extend", Some("up")),          // then by friendly name within it, Extend Selection
+                ("cursor.extend", Some("page-up")),     // before Move Cursor; parameters in defined order
                 ("cursor.move", Some("down")),
+            ]
+        );
+    }
+    #[test]
+    fn directions_stand_in_their_defined_order() {
+        let movement = action("cursor.move");
+        let mut rows: Vec<_> = ["last", "page-up", "right", "first", "up", "page-down", "left", "down"]
+            .iter()
+            .map(|target| (movement, binding("key", Scope::Browse, Some(target))))
+            .collect();
+        sort_bindings(&mut rows);
+        let ordered: Vec<Option<&str>> = rows.iter().map(|(_, binding)| binding.target.as_deref()).collect();
+        assert_eq!(
+            ordered,
+            vec![
+                Some("up"),
+                Some("down"),
+                Some("left"),
+                Some("right"),
+                Some("page-up"),
+                Some("page-down"),
+                Some("first"),
+                Some("last"),
             ]
         );
     }
