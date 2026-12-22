@@ -42,17 +42,20 @@ Open WebUI calls the server from its backend, so the model needs no access to yo
 
 ## Tools
 
-40 tools, each with MCP annotations (`readOnlyHint`, `destructiveHint`, ...); `TOOLS.md` lists them with their
+46 tools by default, each with MCP annotations (`readOnlyHint`, `destructiveHint`, ...); `TOOLS.md` lists them with their
 arguments, and what is deliberately left out.
 
 - **Look:** `get_status` (start here), `view_info`, `view_screenshot` and `get_thumbnails` (images; `format`
-  png or jpeg, `quality`, `max_size`, and for screenshots a fractional `crop` and `info` to include `view_info`'s result), `get_file_info`, `get_file_state`, `list_favourites`, `get_playlist`, `get_marked_files`. `view_info` reports
-  state too: playing, volume, mute, repeat, slideshow, rotation, zoom and fit.
+  png or jpeg, `quality`, `max_size`, and for screenshots a fractional `crop` and `info` to include `view_info`'s result), `get_file_info`, `get_file_state`, `list_favourites`, `get_favourites`, `get_playlist`, `get_marked_files`, `get_history` and `list_history` (what rsimgv keeps of how files were watched: rating, views, watched time, plays, and a video's heat). `view_info` reports
+  state too: playing, volume, mute, repeat, slideshow, rotation, zoom, fit and whether the item is a favourite.
 - **Browse:** `list_files` (paged, filterable), `search_files` (the search bar's query language), `open_folder`, `navigate`, `step_folder`, `select_file`,
   `open_item`, `close_viewer`, tabs, bookmarks and favourites (`set_favourite`).
-- **Viewer:** `viewer_navigate`, `image_view`, `transform_view`, `video_playback`, `video_view`, `slideshow`,
+- **Viewer:** `viewer_navigate`, `image_view`, `transform_view`, `video_playback` (play, pause, seek, chapters, speed), `video_view` (aspect, crop, timed settings), `slideshow` (start, stop, toggle), `rate_item` (1 to 5 stars, or none),
   `playlist_control`, `playlist_toggle_item`.
-- **Everything else:** `list_actions` finds an action by text and `run_action` runs it. Actions that open
+- **Messages:** `show_message` (optionally persistent, with a close button or not), `update_message` and
+  `dismiss_message`.
+- **Everything else:** `list_actions` finds an action by text and `run_action` runs it, by default in the
+  context it acts in. Actions that open
   dialogs, quit, need a pointer or depend on keyboard focus are refused, and settings under `plugins.` cannot
   be changed.
 

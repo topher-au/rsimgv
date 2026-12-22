@@ -4,11 +4,13 @@ What the MCP Server plugin exposes and what it leaves out, and why.
 
 ## Implementation status
 
-Everything below is implemented in `plugin.py` (40 tools, 17 of them read-only), on top of the host changes
-under "Host gaps". Differences from the first draft of this list:
+Everything below is implemented in `plugin.py` (46 tools by default, 47 with `call_method`, 20 of them
+read-only), on top of the host changes under "Host gaps". Differences from the first draft of this list:
 
-- `slideshow` only has `toggle` and `toggle_shuffle`: the host cannot say whether a slideshow is running, so
-  start and stop cannot be separate commands.
+- `slideshow` has `start` and `stop` as well as `toggle`, because `view.info` now reports whether a slideshow
+  is running (`slideshow`), so the plugin can read it and toggle only when the state does not already match.
+  Its shuffle order still has no readback, so `toggle_shuffle` only toggles.
+- `video_playback` likewise has `play` and `pause` beside `play_pause`, reading `playing` from `view.info`.
 - `video_view` takes the ratio as `aspect` (`auto`, `4:3`, `16:9`, `9:16`, `1:1`, `3:2`, `2:3`, `21:9`).
 - `file_metadata` is `get_file_info`, and returns `{files: [...]}`.
 - `win.toggle-fullscreen` is allowed through `run_action`.
@@ -18,7 +20,7 @@ under "Host gaps". Differences from the first draft of this list:
 - Tool annotations (`readOnlyHint` and so on) are sent, and `read_only` mode hides every tool without
   `readOnlyHint`.
 
-Source material: the host methods in `src/services/remote.rs` (about 45), the 153 keybound actions in
+Source material: the host methods in `src/services/remote.rs`, the 101 keybound actions in
 `src/keybindings/actions.rs`, and the plugin actions (`au.topher.upscale`, `au.topher.llm-chat`).
 
 ## Principles
@@ -36,7 +38,12 @@ Source material: the host methods in `src/services/remote.rs` (about 45), the 15
 7. **Errors** are tool results with `isError: true` and the host's message, not JSON-RPC errors.
 8. **The MCP client must not be able to change the MCP server's own exposure** (see "Excluded").
 
-## Current tools (27) and what to do with each
+## The original 27 tools, and what became of each
+
+This was the review that produced the current catalogue; the verdicts below are its outcome, kept for the
+reasons behind each merge or rename. Two later additions are not in it: `actions.run` takes a `context`
+naming the context an action acts in (so `list_actions` reports each action's `contexts` and `run_action`
+accepts one), and `view.info`'s `favourite` field joins the state it already reported.
 
 | Current tool | Host method | Verdict |
 | --- | --- | --- |
@@ -56,8 +63,8 @@ Source material: the host methods in `src/services/remote.rs` (about 45), the 15
 | `next_folder`, `previous_folder`, `next_media_folder`, `previous_media_folder` | `navigate.*` | **Merge** into `step_folder {direction, media_only}`. |
 | `file_metadata` | `metadata.get` | **Keep**, cap `paths` at 50. |
 | `list_bookmarks` | `bookmarks.list` | **Keep.** |
-| `list_actions` | `actions.list` | **Change**: `query`, `scope` filters; drop `icon`/`defaults`; hide excluded actions. |
-| `run_action` | `actions.run` | **Keep**, with the exclusion list below and `value`/`target` typed as number/string. |
+| `list_actions` | `actions.list` | **Change**: `query`, `scope` filters; drop `icon`/`defaults`; hide excluded actions; keep `contexts`. |
+| `run_action` | `actions.run` | **Keep**, with the exclusion list below, `value`/`target` typed as number/string, and an optional `context`. |
 | `show_message` | `messages.show` | **Keep**, low priority. Lets the model tell the user something on screen. |
 | `describe_settings` | `settings.describe` | **Change**: `query` filter; hide excluded keys. |
 | `get_setting` | `settings.get` | **Keep.** |
@@ -80,6 +87,8 @@ R = read-only, W = changes state, D = destructive.
 | `get_thumbnails` | `paths: string[]` (max 12), `max_size?: int` (default 256, max 2048), `format?`, `quality?` | text `{images:[{path,size,width,height,format}], missing:[path]}` followed by one image block per found file, in that order | Let a model look at a folder without opening each file. Size is the largest cached thumbnail not above `max_size`. **Implemented.** | R |
 | `get_file_info` (was `file_metadata`) | `paths: string[]` (max 50) | `{files:[{path,name,is_dir,size,modified,mime_type,media,media_pending,favourite}]}` | Size, type, dimensions, codec. `media_pending` means "ask again shortly". | R |
 | `get_file_state` | `path` | `{path, hash, values}` | Saved per-file state such as the resume position. | R |
+| `get_history` | `path` | the `history.get` object | Rating (1 to 100), views, watched time, plays and a video's heat for one file. | R |
+| `list_history` | `query?`, `limit?`, `offset?` | `{total, history:[{path,rating,views,watched_seconds,plays}]}` | Every watched file's history, newest first. | R |
 
 ### Browse and select
 
@@ -99,6 +108,7 @@ R = read-only, W = changes state, D = destructive.
 | Tool | Args | Returns | Purpose | |
 | --- | --- | --- | --- | --- |
 | `list_favourites` | none | `{total, paths}` | Every favourite, in the order they were made. The `favourites:///` folder lists them too. | R |
+| `get_favourites` | `paths: string[]` (max 50) | `{favourites:[{path,favourite}]}` | Whether each given file is a favourite; lighter than `get_file_info`. | R |
 | `set_favourite` | `paths: string[]` (max 50), `favourite?: bool` | `{favourites:[{path,favourite}]}` | Make files favourites, or take them back; with no `favourite` each is toggled. | W |
 
 ### Tabs and bookmarks
@@ -121,17 +131,18 @@ and validates `value` against the action's range before calling `actions.run`.
 | Tool | Args | Returns | Purpose | |
 | --- | --- | --- | --- | --- |
 | `viewer_navigate` | `to: previous\|next\|first\|last` | `{filename}` | Step through the folder (or playlist) in the viewer. `view.step` with the target. | W |
-| `image_view` | `command: zoom_in\|zoom_out\|fit_window\|fit_width\|fit_height\|fill\|original\|pan_up\|pan_down\|pan_left\|pan_right`, `steps?: int` | `{}` | Zoom, fit and pan a picture. | W |
+| `image_view` | `command: zoom_in\|zoom_out\|zoom_reset\|fit_window\|fit_width\|fit_height\|fill\|original\|pan_up\|pan_down\|pan_left\|pan_right\|cycle_fit\|toggle_upscaled\|compare_upscaled`, `steps?: int` | `{ran, steps}` | Zoom, fit and pan a picture, in the image context. | W |
 | `transform_view` | `command: rotate_cw\|rotate_ccw\|set_rotation\|flip_h\|flip_v`, `degrees?: 0\|90\|180\|270` | `{}` | Rotation and mirroring for pictures and videos. | W |
-| `video_playback` | `command: play_pause\|seek\|frame_step\|set_speed\|repeat\|mute\|volume`, `value?: number`, `target?: video\|application` | `{}` | Seconds for `seek`, frames for `frame_step`, a multiple for `set_speed`, a percent change for `volume`. Add a `paused`/`position` readback once the host reports it. | W |
-| `video_view` | `command: zoom_in\|zoom_out\|zoom_reset\|pan_*\|set_aspect\|cycle_aspect\|toggle_crop\|toggle_backdrop\|toggle_svp`, `aspect?: auto\|4:3\|16:9\|...` | `{}` | Framing of a video. | W |
-| `slideshow` | `command: toggle\|toggle_shuffle` | `{ran}` | No state readback, so no separate start and stop. | W |
+| `video_playback` | `command: play\|pause\|play_pause\|seek\|frame_step\|chapter\|set_speed\|adjust_speed\|repeat\|mute\|volume`, `value?: number`, `target?: video\|application`, `direction?: next\|previous` | `{ran}` or `{playing, changed}` | Seconds for `seek`, frames for `frame_step`, a multiple for `set_speed`, a percent change for `adjust_speed` and `volume`. `play`/`pause` read `playing` first; `chapter` needs `direction`. | W |
+| `video_view` | `command: zoom_in\|zoom_out\|zoom_reset\|pan_*\|set_aspect\|cycle_aspect\|toggle_crop\|cycle_crop\|lock_crop\|toggle_backdrop\|toggle_svp\|timeline_set\|timeline_remove\|timeline_clear\|timeline_step\|set_thumbnail_frame`, `aspect?: auto\|4:3\|16:9\|...`, `direction?: forward\|backward\|reset\|next\|previous` | `{ran}` | Framing of a video, in the video context; `cycle_crop` steps the crop shape, `timeline_*` manage settings that apply from a position on. | W |
+| `slideshow` | `command: start\|stop\|toggle\|toggle_shuffle` | `{ran}` or `{slideshow, changed}` | `start`/`stop` read `view.info`'s slideshow state first; the shuffle order has no readback. | W |
+| `rate_item` | `stars: 0-5` | `{ran}` | Rate the viewed item 1 to 5 stars, or take its rating away with 0. | W |
 
 ### Playlist
 
 | Tool | Args | Returns | Purpose | |
 | --- | --- | --- | --- | --- |
-| `playlist_control` | `command: play\|next\|previous\|first\|last\|shuffle`, | `{}` | `playlist.play`, `playlist.step` and `playlist.shuffle`. | W |
+| `playlist_control` | `command: play\|next\|previous\|first\|last\|shuffle` | `{ran}` | `playlist.play`, `playlist.step` and `playlist.shuffle`. | W |
 | `playlist_toggle_item` | none | `{}` | Add or remove the viewed item (or the marked ones). Wrap `playlist.toggle`. | W |
 | `get_playlist` | none | `{items:[{path}], current, shuffled}` | **Needs a host method.** | R |
 
@@ -142,14 +153,16 @@ and validates `value` against the action's range before calling `actions.run`.
 | `describe_settings` | `query?`, `limit?` | `{settings:[{key,type,description,default,value}]}` | | R |
 | `get_setting` | `key` | `{key,value}` | | R |
 | `set_setting` | `key`, `value` (null resets) | `{key,value}` | Refuses the excluded keys. | W |
-| `show_message` | `text`, `level?`, `seconds?`, `position?` | `{id}` | Put a note on screen for the user. | W |
+| `show_message` | `text`, `level?`, `seconds?`, `position?`, `persistent?`, `dismissible?` | `{id}` | Put a note on screen for the user. Persistent stays until dismissed. | W |
+| `update_message` | `id`, `text` | `{}` | Change a shown message's text. | W |
+| `dismiss_message` | `id?` | `{}` | Take down one message, or every message with no `id`. | W |
 
 ### Discovery and escape hatch
 
 | Tool | Args | Returns | Purpose | |
 | --- | --- | --- | --- | --- |
-| `list_actions` | `query?`, `scope?: global\|browse\|view\|image\|video\|playlist\|tree`, `limit?` | `{actions:[{name,label,description,scope,takes_value?,takes_target?}]}` | Find an action. Includes plugin actions. | R |
-| `run_action` | `name`, `value?: number`, `target?: string` | `{}` or the plugin's result | Run any non-excluded action. Plugin actions can take up to 120 s (upscale). | W |
+| `list_actions` | `query?`, `scope?: global\|browse\|view\|image\|video\|playlist\|tree`, `limit?` | `{actions:[{name,label,description,scope,contexts,value?,target?}]}` | Find an action. Includes plugin actions. | R |
+| `run_action` | `name`, `value?: number`, `target?: string`, `context?: string` | `{}` or the plugin's result | Run any non-excluded action, optionally in a named context. Plugin actions can take up to 120 s (upscale). | W |
 | `list_plugins` | none | the `plugins.list` result | See what is loaded. | R |
 
 ## Excluded (not exposed over MCP)
@@ -161,8 +174,8 @@ and validates `value` against the action's range before calling `actions.run`.
 | `settings.list`, `settings.update`, `settings.reset` | `describe_settings` and `set_setting` cover them; bulk writes are hard to review. |
 | `plugins.settings`, `plugins.set-setting`, `plugins.reload` | A client could rewrite this plugin's own `bind_address`, `token` or `read_only`, or load other code. |
 | `files.set_state`, `files.reset_state` | Niche, and they silently lose a user's resume positions. |
+| `history.set` | Writing views, plays and watched seconds would falsify the history; a rating on the item in view goes through `rate_item` instead. |
 | `tabs.files`, `tabs.select`, `tabs.current` | `list_files`, `select_file` and `get_status` cover the selected tab; revisit if multi-tab work matters. |
-| `messages.update`, `messages.dismiss` | Not worth tools; `show_message` has a timeout. |
 | `window.set_show_sidebar` | UI chrome. |
 | `upscaled.path`, `view.reload` | Internal/plugin plumbing. |
 | `call_method` (tool) | Opt-in only, see above. |
@@ -176,7 +189,8 @@ and validates `value` against the action's range before calling `actions.run`.
 | Group | Actions | Why |
 | --- | --- | --- |
 | Lifecycle | `app.quit` | A remote client should not close the app. |
-| Dialogs that wait for a person | `win.settings`, `nav.open-folder`, `nav.edit-location`, `nav.bookmark`, `playlist.load`, `playlist.save`, `playlist.clear`, `browse.properties`, `win.toggle-keybinds` | They block on a human at the desktop. Use `open_folder`, `add_bookmark` and so on. |
+| Dialogs and modal editors that wait for a person | `win.settings`, `win.settings-option`, `nav.open-folder`, `nav.edit-location`, `nav.bookmark`, `playlist.load`, `playlist.save`, `playlist.clear`, `browse.properties`, `win.toggle-keybinds`, `item.edit-tags`, `item.edit-performers`, `item.edit-properties`, `cache.clear-*` | They block on a human at the desktop (the cache clears ask first, then delete). Use `open_folder`, `add_bookmark` and so on. |
+| Needs its binding | `script` | Each binding names the script to run; a remote call has no binding to take it from, and the host does not run it remotely. |
 | Pointer-only | `zoom.in` and `zoom.out` with the `pointer` target, `browse.show-tooltip`, `video.edit-crop` | No pointer exists over MCP. |
 | Keyboard cursor and focus | `cursor.*`, `search.*`, `tree.*`, `playlist.move`, `playlist.remove-selected`, `win.focus` | Fragile UI-state moves that depend on focus. `select_file` and `open_folder` are the reliable route. Revisit marking and playlist reordering if a use appears. |
 | Layout chrome | `win.toggle-sidebar`, `win.toggle-filesystem`, `win.toggle-bookmarks`, `win.toggle-playlist`, `win.playlist-detach`, `view.toggle-thumbnail-bar*`, `view.pin`, `view.toggle-status-bar` | Low value for a model; allow later if wanted. `win.toggle-fullscreen` is allowed. |
@@ -185,9 +199,10 @@ and validates `value` against the action's range before calling `actions.run`.
 The names rsimgv used for these before its actions were regrouped (such as `win.settings-keybindings` or
 `browse.cursor-up`) are excluded too, since rsimgv still runs them.
 
-Everything else (about 50 actions: viewer navigation, zoom/fit/pan, rotate/flip, playback, volume, speed,
-aspect, crop toggles, SVP, backdrop, timeline settings, browse display toggles, playlist navigation, plugin
-actions) stays reachable through `run_action`.
+Everything else (the remaining built-in actions: viewer navigation, zoom/fit/pan, rotate/flip, playback with
+chapters and speed adjustment, volume, aspect, crop and timed settings, SVP, backdrop, item rating and
+favourites, browse display toggles, playlist navigation, and plugin actions) stays reachable through
+`run_action`, in a named context where that matters.
 
 ## Host gaps (done)
 
@@ -205,8 +220,13 @@ These were missing from `src/services/remote.rs`; each is now there:
    `metadata_pending`. It scans at most 20,000 items, on the window's thread.
 5. **Screenshot and thumbnail encoding**: `view.screenshot` and `thumbnails.get` take format, quality and
    size, and `view.screenshot` takes a crop. WebP is deliberately not supported.
-6. **Action metadata**: `actions.list` reports each action's `value` (unit, range, default) and `target`
-   (choices). `list_actions` shows them and `run_action` checks against them.
+6. **Action metadata**: `actions.list` reports each action's `value` (unit, range, default), `target`
+   (choices) and `contexts`, and `actions.run` takes a `context`. `list_actions` shows them, `run_action`
+   checks against them, and the zoom and pan wrappers name their context (image or video) instead of
+   relying on where the desktop focus is.
+7. **Explicit start and stop**: `view.info` reports `playing` and `slideshow`, so `video_playback`'s `play`
+   and `pause` and `slideshow`'s `start` and `stop` read the state and toggle only when it does not already
+   match, instead of toggling blindly. The slideshow's shuffle order is still not reported.
 
 ## Open questions
 
