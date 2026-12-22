@@ -510,7 +510,7 @@ const SETTINGS_PLACES: &[(&str, &str)] = &[
     ("about/About", "About › About"),
 ];
 
-/// The preferences the Highlight Setting action can open the settings at, each named by the path to it --
+/// The preferences the Open Settings to Option action can open the settings at, each named by the path to it --
 /// `section/tab/group/item`, with an empty group where the row sits in none -- and shown behind that path. From
 /// preferences.ui titled rows.
 const SETTINGS_PREFERENCES: &[(&str, &str)] = &[
@@ -680,8 +680,8 @@ pub const ACTIONS: &[ActionInfo] = &[
     .choosing(targets("Where", "general", SETTINGS_PLACES))
     .keys(keys!["ctrl+comma", "ctrl+shift+comma" => "keybindings"]),
     action(
-        "win.settings-highlight",
-        "Highlight Setting in Settings",
+        "win.settings-option",
+        "Open Settings to Option",
         "preferences-system-symbolic",
         "Open the settings window at the preference the binding chooses, highlighting it.",
     )

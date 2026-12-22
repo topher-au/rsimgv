@@ -1449,7 +1449,7 @@ impl Window {
             "app.quit" => {
                 let _ = WidgetExt::activate_action(self, "app.quit", None);
             }
-            "win.settings" | "win.settings-highlight" => self.present_preferences(Some(target)),
+            "win.settings" | "win.settings-option" => self.present_preferences(Some(target)),
             "win.toggle-fullscreen" => {
                 if self.is_fullscreen() {
                     self.unfullscreen();
