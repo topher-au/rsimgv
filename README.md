@@ -212,8 +212,7 @@ The [settings reference](https://topher-au.github.io/rsimgv/docs/settings.html) 
 Plugins are off until enabled in **Preferences → Plugins** (see [Features](#features) for what the bundled
 ones do); discovery, the manifest and the Python API are in [docs/PLUGINS.md](docs/PLUGINS.md).
 
-The built-in MCP server is off until enabled under **Preferences → Integration → Remote control → MCP
-server**; it then serves `http://127.0.0.1:8765/mcp` to MCP clients such as Claude Code (see
+The built-in MCP server is off until enabled under **Preferences → Integration → MCP server**; it then serves `http://127.0.0.1:8765/mcp` to MCP clients such as Claude Code (see
 [docs/MCP.md](docs/MCP.md)).
 
 The remote control interface is off by default. Enable a Unix socket, TCP or HTTP transport under

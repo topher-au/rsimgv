@@ -388,7 +388,7 @@ plugin's README for settings.
 
 rsimgv serves the Model Context Protocol itself on `http://127.0.0.1:8765/mcp`, so MCP clients such
 as Claude Code can drive the viewer, browse folders and change settings. It is enabled and configured
-under Preferences → Integration → Remote control → MCP server (the listen address — use `0.0.0.0` for
+under Preferences → Integration → MCP server (the listen address — use `0.0.0.0` for
 remote clients such as Open WebUI, with a token — bearer token, port and read-only mode included).
 See [MCP.md](MCP.md) for the endpoint, settings and tool catalogue.
 
