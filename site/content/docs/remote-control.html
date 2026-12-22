@@ -70,8 +70,9 @@ print(call("view.info"))</code></pre>
 
 <h2>Window</h2>
 <dl>
-  <dt><code>window.info</code></dt><dd>Returns <code>current_path</code>, <code>selected_file</code> and <code>show_sidebar</code>.</dd>
+  <dt><code>window.info</code></dt><dd>Returns <code>current_path</code>, <code>selected_file</code>, <code>show_sidebar</code> and <code>playlist_shown</code>.</dd>
   <dt><code>window.set_show_sidebar</code> <code>{"show"}</code></dt><dd>Shows or hides the sidebar.</dd>
+  <dt><code>window.set_playlist_shown</code> <code>{"show"}</code></dt><dd>Shows or hides the playlist panel beside the page. While the playlist is in its own window it is already shown there, so showing it does nothing and hiding it puts it back beside the page, hidden.</dd>
 </dl>
 
 <h2 id="tabs">Tabs</h2>
@@ -100,6 +101,8 @@ print(call("view.info"))</code></pre>
   <dt><code>files.select</code> <code>{"file"}</code></dt><dd>Selects a file in the selected tab, by name.</dd>
   <dt><code>files.select_index</code> <code>{"index"}</code></dt><dd>Selects by position; a negative index counts from the end.</dd>
   <dt><code>files.selected</code></dt><dd>Returns the selected file's <code>name</code> and <code>index</code>, or null when nothing is selected.</dd>
+  <dt><code>files.marked</code></dt><dd>Returns <code>paths</code>: the items marked in the selected tab's browse view, in the order they are listed.</dd>
+  <dt><code>files.set_marked</code> <code>{"paths"}</code></dt><dd>Marks exactly the listed items among <code>paths</code> in the selected tab's browse view (an empty list unmarks everything) and returns <code>marked</code>, the marks afterwards.</dd>
 </dl>
 
 <h2>Bookmarks</h2>
@@ -145,6 +148,17 @@ open("frame.png", "wb").write(base64.b64decode(shot["data"]))</code></pre>
   <dt><code>history.get</code> <code>{"path"}</code></dt><dd>Returns what rsimgv keeps of how a file has been watched, by its content hash: <code>path</code>, <code>hash</code>, <code>rating</code> (1 to 100, or null when not rated), <code>views</code>, <code>watched_seconds</code>, <code>plays</code>, the time of each counted view in seconds since the Unix epoch, oldest first, and <code>heat</code> and <code>heat_part_seconds</code>. For a video, <code>heat</code> is the seconds of video played in each part of its length, first part first, or empty when none is recorded, and <code>heat_part_seconds</code> is how long each part is, from 5 to 30 seconds. A part only gets time from a visit that watched at least a quarter of it, at any speed.</dd>
   <dt><code>history.set</code> <code>{"path", "rating"?, "views"?, "watched_seconds"?, "plays"?}</code></dt><dd>Sets what is given and gives the history afterwards. A null <code>rating</code> takes the rating away. Giving any of <code>views</code>, <code>watched_seconds</code> or <code>plays</code> replaces the file's history, keeping the ones left out as they were. The <code>item.rate</code> action rates the item the viewer shows.</dd>
   <dt><code>history.list</code> <code>{}</code></dt><dd>Returns <code>history</code>: the history of every file that has been watched, at the path it was last seen at, newest first. Each entry has <code>path</code>, <code>hash</code>, <code>rating</code>, <code>views</code>, <code>watched_seconds</code> and <code>plays</code>, as <code>history.get</code> answers, minus the heat. A file that was rated but never watched is not in it, as it has no path on record.</dd>
+</dl>
+
+<h2 id="playlist">Playlist</h2>
+<dl>
+  <dt><code>playlist.get</code></dt><dd>Returns <code>total</code>, <code>current</code> (the shown position of the item last shown, or null), <code>shuffled</code> and <code>items</code>: each item's <code>path</code>, <code>title</code>, whether it has <code>played</code>, and its <code>duration</code> in seconds where known, in the order the playlist shows.</dd>
+  <dt><code>playlist.add</code> <code>{"paths"}</code></dt><dd>Adds the pictures and videos among <code>paths</code>, and those in and under the ones that are folders, to the end of the playlist, skipping ones already there. Returns how many were <code>added</code> and the new <code>total</code>.</dd>
+  <dt><code>playlist.remove</code> <code>{"paths"}</code></dt><dd>Removes <code>paths</code> from the playlist, and whatever is under those that are folders. Returns how many were <code>removed</code> and the new <code>total</code>.</dd>
+  <dt><code>playlist.remove_at</code> <code>{"index"}</code></dt><dd>Removes the item at <code>index</code> in the order the playlist shows; a negative index counts from the end. Returns <code>removed</code>, its <code>path</code> where it went, and the new <code>total</code>.</dd>
+  <dt><code>playlist.clear</code></dt><dd>Takes every item off the playlist. Returns how many there were.</dd>
+  <dt><code>playlist.load</code> <code>{"path", "replace"?}</code></dt><dd>Reads a playlist file (m3u, m3u8, pls or xspf). With <code>replace</code> true the current playlist is discarded first; otherwise its items are added to the end. Returns how many it <code>loaded</code>, how many entries were <code>skipped</code> for not being a picture or video, the new <code>total</code> and the <code>path</code>.</dd>
+  <dt><code>playlist.save</code> <code>{"path"}</code></dt><dd>Writes the playlist to a local file, in the format its extension names (a name without one becomes an .xspf file). Returns the <code>path</code> written and the <code>total</code>.</dd>
 </dl>
 
 <h2 id="settings">Settings</h2>

@@ -4,13 +4,20 @@ What the MCP Server plugin exposes and what it leaves out, and why.
 
 ## Implementation status
 
-Everything below is implemented in `plugin.py` (46 tools by default, 47 with `call_method`, 20 of them
+Everything below is implemented in `plugin.py` (56 tools by default, 57 with `call_method`, 20 of them
 read-only), on top of the host changes under "Host gaps". Differences from the first draft of this list:
 
 - `slideshow` has `start` and `stop` as well as `toggle`, because `view.info` now reports whether a slideshow
   is running (`slideshow`), so the plugin can read it and toggle only when the state does not already match.
   Its shuffle order still has no readback, so `toggle_shuffle` only toggles.
 - `video_playback` likewise has `play` and `pause` beside `play_pause`, reading `playing` from `view.info`.
+- The `playlist.load`, `playlist.save` and `playlist.clear` actions still open dialogs (or ask), so they stay
+  excluded as actions; the `load_playlist`, `save_playlist` and `clear_playlist` tools do the same work by
+  path through `playlist.load`, `playlist.save` and `playlist.clear`, added for the purpose.
+- Browse marks have typed tools now: `select_all`, `select_none` and `select_range` set them through
+  `files.set_marked`, added for the purpose, even though the `cursor.*` actions stay excluded.
+- `rate_item` takes an optional `path` (rated through `history.set`, by file) and an optional `stars`
+  (0, null or unset clears); with no path it rates the item in the viewer, as it did at first.
 - `video_view` takes the ratio as `aspect` (`auto`, `4:3`, `16:9`, `9:16`, `1:1`, `3:2`, `2:3`, `21:9`).
 - `file_metadata` is `get_file_info`, and returns `{files: [...]}`.
 - `win.toggle-fullscreen` is allowed through `run_action`.
@@ -99,7 +106,11 @@ R = read-only, W = changes state, D = destructive.
 | `open_folder` | `path` | `{current_path}` | Browse a folder in the current tab. | W |
 | `navigate` | `direction: back\|forward\|up`, `n?` | `{moved, current_path}` | History and parent navigation. | W |
 | `step_folder` | `direction: next\|previous`, `media_only?` | `{path}` (null at the end) | Walk the folder tree. | W |
-| `select_file` | `file?` (name or path) or `index?` (negative from end) | `{selected, index}` | Move the selection; opens nothing. | W |
+| `select_file` | `file?` (name or path) or `index?` (negative from end) | `{selected, index}` | Move the cursor; opens nothing. | W |
+| `select_all` | none | `{selected, total}` | Mark every item in the current browse view. | W |
+| `select_none` | none | `{selected, total}` | Unmark every item in the current browse view. | W |
+| `select_range` | `start`, `end` (negative from end), `add?` | `{range, selected, total}` | Mark a range of items by position, replacing the marks or adding to them. | W |
+| `toggle_sidebar` | `panel?` (`sidebar\|thumbnails\|playlist\|folder_tree`), `shown?`, or `sidebar?`/`thumbnails?`/`playlist?`/`folder_tree?` booleans | `{sidebar, thumbnails, playlist, folder_tree}` | Show, hide or toggle the sidebar and its companion panels. With nothing, toggles the main sidebar. | W |
 | `open_item` | none | `{filename}` | Show the selected picture or video in the viewer. Wrap `win.toggle-viewer`. | W |
 | `close_viewer` | none | `{}` | Return to the browse view. Wrap `view.close`. | W |
 
@@ -136,7 +147,7 @@ and validates `value` against the action's range before calling `actions.run`.
 | `video_playback` | `command: play\|pause\|play_pause\|seek\|frame_step\|chapter\|set_speed\|adjust_speed\|repeat\|mute\|volume`, `value?: number`, `target?: video\|application`, `direction?: next\|previous` | `{ran}` or `{playing, changed}` | Seconds for `seek`, frames for `frame_step`, a multiple for `set_speed`, a percent change for `adjust_speed` and `volume`. `play`/`pause` read `playing` first; `chapter` needs `direction`. | W |
 | `video_view` | `command: zoom_in\|zoom_out\|zoom_reset\|pan_*\|set_aspect\|cycle_aspect\|toggle_crop\|cycle_crop\|lock_crop\|toggle_backdrop\|toggle_svp\|timeline_set\|timeline_remove\|timeline_clear\|timeline_step\|set_thumbnail_frame`, `aspect?: auto\|4:3\|16:9\|...`, `direction?: forward\|backward\|reset\|next\|previous` | `{ran}` | Framing of a video, in the video context; `cycle_crop` steps the crop shape, `timeline_*` manage settings that apply from a position on. | W |
 | `slideshow` | `command: start\|stop\|toggle\|toggle_shuffle` | `{ran}` or `{slideshow, changed}` | `start`/`stop` read `view.info`'s slideshow state first; the shuffle order has no readback. | W |
-| `rate_item` | `stars: 0-5` | `{ran}` | Rate the viewed item 1 to 5 stars, or take its rating away with 0. | W |
+| `rate_item` | `path?`, `stars?: 0-5` (unset clears) | `{path?, stars, rating, history?}` or `{ran, filename, stars, rating}` | Rate a file by path, or the viewed item with no path, 1 to 5 stars; 0 or unset clears. | W |
 
 ### Playlist
 
@@ -144,6 +155,12 @@ and validates `value` against the action's range before calling `actions.run`.
 | --- | --- | --- | --- | --- |
 | `playlist_control` | `command: play\|next\|previous\|first\|last\|shuffle` | `{ran}` | `playlist.play`, `playlist.step` and `playlist.shuffle`. | W |
 | `playlist_toggle_item` | none | `{}` | Add or remove the viewed item (or the marked ones). Wrap `playlist.toggle`. | W |
+| `add_to_playlist` | `paths: string[]` (max 200) | `{added, total}` | Add files to the playlist's end; folders add their media. | W |
+| `remove_from_playlist` | `paths: string[]` (max 200) | `{removed, total}` | Remove files (or everything under a folder) from the playlist. | W |
+| `remove_from_playlist_by_position` | `position` (negative from end) | `{position, removed, path, total}` | Remove the item at a shown position. | W |
+| `clear_playlist` | none | `{removed, total}` | Take every item off the playlist. | D |
+| `save_playlist` | `path` | `{path, total}` | Save the playlist to a file; the format follows its extension. | W |
+| `load_playlist` | `path`, `mode?: add\|replace` | `{loaded, skipped, total, path}` | Load a playlist file, appended or replacing. | W |
 | `get_playlist` | none | `{items:[{path}], current, shuffled}` | **Needs a host method.** | R |
 
 ### Settings and messages
@@ -189,11 +206,11 @@ and validates `value` against the action's range before calling `actions.run`.
 | Group | Actions | Why |
 | --- | --- | --- |
 | Lifecycle | `app.quit` | A remote client should not close the app. |
-| Dialogs and modal editors that wait for a person | `win.settings`, `win.settings-option`, `nav.open-folder`, `nav.edit-location`, `nav.bookmark`, `playlist.load`, `playlist.save`, `playlist.clear`, `browse.properties`, `win.toggle-keybinds`, `item.edit-tags`, `item.edit-performers`, `item.edit-properties`, `cache.clear-*` | They block on a human at the desktop (the cache clears ask first, then delete). Use `open_folder`, `add_bookmark` and so on. |
+| Dialogs and modal editors that wait for a person | `win.settings`, `win.settings-option`, `nav.open-folder`, `nav.edit-location`, `nav.bookmark`, `playlist.load`, `playlist.save`, `playlist.clear`, `browse.properties`, `win.toggle-keybinds`, `item.edit-tags`, `item.edit-performers`, `item.edit-properties`, `cache.clear-*` | They block on a human at the desktop (the cache clears ask first, then delete). Use `open_folder`, `add_bookmark` and so on. `load_playlist`, `save_playlist` and `clear_playlist` do the playlist three by path, without the dialogs. |
 | Needs its binding | `script` | Each binding names the script to run; a remote call has no binding to take it from, and the host does not run it remotely. |
 | Pointer-only | `zoom.in` and `zoom.out` with the `pointer` target, `browse.show-tooltip`, `video.edit-crop` | No pointer exists over MCP. |
-| Keyboard cursor and focus | `cursor.*`, `search.*`, `tree.*`, `playlist.move`, `playlist.remove-selected`, `win.focus` | Fragile UI-state moves that depend on focus. `select_file` and `open_folder` are the reliable route. Revisit marking and playlist reordering if a use appears. |
-| Layout chrome | `win.toggle-sidebar`, `win.toggle-filesystem`, `win.toggle-bookmarks`, `win.toggle-playlist`, `win.playlist-detach`, `view.toggle-thumbnail-bar*`, `view.pin`, `view.toggle-status-bar` | Low value for a model; allow later if wanted. `win.toggle-fullscreen` is allowed. |
+| Keyboard cursor and focus | `cursor.*`, `search.*`, `tree.*`, `playlist.move`, `playlist.remove-selected`, `win.focus` | Fragile UI-state moves that depend on focus. `select_file`, `open_folder` and the `select_all`/`select_none`/`select_range` tools (through `files.set_marked`) are the reliable route. Revisit playlist reordering if a use appears. |
+| Layout chrome | `win.toggle-sidebar`, `win.toggle-filesystem`, `win.toggle-bookmarks`, `win.toggle-playlist`, `win.playlist-detach`, `view.toggle-thumbnail-bar*`, `view.pin`, `view.toggle-status-bar` | Low value as bare toggles; `toggle_sidebar` covers the sidebar, thumbnail bar, playlist panel and folder tree with readback. `win.toggle-fullscreen` is allowed. |
 | Duplicate | `win.notify` | `show_message` replaces it. |
 
 The names rsimgv used for these before its actions were regrouped (such as `win.settings-keybindings` or
@@ -224,7 +241,12 @@ These were missing from `src/services/remote.rs`; each is now there:
    (choices) and `contexts`, and `actions.run` takes a `context`. `list_actions` shows them, `run_action`
    checks against them, and the zoom and pan wrappers name their context (image or video) instead of
    relying on where the desktop focus is.
-7. **Explicit start and stop**: `view.info` reports `playing` and `slideshow`, so `video_playback`'s `play`
+7. **Marks, playlist mutation, playlist panel**: `files.set_marked`, `playlist.add`, `playlist.remove`,
+   `playlist.remove_at`, `playlist.clear`, `playlist.load`, `playlist.save` and `window.set_playlist_shown`
+   (with `playlist_shown` in `window.info`) were added so the typed tools above need no dialog and no
+   focus-dependent action. Folder paths given to `playlist.add` expand to their pictures and videos, as
+   the playlist toggle's targets do.
+8. **Explicit start and stop**: `view.info` reports `playing` and `slideshow`, so `video_playback`'s `play`
    and `pause` and `slideshow`'s `start` and `stop` read the state and toggle only when it does not already
    match, instead of toggling blindly. The slideshow's shuffle order is still not reported.
 
