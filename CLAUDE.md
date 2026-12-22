@@ -43,12 +43,35 @@ deliberate about scope, Git safety, and expensive verification.
     -   `refactor/` for refactoring
     -   `perf/` for performance work
     -   `chore/` for maintenance
--   Small, isolated changes may stay on the current branch when that is
-    appropriate.
+-   Small, isolated non-feature changes may stay on the current branch
+    when that is appropriate.
 -   Do not switch branches while carrying uncommitted work unless you
     have confirmed it is safe and will preserve that work.
 -   Do not automatically merge, push, or open a pull request unless
-    requested.
+    requested, except for the feature-branch merge-back prompt below.
+
+### Feature branches and merging back to the release branch
+
+-   When asked to develop a new feature, create a new feature branch
+    (for example `feat/<short-descriptive-name>`) from the current
+    release branch before editing files for the feature, and do the
+    feature work on that branch rather than directly on the release
+    branch. Remember the release branch it was created from (the branch
+    checked out at the start, such as `release/<version>`) as the
+    merge target.
+-   When finished working on the feature, ask whether to merge the
+    feature branch back into that release branch. Do not merge until
+    the user confirms.
+-   If the user confirms, switch to the release branch, merge the
+    feature branch, and verify the merge completed. Then remove the
+    feature branch, but only if it has no unmerged changes: confirm it
+    is fully merged into the release branch first (for example, no
+    commits in `<release-branch>..<feature-branch>`) and delete it
+    with a safe delete such as `git branch -d`, never a force-delete.
+    If any unmerged changes remain, do not remove the branch; report
+    that and leave it in place.
+-   If the user declines the merge, leave the feature branch in place
+    and report its name.
 
 ## 4. Commit meaningful progress regularly
 
@@ -177,7 +200,10 @@ Before reporting a substantial task complete:
 -   List the verification commands actually run and their results.
 -   Explicitly identify checks not run, known limitations, and remaining
     work.
--   Do not automatically merge or push the branch.
+-   For feature work, ask whether to merge the feature branch back into
+    the release branch it came from (see §3); do not automatically merge
+    or push the branch. If the merge is confirmed and completed, remove
+    the feature branch only when it has no unmerged changes.
 
 ## 11. Working notes for long tasks
 
@@ -203,3 +229,6 @@ For significant work, follow this sequence:
     complete---not after every edit.
 8.  Review the final diff and report commits, verification, and
     remaining issues.
+9.  For a new feature, ask whether to merge the feature branch back
+    into the release branch; if confirmed and fully merged with no
+    unmerged changes, remove the feature branch.
