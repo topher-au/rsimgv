@@ -13,7 +13,7 @@ use crate::keybindings::actions::{
     find as find_action, renamed_from, ActionInfo, Scope, VolumeTarget, ACTIONS, DEFAULT_NOTIFICATION_SECONDS, MAX_NOTIFICATION_SECONDS, NOTIFY_ACTION,
     SCRIPT_ACTION,
 };
-use super::browse_view::{InfoField, ListedFile};
+use super::browse_view::{sort_direction_labels, InfoField, ListedFile};
 use crate::storage::bookmarks::{self, Bookmark};
 use crate::storage::favourites::Favourites;
 use crate::playlist::{self, format::{self, Format}};
@@ -428,6 +428,7 @@ impl Window {
         window.watch_locations();
         let panel = PlaylistPanel::new(settings);
         let _ = window.imp().playlist_panel.set(panel);
+        window.sync_sort_actions();
         window.setup_playlist_splits(settings);
         window.setup_chat_split(settings);
         window.setup_context_line();
@@ -4862,9 +4863,32 @@ impl Window {
             Some(browse) => (browse.sort_by(), browse.sort_order()),
             None => (settings.string("browse.sort.by").to_string(), settings.string("browse.sort.order").to_string()),
         };
-        for (key, value) in [("sort-by", by), ("sort-order", order)] {
+        for (key, value) in [("sort-by", by.clone()), ("sort-order", order)] {
             if let Some(action) = self.lookup_action(key).and_downcast::<gio::SimpleAction>() {
                 action.set_state(&value.to_variant());
+            }
+        }
+        self.sync_sort_order_labels(&by);
+    }
+
+    /// Has the sort menu's two direction items say what they do under the sort chosen, such as
+    /// "Oldest first" and "Newest first" under modification time, rather than "Ascending" and
+    /// "Descending" for every sort. The items are replaced in place, as `menus::refresh` does.
+    fn sync_sort_order_labels(&self, by: &str) {
+        let Some(menu) = self.imp().sort_button.menu_model().and_then(|model| model.downcast::<gio::Menu>().ok()) else { return };
+        let (ascending, descending) = sort_direction_labels(by);
+        for section_index in 0..menu.n_items() {
+            let Some(section) = menu.item_link(section_index, "section").and_then(|model| model.downcast::<gio::Menu>().ok()) else { continue };
+            for position in 0..section.n_items() {
+                let action = section.item_attribute_value(position, "action", None).and_then(|value| value.get::<String>());
+                if action.as_deref() != Some("win.sort-order") {
+                    continue;
+                }
+                let Some(target) = section.item_attribute_value(position, "target", None) else { continue };
+                let label = if target.get::<String>().as_deref() == Some("descending") { descending } else { ascending };
+                let item = menus::targeted(label, "win.sort-order", &target);
+                section.remove(position);
+                section.insert_item(position, &item);
             }
         }
     }
@@ -5824,17 +5848,17 @@ pub(crate) mod tests {
         window.navigate(&crate::vfs::Location::local(&alpha));
         let browse = window.active_browse().unwrap();
         let menu_state = |key: &str| window.lookup_action(key).unwrap().state().unwrap().get::<String>().unwrap();
-        assert_eq!(browse.sort_by(), "name", "a folder starts with the default");
+        assert_eq!(browse.sort_by(), "filename", "a folder starts with the default");
 
         settings.set_boolean("browse.sort.remember-per-folder", true).unwrap();
         window.choose_sort("browse.sort.by", "size");
         assert_eq!(browse.sort_by(), "size", "the folder shown takes the choice");
         assert_eq!(menu_state("sort-by"), "size", "and the menu shows it");
-        assert_eq!(settings.string("browse.sort.by"), "name", "the default stays as it was");
+        assert_eq!(settings.string("browse.sort.by"), "filename", "the default stays as it was");
 
         window.navigate(&crate::vfs::Location::local(&gamma));
-        assert_eq!(browse.sort_by(), "name", "another folder uses the default");
-        assert_eq!(menu_state("sort-by"), "name");
+        assert_eq!(browse.sort_by(), "filename", "another folder uses the default");
+        assert_eq!(menu_state("sort-by"), "filename");
         window.navigate(&crate::vfs::Location::local(&alpha));
         assert_eq!(browse.sort_by(), "size", "coming back brings the folder's own sort");
 

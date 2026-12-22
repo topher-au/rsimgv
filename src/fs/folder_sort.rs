@@ -66,7 +66,11 @@ fn read_entry(file: &Path, folder: &Location) -> Option<FolderSort> {
     let entry = entries.get(folder.to_stored().as_str())?;
     let by = entry.get("by")?.as_str()?;
     let order = entry.get("order")?.as_str()?;
-    let valid = ["name", "modified", "size", "type"].contains(&by) && ["ascending", "descending"].contains(&order);
+    // The filename sort was saved as `name` until it was renamed, so `name` is still read as it and
+    // comes back under its new name.
+    let by = if by == "name" { "filename" } else { by };
+    let valid = ["filename", "title", "modified", "created", "size", "duration", "resolution", "type"].contains(&by)
+        && ["ascending", "descending"].contains(&order);
     valid.then(|| FolderSort { by: by.to_owned(), order: order.to_owned() })
 }
 

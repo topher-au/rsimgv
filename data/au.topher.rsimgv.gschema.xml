@@ -113,13 +113,17 @@
   <schema id="au.topher.rsimgv.browse.sort" path="/au/topher/rsimgv/browse/sort/">
     <key name="by" type="s">
       <choices>
-        <choice value="name"/>
+        <choice value="filename"/>
+        <choice value="title"/>
         <choice value="modified"/>
+        <choice value="created"/>
         <choice value="size"/>
+        <choice value="duration"/>
+        <choice value="resolution"/>
         <choice value="type"/>
       </choices>
-      <default>'name'</default>
-      <summary>What the browse view sorts files and folders by, in a folder with no remembered sort: name, modification time, size or type</summary>
+      <default>'filename'</default>
+      <summary>What the browse view sorts files and folders by, in a folder with no remembered sort: filename, title, modification time, creation time, size, duration, resolution or type</summary>
     </key>
     <key name="order" type="s">
       <choices>
