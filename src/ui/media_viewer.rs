@@ -681,6 +681,8 @@ mod imp {
         pub(super) watch_rating: Cell<Option<u8>>,
         /// What another system knows of the item shown, looked up through its filesystem, if it was asked.
         pub(super) enrichment: RefCell<Option<vfs::Enrichment>>,
+        /// The title another system knows the item shown by, from its metadata or its enrichment, for the overlay's `title`.
+        pub(super) status_title: RefCell<Option<String>>,
         /// Where the video controls sit, and the drag that is moving them, with the layout and width it started from.
         pub(super) controls_layout: Cell<ControlsLayout>,
         pub(super) controls_drag: Cell<Option<(ControlsDrag, ControlsLayout, f64)>>,
@@ -2527,15 +2529,16 @@ impl MediaViewer {
             "performers",
             imp.status_performers.label().to_string().strip_prefix("Performers: ").unwrap_or_default().to_owned(),
         );
+        if let Some(title) = imp.status_title.borrow().as_ref().filter(|title| !title.is_empty()) {
+            values.insert("title", title.clone());
+        }
         let (views, watched) = self.watch_totals();
         values.insert("views", views.to_string());
-        values.insert(
-            "rating",
-            imp.watch_rating
-                .get()
-                .or_else(|| imp.enrichment.borrow().as_ref().and_then(|enriched| enriched.rating))
-                .map_or_else(String::new, rating_text),
-        );
+        let rating = imp.watch_rating.get().or_else(|| imp.enrichment.borrow().as_ref().and_then(|enriched| enriched.rating));
+        values.insert("rating", rating.map_or_else(String::new, rating_text));
+        if let Some(rating) = rating {
+            values.insert("rating-percent", rating.to_string());
+        }
         values.insert("watch-time", format_duration(watched));
         // The history as the widget shows it, each part left out while the settings do not count it, or it is empty.
         let history = imp.history.get();
@@ -2555,9 +2558,6 @@ impl MediaViewer {
             if !parts.is_empty() {
                 values.insert("history", parts.join("  "));
             }
-        }
-        if let Some(rating) = imp.watch_rating.get() {
-            values.insert("rating-percent", rating.to_string());
         }
         if is_favourite(&path) {
             values.insert("favourite", "yes".to_owned());
@@ -3353,21 +3353,30 @@ impl MediaViewer {
         imp.status_performers.set_label("");
         imp.status_performers.set_visible(false);
         *imp.enrichment.borrow_mut() = None;
+        *imp.status_title.borrow_mut() = None;
         // The file is read on a worker, so a slow or remote file does not hold up the viewer. What another
         // system knows of it is looked up there too, by what the file is: a local file Stash also has is found
         // by its hash, and its tags, performers, rating and watching there fill in what rsimgv does not hold.
         let stat_path = path.clone();
         let weak = self.downgrade();
         glib::spawn_future_local(async move {
-            let stat = vfs::stat(&stat_path).await.map(|file| (file.size, file.modified.unwrap_or_default(), file.tags, file.performers));
+            let stat = vfs::stat(&stat_path).await.map(|file| (file.size, file.modified.unwrap_or_default(), file.tags, file.performers, file.title));
             let enriched = vfs::enrich(&stat_path).await;
             let Some(viewer) = weak.upgrade() else { return };
             if viewer.shown_path().as_ref() != Some(&path) {
                 return;
             }
             *viewer.imp().enrichment.borrow_mut() = enriched.clone();
+            *viewer.imp().status_title.borrow_mut() = enriched
+                .as_ref()
+                .and_then(|enriched| enriched.title.clone())
+                .map(|title| title.trim().to_owned())
+                .filter(|title| !title.is_empty());
             // The file is only shown if it is still the one shown when its stat returns.
-            if let Ok((size, mtime, tags, performers)) = stat {
+            if let Ok((size, mtime, tags, performers, title)) = stat {
+                if let Some(title) = title.map(|title| title.trim().to_owned()).filter(|title| !title.is_empty()) {
+                    *viewer.imp().status_title.borrow_mut() = Some(title);
+                }
                 let tags = if tags.is_empty() {
                     enriched.as_ref().map_or_else(Vec::new, |enriched| enriched.tags.clone())
                 } else {
@@ -3847,6 +3856,7 @@ impl MediaViewer {
         imp.watch_hash.take();
         imp.watch_rating.set(None);
         imp.enrichment.borrow_mut().take();
+        imp.status_title.borrow_mut().take();
         imp.watch_stored.set((0, 0.0));
         imp.watch_session.set(WatchSession::default());
         imp.watch_last_tick.set(None);
