@@ -673,7 +673,7 @@ pub const ACTIONS: &[ActionInfo] = &[
     action("app.quit", "Quit", "application-exit-symbolic", "Close the application.").keys(keys!["ctrl+q"]),
     action(
         "win.settings",
-        "Settings",
+        "Open Settings",
         "preferences-system-symbolic",
         "Open the settings window on the page or tab the binding chooses.",
     )
