@@ -187,7 +187,7 @@ pub fn show(
             gtk::DropDown::from_strings(&pages.iter().map(|(_, title)| *title).collect::<Vec<_>>());
         page_picker.set_selected(pages.iter().position(|(value, _)| *value == current_page).unwrap_or(0) as u32);
         page_picker.set_hexpand(true);
-        let tab_picker = gtk::DropDown::new();
+        let tab_picker = gtk::DropDown::from_strings(&["Whole page"]);
         tab_picker.set_hexpand(true);
         let tab_values: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
         fill_settings_tabs(&info, current_page, &tab_picker, &tab_values);
