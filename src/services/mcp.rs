@@ -377,17 +377,22 @@ fn build_tools() -> Vec<ToolDef> {
                  "degrees": {"type": "integer", "enum": [0, 90, 180, 270]},
              }), &["command"]), false, false, false, false),
         tool("video_playback", "Control video playback",
-             "Play, pause or toggle play, move through the video, set or adjust the speed, repeat, mute or change the volume. play and pause read the viewer's playing state and do nothing when it already matches; play_pause toggles either way. seek is RELATIVE: value is the number of seconds to move from the current position (negative goes back, clamped to the start and end of the video); use the seek_to tool to go to an absolute position from the start. frame_step is likewise relative, in whole frames (negative steps back). set_speed takes a multiple of normal speed (0.05 to 16, 1 is normal); adjust_speed and volume take a percentage change (25 is 25% faster; negative lowers). direction, next or previous, is for chapter. target says whether volume changes the current video or the application.",
+             "Play, pause or toggle play, move through the video, set or adjust the speed, repeat, mute or change the volume. play and pause read the viewer's playing state and do nothing when it already matches; play_pause toggles either way. seek is ABSOLUTE: value is the position in seconds from the start of the video, wherever playback is now (94 is 1:34, 0 is the start); seek_relative instead moves by that many seconds from the current position (negative goes back, clamped to the start and end). The seek and seek_relative tools do the same two things on their own. frame_step is likewise relative, in whole frames (negative steps back). set_speed takes a multiple of normal speed (0.05 to 16, 1 is normal); adjust_speed and volume take a percentage change (25 is 25% faster; negative lowers). direction, next or previous, is for chapter. target says whether volume changes the current video or the application.",
              object_schema(json!({
-                 "command": enum_prop(&["play", "pause", "play_pause", "seek", "frame_step", "chapter", "set_speed", "adjust_speed", "repeat", "mute", "volume"]),
-                 "value": {"type": "number", "description": "For seek: seconds to move from the current position (relative; negative goes back). For frame_step: frames to step, relative to the current frame. For set_speed: a multiple of normal speed. For adjust_speed and volume: a percentage change."},
+                 "command": enum_prop(&["play", "pause", "play_pause", "seek", "seek_relative", "frame_step", "chapter", "set_speed", "adjust_speed", "repeat", "mute", "volume"]),
+                 "value": {"type": "number", "description": "For seek: the absolute position in seconds from the start (94 = 1:34, 0 = the start). For seek_relative: seconds to move from the current position (negative goes back). For frame_step: frames to step, relative to the current frame. For set_speed: a multiple of normal speed. For adjust_speed and volume: a percentage change."},
                  "target": enum_prop(&["video", "application"]),
                  "direction": enum_prop_desc(&["next", "previous"], "For chapter: the chapter to go to."),
              }), &["command"]), false, false, false, false),
-        tool("seek_to", "Go to a position in the video",
-             "Go to an absolute position in the video shown, in seconds from its start. This is absolute, unlike video_playback's seek, which moves relative to the current position. A position past the end goes to the end. Returns where playback landed, in seconds. Fails when the viewer is not open or shows a picture.",
+        tool("seek", "Go to a position in the video",
+             "Go to an absolute position in the video shown. `seconds` is that position measured FROM THE START of the video, in seconds (fractions allowed): seconds 94 goes to 1:34, seconds 150 goes to 2:30, and seconds 0 goes back to the start, wherever playback is now. To move forwards or backwards FROM the current position instead, use `seek_relative`. A position past the end goes to the end. Returns where playback landed, as `position` in seconds. Fails when the viewer is not open or shows a picture.",
              object_schema(json!({
-                 "seconds": {"type": "number", "minimum": 0, "description": "Seconds from the start of the video."},
+                 "seconds": {"type": "number", "minimum": 0, "description": "Absolute position in seconds from the start of the video: 94 means 1:34 into the video and 0 is the start. To move relative to the current position, use seek_relative instead."},
+             }), &["seconds"]), false, false, false, false),
+        tool("seek_relative", "Seek forwards or backwards",
+             "Move the playback position relative to where it is now. `seconds` is how far to move, in seconds (fractions allowed): seconds 30 moves 30 seconds FORWARD from the current position (from 1:04 it lands at 1:34), and seconds -10 moves 10 seconds BACK. It is a move, not a position: seek_relative 94 only passes 1:34 if playback was already at 0:00. The result is clamped to the start and end of the video. To go to a specific position from the start (for example 1:34, passed as seconds 94), use `seek` instead.",
+             object_schema(json!({
+                 "seconds": {"type": "number", "description": "Relative move in seconds from the current position: positive moves forwards, negative backwards, so 30 moves 30 seconds ahead from where playback is now and -10 moves 10 seconds back. The result is clamped to the start and end. For an absolute position from the start, use seek instead."},
              }), &["seconds"]), false, false, false, false),
         tool("video_view", "Frame a video",
              "Zoom and pan a video, change its aspect ratio (set_aspect needs aspect; auto is the video's own), toggle crop detection (cycle_crop steps its shape, lock_crop holds the crop it has), the blurred backdrop or SVP interpolation, manage the settings that apply from a position on (timeline_set applies the video's turn, mirror, zoom, crop and speed from here; timeline_step goes to the next or previous such position), or make the frame shown now the video's thumbnail (set_thumbnail_frame).",
@@ -1196,9 +1201,9 @@ fn handle_tool(name: &str, args: &Value, host: &Host) -> ToolResult<ToolOutput> 
             }
         }
         "video_playback" => {
-            let commands = ["play", "pause", "play_pause", "seek", "frame_step", "chapter", "set_speed", "adjust_speed", "repeat", "mute", "volume"];
+            let commands = ["play", "pause", "play_pause", "seek", "seek_relative", "frame_step", "chapter", "set_speed", "adjust_speed", "repeat", "mute", "volume"];
             let command = arg_choice(args, "command", &commands, true)?.expect("required checked");
-            let needs_value = matches!(command.as_str(), "seek" | "frame_step" | "set_speed" | "adjust_speed" | "volume");
+            let needs_value = matches!(command.as_str(), "seek" | "seek_relative" | "frame_step" | "set_speed" | "adjust_speed" | "volume");
             let value = arg_number(args, "value", needs_value)?;
             let target = arg_choice(args, "target", &["video", "application"], false)?;
             if target.is_some() && command != "volume" {
@@ -1224,8 +1229,15 @@ fn handle_tool(name: &str, args: &Value, host: &Host) -> ToolResult<ToolOutput> 
                 ran["changed"] = json!(true);
                 return json_tool(ran);
             }
+            if command == "seek" {
+                let seconds = value.expect("required checked");
+                if !(seconds.is_finite() && seconds >= 0.0) {
+                    return Err(tool_error("value must be a number of 0 or more for seek: it is the position in seconds from the start"));
+                }
+                return json_tool(host.call("view.seek_to", json!({"seconds": seconds}))?);
+            }
             let action = match command.as_str() {
-                "seek" => "video.seek",
+                "seek_relative" => "video.seek",
                 "frame_step" => "video.frame-seek",
                 "set_speed" => "video.set-speed",
                 "adjust_speed" => "video.adjust-speed",
@@ -1236,12 +1248,16 @@ fn handle_tool(name: &str, args: &Value, host: &Host) -> ToolResult<ToolOutput> 
             };
             json_tool(host.run_action(action, value, target.as_deref(), None)?)
         }
-        "seek_to" => {
+        "seek" => {
             let seconds = arg_number(args, "seconds", true)?.expect("required checked");
             if !(seconds.is_finite() && seconds >= 0.0) {
                 return Err(tool_error("seconds must be a number of 0 or more"));
             }
             json_tool(host.call("view.seek_to", json!({"seconds": seconds}))?)
+        }
+        "seek_relative" => {
+            let seconds = arg_number(args, "seconds", true)?.expect("required checked");
+            json_tool(host.run_action("video.seek", Some(seconds), None, None)?)
         }
         "video_view" => {
             let command = arg_choice(args, "command", &command_names(VIDEO_VIEW_COMMANDS), true)?.expect("required checked");
@@ -1929,11 +1945,13 @@ mod tests {
     #[test]
     fn the_registry_has_the_documented_tools() {
         let all = tools();
-        assert_eq!(all.len(), 58);
+        assert_eq!(all.len(), 59);
         assert_eq!(all.iter().filter(|tool| tool.read_only).count(), 20);
-        // seek is relative (it is video_playback's), and seek_to is the absolute tool beside it.
-        let seek_to = all.iter().find(|tool| tool.name == "seek_to").expect("seek_to is listed");
-        assert!(!seek_to.read_only);
+        // seek is absolute (seconds from the start) and seek_relative moves from the current position.
+        let seek = all.iter().find(|tool| tool.name == "seek").expect("seek is listed");
+        assert!(!seek.read_only);
+        let seek_relative = all.iter().find(|tool| tool.name == "seek_relative").expect("seek_relative is listed");
+        assert!(!seek_relative.read_only);
         let raw: Vec<&str> = all.iter().filter(|tool| tool.raw).map(|tool| tool.name).collect();
         assert_eq!(raw, ["call_method"]);
     }
@@ -1955,7 +1973,7 @@ mod tests {
         let mut raw_off = config.clone();
         raw_off.read_only = false;
         let enabled: Vec<&str> = tools().iter().filter(|tool| tool_enabled(tool, &raw_off)).map(|tool| tool.name).collect();
-        assert_eq!(enabled.len(), 57);
+        assert_eq!(enabled.len(), 58);
         assert!(!enabled.contains(&"call_method"));
     }
 
