@@ -269,7 +269,7 @@ pub fn show(
             let shown = shown.clone();
             let selected = selected.clone();
             move |_, row| {
-                if let Some(&index) = row.and_then(|row| shown.borrow().get(row.index() as usize)) {
+                if let Some(index) = row.and_then(|row| shown.borrow().get(row.index() as usize).copied()) {
                     *selected.borrow_mut() = info.choices[index].0.to_string();
                 }
             }
