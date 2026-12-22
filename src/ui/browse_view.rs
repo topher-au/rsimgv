@@ -3034,6 +3034,11 @@ impl BrowseView {
         self.imp().grid.marked_paths()
     }
 
+    /// Marks exactly the listed items among `paths`, as a remote `files.set_marked` asks.
+    pub fn set_marked_paths(&self, paths: &[Location]) {
+        self.imp().grid.set_marked(paths);
+    }
+
     /// Shows again which of the items are in the playlist, as it has changed.
     pub fn refresh_playlist_marks(&self) {
         self.imp().grid.update_selected_classes();

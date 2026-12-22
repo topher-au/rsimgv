@@ -11,8 +11,9 @@
 //!   actions.run     {"name", "value"?, "target"?} -> {}   value and target are passed to an action that takes them
 //!                   win.notify takes {"message", "level"?, "seconds"?} instead: it shows the message over the window
 //!                   (level is info, success, warning, error or plain; seconds is 4 by default).
-//!   window.info     {}                       -> {"current_path", "selected_file", "show_sidebar"}
+//!   window.info     {}                       -> {"current_path", "selected_file", "show_sidebar", "playlist_shown"}
 //!   window.set_show_sidebar {"show"}         -> {}
+//!   window.set_playlist_shown {"show"}       -> {}
 //!   tabs.list       {}                       -> {"tabs": [{"id", "index", "path", "active"}, ...]}
 //!   tabs.current    {}                       -> {"id", "index"}   both null when no tab is open
 //!   tabs.open       {"path", "activate"?}    -> {"id", "index"}   activate defaults to false
@@ -534,10 +535,16 @@ pub fn handle(window: &Window, method: &str, params: &Value) -> Result<Value, Er
             "current_path": window.current_path().map(|path| path.to_stored()),
             "selected_file": window.selected_file(),
             "show_sidebar": window.show_sidebar(),
+            "playlist_shown": window.playlist_shown(),
         })),
         "window.set_show_sidebar" => {
             let shown = bool_param(params, "show")?;
             window.set_show_sidebar(shown);
+            Ok(json!({}))
+        }
+        "window.set_playlist_shown" => {
+            let shown = bool_param(params, "show")?;
+            window.set_playlist_shown(shown);
             Ok(json!({}))
         }
         "tabs.list" => {
@@ -656,6 +663,11 @@ pub fn handle(window: &Window, method: &str, params: &Value) -> Result<Value, Er
             let paths: Vec<String> = window.marked_paths().iter().map(|path| path.to_stored()).collect();
             Ok(json!({"paths": paths}))
         }
+        "files.set_marked" => {
+            let paths: Vec<Location> = path_list_param(params)?.into_iter().map(location).collect();
+            let marked = window.set_marked_paths(&paths);
+            Ok(json!({"marked": marked.iter().map(|path| path.to_stored()).collect::<Vec<_>>()}))
+        }
         "files.search" => search_files(window, params),
         "playlist.get" => Ok(crate::playlist::with(|playlist| {
             let items: Vec<Value> = playlist
@@ -677,6 +689,57 @@ pub fn handle(window: &Window, method: &str, params: &Value) -> Result<Value, Er
                 "items": items,
             })
         })),
+        "playlist.add" => {
+            let paths: Vec<Location> = path_list_param(params)?.into_iter().map(location).collect();
+            let added = window.playlist_add(paths);
+            Ok(json!({"added": added, "total": crate::playlist::with(|list| list.len())}))
+        }
+        "playlist.remove" => {
+            let paths: Vec<Location> = path_list_param(params)?.into_iter().map(location).collect();
+            let removed = window.playlist_remove(&paths);
+            Ok(json!({"removed": removed, "total": crate::playlist::with(|list| list.len())}))
+        }
+        "playlist.remove_at" => {
+            let index = params
+                .get("index")
+                .and_then(Value::as_i64)
+                .ok_or_else(|| Error::new("invalid_params", "the parameter index must be a whole number"))?;
+            let total = crate::playlist::with(|list| list.len());
+            let index = if index < 0 { total as i64 + index } else { index };
+            let removed = (index >= 0).then(|| window.playlist_remove_at(index as usize)).flatten();
+            Ok(json!({
+                "removed": removed.is_some(),
+                "path": removed.as_ref().map(|path| path.to_stored()),
+                "total": crate::playlist::with(|list| list.len()),
+            }))
+        }
+        "playlist.clear" => {
+            let removed = window.playlist_clear();
+            Ok(json!({"removed": removed, "total": 0}))
+        }
+        "playlist.load" => {
+            let path = location_param(params, "path")?;
+            let replace = optional_bool(params, "replace")?.unwrap_or(false);
+            match window.playlist_load_file(path.clone(), replace) {
+                Ok((loaded, skipped)) => Ok(json!({
+                    "loaded": loaded,
+                    "skipped": skipped,
+                    "total": crate::playlist::with(|list| list.len()),
+                    "path": path.to_stored(),
+                })),
+                Err(err) => Err(Error::new("file_error", err)),
+            }
+        }
+        "playlist.save" => {
+            let path = location_param(params, "path")?;
+            match window.save_playlist_to(path) {
+                Ok(saved) => Ok(json!({
+                    "path": saved.to_stored(),
+                    "total": crate::playlist::with(|list| list.len()),
+                })),
+                Err(err) => Err(Error::new("file_error", err)),
+            }
+        }
         "files.select_index" => {
             let index = params
                 .get("index")

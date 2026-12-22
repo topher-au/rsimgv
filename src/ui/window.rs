@@ -2777,8 +2777,9 @@ impl Window {
         adw::prelude::AdwDialogExt::present(&dialog, Some(self));
     }
 
-    /// Makes the playlist what was loaded, or adds it to the end, and says how that went.
-    fn take_loaded_playlist(&self, loaded: format::Parsed, replace: bool, source: Option<Location>) {
+    /// Makes the playlist what was loaded, or adds it to the end. Gives how many items the playlist then
+    /// held from it and how many entries were left out. The caller says how it went and shows the change.
+    fn apply_loaded_playlist(&self, loaded: format::Parsed, replace: bool, source: Option<Location>) -> (usize, usize) {
         let format::Parsed { paths, titles, durations, skipped, state } = loaded;
         let saved = paths.clone();
         let entries = paths.into_iter().zip(titles);
@@ -2801,6 +2802,12 @@ impl Window {
             }
             count
         });
+        (count, skipped)
+    }
+
+    /// Makes the playlist what was loaded, or adds it to the end, and says how that went.
+    fn take_loaded_playlist(&self, loaded: format::Parsed, replace: bool, source: Option<Location>) {
+        let (count, skipped) = self.apply_loaded_playlist(loaded, replace, source);
         let mut text = format!("Loaded {count} {}", if count == 1 { "item" } else { "items" });
         if skipped > 0 {
             text.push_str(&format!(", leaving out {skipped} that {} not a picture or video on this computer", if skipped == 1 { "is" } else { "are" }));
@@ -4428,6 +4435,120 @@ impl Window {
     /// The items marked in the selected tab's browse view.
     pub fn marked_paths(&self) -> Vec<Location> {
         self.active_browse().map(|browse| browse.marked_paths()).unwrap_or_default()
+    }
+
+    /// Marks exactly the listed items among `paths` in the selected tab's browse view, and unmarks the rest.
+    /// Returns the marked items afterwards, in listed order.
+    pub fn set_marked_paths(&self, paths: &[Location]) -> Vec<Location> {
+        let Some(browse) = self.active_browse() else { return Vec::new() };
+        browse.set_marked_paths(paths);
+        browse.marked_paths()
+    }
+
+    /// Whether the playlist panel is shown beside the page or in its own window.
+    pub fn playlist_shown(&self) -> bool {
+        self.imp().playlist_shown.get() || self.imp().playlist_window.borrow().is_some()
+    }
+
+    /// Shows or hides the playlist panel beside the page. While the playlist is in its own window it is
+    /// already shown there, so asking to show it does nothing; asking to hide it puts it back beside the
+    /// page, hidden.
+    pub fn set_playlist_shown(&self, shown: bool) {
+        if self.imp().playlist_window.borrow().is_some() {
+            if !shown {
+                let settings = crate::settings::app_settings();
+                self.attach_playlist(&settings);
+                self.active_playlist_split().set_show_sidebar(false);
+            }
+            return;
+        }
+        self.active_playlist_split().set_show_sidebar(shown);
+    }
+
+    /// Adds the pictures and videos among `targets`, and those in and under the ones that are folders, to
+    /// the playlist's end, skipping ones already there. Returns how many were added.
+    pub fn playlist_add(&self, targets: Vec<Location>) -> usize {
+        let files = media_among(&targets, self.show_hidden());
+        if files.is_empty() {
+            return 0;
+        }
+        let added = playlist::with(|list| list.add(files.iter().cloned()));
+        if added > 0 {
+            self.playlist_changed();
+        }
+        added
+    }
+
+    /// Removes `paths` from the playlist, and whatever is under those that are folders. Returns how many went.
+    pub fn playlist_remove(&self, paths: &[Location]) -> usize {
+        let removed = playlist::with(|list| list.remove_under(paths));
+        if removed > 0 {
+            self.playlist_changed();
+        }
+        removed
+    }
+
+    /// Removes the item at `index` in the order the playlist shows, if there is one, and gives its path back.
+    pub fn playlist_remove_at(&self, index: usize) -> Option<Location> {
+        let path = playlist::with(|list| list.order().get(index).cloned())?;
+        playlist::with(|list| list.remove_at(index)).then(|| {
+            self.playlist_changed();
+            path
+        })
+    }
+
+    /// Takes every item off the playlist. Returns how many there were.
+    pub fn playlist_clear(&self) -> usize {
+        let removed = playlist::with(|list| list.len());
+        if removed > 0 {
+            playlist::with(|list| list.clear());
+            self.playlist_changed();
+        }
+        removed
+    }
+
+    /// Reads the playlist file `path` and makes the playlist what it holds (`replace`), or adds it to the
+    /// end. Reading waits on the file, which is small. Gives how many items it held and how many entries
+    /// were left out for not being a picture or video on this computer.
+    pub fn playlist_load_file(&self, path: Location, replace: bool) -> Result<(usize, usize), String> {
+        let name = path.name();
+        let loaded = read_playlist_file(&path).map_err(|err| format!("could not read {name}: {err}"))?;
+        if loaded.paths.is_empty() {
+            return Err(format!("{name} has no pictures or videos on this computer"));
+        }
+        let (count, skipped) = self.apply_loaded_playlist(loaded, replace, replace.then_some(path));
+        self.playlist_changed();
+        Ok((count, skipped))
+    }
+
+    /// Writes the playlist to `path`, in the format its extension names (a name without one becomes an
+    /// XSPF file), and remembers it as the playlist's file. Gives the file written. Unlike
+    /// `write_playlist_file`, which answers the dialog's choice later, this writes here and reports back.
+    pub fn save_playlist_to(&self, path: Location) -> Result<Location, String> {
+        if !path.is_local() {
+            return Err("a playlist can only be saved to a file on this computer".to_owned());
+        }
+        let (path, file_format) = match Format::from_path(&path) {
+            Some(file_format) => (path, file_format),
+            None => {
+                let mut name = path.file_name().unwrap_or_default();
+                name.push(".xspf");
+                let folder = path.parent().unwrap_or_else(|| path.clone());
+                (folder.join(name), Format::Xspf)
+            }
+        };
+        self.cache_playlist_durations();
+        let (entries, state) = playlist::with(|list| {
+            let order = if file_format == Format::Xspf { list.items() } else { list.order() };
+            let entries: Vec<format::Item> = order.iter().map(|path| (path.clone(), list.title(path), list.duration(path))).collect();
+            let state = if file_format == Format::Xspf { list.state() } else { list.export_state() };
+            (entries, state)
+        });
+        let text = format::write(file_format, &entries, &state);
+        let file = path.as_local_path().ok_or_else(|| "a playlist can only be saved to a file on this computer".to_owned())?;
+        crate::storage::atomic_file::write(file, text.as_bytes()).map_err(|err| format!("could not save {}: {err}", path.name()))?;
+        playlist::with(|list| list.set_source(Some(path.clone())));
+        Ok(path)
     }
 
     pub fn show_sidebar(&self) -> bool {
