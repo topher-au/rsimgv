@@ -54,11 +54,9 @@ the same port, and the second to start would fail to listen.
 
 ## Tools
 
-57 tools by default (58 with `call_method`), each with MCP annotations (`readOnlyHint`,
+58 tools by default (59 with `call_method`), each with MCP annotations (`readOnlyHint`,
 `destructiveHint`, ...); the catalogue below lists them with their arguments, and what is deliberately
-left out. Two positioning tools are worth knowing apart: `video_playback`'s `seek` is **relative** (it
-moves by seconds from wherever playback is now), while `seek_to` goes to an absolute position from the
-start of the video.
+left out. Two positioning tools are worth knowing apart: `seek` goes to an **absolute** position in seconds from the start of the video (94 is 1:34), while `seek_relative` moves by seconds from wherever playback is now; `video_playback`'s `seek` and `seek_relative` commands do the same.
 
 - **Look:** `get_status` (start here), `view_info`, `view_screenshot` and `get_thumbnails` (images; `format`
   png or jpeg, `quality`, `max_size`, and for screenshots a fractional `crop` and `info` to include `view_info`'s result), `get_file_info`, `get_file_state`, `list_favourites`, `get_favourites`, `get_playlist`, `get_marked_files`, `get_history` and `list_history` (what rsimgv keeps of how files were watched: rating, views, watched time, plays, and a video's heat). `view_info` reports
@@ -66,7 +64,7 @@ start of the video.
 - **Browse:** `list_files` (paged, filterable), `search_files` (the search bar's query language), `open_folder`, `navigate`, `step_folder`, `select_file`,
   `open_item`, `close_viewer`, tabs, bookmarks and favourites (`set_favourite`). The browse view's marks are
   `select_all`, `select_none` and `select_range` (by position, replacing or adding), read with `get_marked_files`.
-- **Viewer:** `viewer_navigate`, `image_view`, `transform_view`, `video_playback` (play, pause, relative seek, chapters, speed), `seek_to` (absolute position), `video_view` (aspect, crop, timed settings), `slideshow` (start, stop, toggle), `rate_item` (1 to 5 stars for a file by path, or for the viewed item; 0 or unset clears it),
+- **Viewer:** `viewer_navigate`, `image_view`, `transform_view`, `video_playback` (play, pause, seek, chapters, speed), `seek` (absolute position from the start), `seek_relative` (move from the current position), `video_view` (aspect, crop, timed settings), `slideshow` (start, stop, toggle), `rate_item` (1 to 5 stars for a file by path, or for the viewed item; 0 or unset clears it),
   `playlist_control`, `playlist_toggle_item`, and the playlist by paths and position: `add_to_playlist`, `remove_from_playlist`, `remove_from_playlist_by_position`, `clear_playlist`, `save_playlist`, `load_playlist`.
   `toggle_sidebar` shows, hides or toggles the sidebar, the viewer's thumbnail bar, the playlist panel and the sidebar's folder tree.
 - **Messages:** `show_message` (optionally persistent, with a close button or not), `update_message` and
@@ -84,10 +82,9 @@ What the built-in MCP server exposes and what it leaves out, and why.
 
 ## Implementation status
 
-Everything below is implemented in `src/services/mcp.rs` (57 tools by default, 58 with `call_method`,
+Everything below is implemented in `src/services/mcp.rs` (58 tools by default, 59 with `call_method`,
 20 of them read-only), on top of the host methods in `src/services/remote.rs`. Changes from the
-Python plugin it replaced: `seek_to` (absolute position, over the `view.seek_to` host method) sits
-beside `video_playback`'s relative `seek`, whose description now says so; `image_view`'s `steps`
+Python plugin it replaced: `seek` (absolute position, over the `view.seek_to` host method) sits beside `seek_relative` (a move from the current position), and `video_playback`'s `seek`/`seek_relative` commands mirror them, descriptions saying so; `image_view`'s `steps`
 repeats only the zoom and pan commands it always described; and the settings tools hide `remote.*`
 as well as `plugins.*`, because the server's own settings (token included) live there now. Differences from the first draft of this list:
 
@@ -228,8 +225,9 @@ and validates `value` against the action's range before calling `actions.run`.
 | `viewer_navigate` | `to: previous\|next\|first\|last` | `{filename}` | Step through the folder (or playlist) in the viewer. `view.step` with the target. | W |
 | `image_view` | `command: zoom_in\|zoom_out\|zoom_reset\|fit_window\|fit_width\|fit_height\|fill\|original\|pan_up\|pan_down\|pan_left\|pan_right\|cycle_fit\|toggle_upscaled\|compare_upscaled`, `steps?: int` | `{ran, steps}` | Zoom, fit and pan a picture, in the image context. | W |
 | `transform_view` | `command: rotate_cw\|rotate_ccw\|set_rotation\|flip_h\|flip_v`, `degrees?: 0\|90\|180\|270` | `{}` | Rotation and mirroring for pictures and videos. | W |
-| `video_playback` | `command: play\|pause\|play_pause\|seek\|frame_step\|chapter\|set_speed\|adjust_speed\|repeat\|mute\|volume`, `value?: number`, `target?: video\|application`, `direction?: next\|previous` | `{ran}` or `{playing, changed}` | `seek` is **relative**: seconds to move from the current position (negative back, clamped to the video); use `seek_to` for an absolute position. `frame_step` is likewise relative, in frames. A multiple for `set_speed`, a percent change for `adjust_speed` and `volume`. `play`/`pause` read `playing` first; `chapter` needs `direction`. | W |
-| `seek_to` | `seconds` | `{position}` | Go to an **absolute** position in the video, in seconds from its start (clamped to the end), unlike `video_playback`'s relative `seek`. Position is where playback lands. | W |
+| `video_playback` | `command: play\|pause\|play_pause\|seek\|seek_relative\|frame_step\|chapter\|set_speed\|adjust_speed\|repeat\|mute\|volume`, `value?: number`, `target?: video\|application`, `direction?: next\|previous` | `{ran}`, `{playing, changed}` or `{position}` | `seek` is **absolute**: value is the position in seconds from the start (94 is 1:34, 0 is the start), returning `{position}`; `seek_relative` moves by value seconds from the current position (negative back, clamped to the video). `frame_step` is likewise relative, in frames. A multiple for `set_speed`, a percent change for `adjust_speed` and `volume`. `play`/`pause` read `playing` first; `chapter` needs `direction`. | W |
+| `seek` | `seconds` | `{position}` | Go to an **absolute** position in the video, in seconds from its start: 94 is 1:34, 150 is 2:30, 0 is the start, wherever playback is now (clamped to the end). Position is where playback lands. | W |
+| `seek_relative` | `seconds` | `{ran}` | Move **relative** to the current position by that many seconds (30 forwards, -10 back; clamped to the video): from 1:04, 30 lands at 1:34. For a position from the start, use `seek`. | W |
 | `video_view` | `command: zoom_in\|zoom_out\|zoom_reset\|pan_*\|set_aspect\|cycle_aspect\|toggle_crop\|cycle_crop\|lock_crop\|toggle_backdrop\|toggle_svp\|timeline_set\|timeline_remove\|timeline_clear\|timeline_step\|set_thumbnail_frame`, `aspect?: auto\|4:3\|16:9\|...`, `direction?: forward\|backward\|reset\|next\|previous` | `{ran}` | Framing of a video, in the video context; `cycle_crop` steps the crop shape, `timeline_*` manage settings that apply from a position on. | W |
 | `slideshow` | `command: start\|stop\|toggle\|toggle_shuffle` | `{ran}` or `{slideshow, changed}` | `start`/`stop` read `view.info`'s slideshow state first; the shuffle order has no readback. | W |
 | `rate_item` | `path?`, `stars?: 0-5` (unset clears) | `{path?, stars, rating, history?}` or `{ran, filename, stars, rating}` | Rate a file by path, or the viewed item with no path, 1 to 5 stars; 0 or unset clears. | W |
@@ -335,7 +333,7 @@ These were missing from `src/services/remote.rs`; each is now there:
    (with `playlist_shown` in `window.info`) were added so the typed tools above need no dialog and no
    focus-dependent action. Folder paths given to `playlist.add` expand to their pictures and videos, as
    the playlist toggle's targets do.
-8. **Absolute position**: `view.seek_to` goes to a position in seconds from the start, so `seek_to`
+8. **Absolute position**: `view.seek_to` goes to a position in seconds from the start, so `seek`
    need not compute a relative move from a position that is advancing while the video plays.
 9. **Explicit start and stop**: `view.info` reports `playing` and `slideshow`, so `video_playback`'s `play`
    and `pause` and `slideshow`'s `start` and `stop` read the state and toggle only when it does not already

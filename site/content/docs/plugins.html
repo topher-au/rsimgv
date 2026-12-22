@@ -238,11 +238,11 @@ rsimgv.vfs.notify(uri, kind, to=None) # added, changed, removed, moved, unmounte
 <p>The plugin's README lists its settings.</p>
 
 <h2>The built-in MCP server</h2>
-<p>rsimgv itself serves the <a href="https://modelcontextprotocol.io">Model Context Protocol</a> on <code>http://127.0.0.1:8765/mcp</code> (streamable HTTP), so an MCP client can browse folders, drive the viewer, read what it shows and change settings. It offers 57 tools (the raw <code>call_method</code> tool stays hidden unless its setting is on), each annotated as read-only or not, and rsimgv must be running with a window open.</p>
+<p>rsimgv itself serves the <a href="https://modelcontextprotocol.io">Model Context Protocol</a> on <code>http://127.0.0.1:8765/mcp</code> (streamable HTTP), so an MCP client can browse folders, drive the viewer, read what it shows and change settings. It offers 58 tools (the raw <code>call_method</code> tool stays hidden unless its setting is on), each annotated as read-only or not, and rsimgv must be running with a window open.</p>
 <ul>
   <li><strong>Look:</strong> <code>get_status</code> is the place to start, then <code>view_info</code>, <code>view_screenshot</code>, <code>get_thumbnails</code>, file information and state, the playlist and the marked files.</li>
   <li><strong>Browse and view:</strong> list and search files, open folders, step through them, open items, and control the picture and video viewer, slideshow and playlist.</li>
-  <li><strong>Everything else:</strong> <code>list_actions</code> finds an action and <code>run_action</code> runs it. Actions that open dialogs, quit, need a pointer or depend on keyboard focus are refused, and plugin and remote control settings cannot be changed. Playback moves have two tools: <code>video_playback</code>'s <code>seek</code> is relative to the current position, while <code>seek_to</code> goes to an absolute position from the start.</li>
+  <li><strong>Everything else:</strong> <code>list_actions</code> finds an action and <code>run_action</code> runs it. Actions that open dialogs, quit, need a pointer or depend on keyboard focus are refused, and plugin and remote control settings cannot be changed. Playback moves have two tools: <code>seek</code> goes to an absolute position in seconds from the start (94 is 1:34), while <code>seek_relative</code> moves by seconds from the current position; <code>video_playback</code>'s <code>seek</code> and <code>seek_relative</code> commands mirror them.</li>
 </ul>
 <p>Connect Claude Code with:</p>
 <pre><code>claude mcp add --transport http rsimgv http://127.0.0.1:8765/mcp</code></pre>
