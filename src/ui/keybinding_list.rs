@@ -396,11 +396,11 @@ mod imp {
     impl WidgetImpl for KeybindingList {}
     impl BoxImpl for KeybindingList {}
 
-    /// The actions in the picker's order: by group, in the order `GROUPS` lists them, and in the catalogue's order
-    /// within a group. The picker's indices refer to this list.
+    /// The actions in the picker's order: by group, in the order `GROUPS` lists them, and within a group by
+    /// friendly name. The picker's indices refer to this list.
     pub(super) fn picker_actions() -> Vec<&'static ActionInfo> {
         let mut actions = all();
-        actions.sort_by_key(|action| group_rank(action.group()));
+        actions.sort_by_cached_key(|action| (group_rank(action.group()), action.label.to_lowercase()));
         actions
     }
 
@@ -1168,5 +1168,21 @@ mod tests {
                 Some("last"),
             ]
         );
+    }
+
+    #[test]
+    fn picker_actions_stand_by_group_then_friendly_name() {
+        let actions = imp::picker_actions();
+        let rank = |action: &ActionInfo| GROUPS.iter().position(|(label, _)| *label == action.group()).unwrap_or(usize::MAX);
+        for (a, b) in actions.iter().zip(actions.iter().skip(1)) {
+            assert!(
+                (rank(a), a.label.to_lowercase()) <= (rank(b), b.label.to_lowercase()),
+                "{} ({}) stands after {} ({})",
+                b.label,
+                b.group(),
+                a.label,
+                a.group()
+            );
+        }
     }
 }
