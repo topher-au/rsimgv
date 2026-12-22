@@ -1018,7 +1018,7 @@
                                 </child>
                                 <child>
                                   <object class="AdwSwitchRow" id="thumbnail_bar_names_row">
-                                    <property name="title">Show file names</property>
+                                    <property name="title">Show filenames</property>
                                     <property name="subtitle">Under each thumbnail, shortened to fit its width</property>
                                   </object>
                                 </child>
