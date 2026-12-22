@@ -1172,6 +1172,26 @@ mod tests {
 
     #[test]
     fn picker_actions_stand_by_group_then_friendly_name() {
+        // The groups stand in the order their contexts stand in the bindings list: Global's Application
+        // first, then Browsing's File Browser, Viewer's Media Viewer (with its Thumbnail Bar), Picture's
+        // Image Viewer, Video's Video Viewer, then Playlist, then Folder Tree.
+        assert_eq!(
+            GROUPS.iter().map(|(label, _)| *label).collect::<Vec<_>>(),
+            [
+                "Application",
+                "Window",
+                "Navigation",
+                "Active Context",
+                "File Browser",
+                "Thumbnail Bar",
+                "Media Viewer",
+                "Image Viewer",
+                "Video Viewer",
+                "Playlist",
+                "Folder Tree",
+                "Scripts and Plugins",
+            ]
+        );
         let actions = imp::picker_actions();
         let rank = |action: &ActionInfo| GROUPS.iter().position(|(label, _)| *label == action.group()).unwrap_or(usize::MAX);
         for (a, b) in actions.iter().zip(actions.iter().skip(1)) {

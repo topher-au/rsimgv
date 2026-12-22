@@ -291,19 +291,20 @@ impl ActionInfo {
     }
 }
 
-/// The groups the keybinding editor lists its actions under, broadest first, each with what it holds.
+/// The groups the keybinding editor lists its actions under, in the same order as the contexts they belong to
+/// stand in the bindings list (`Scope::ALL`), each with what it holds.
 pub const GROUPS: &[(&str, &str)] = &[
     ("Application", "Actions that affect the whole app, regardless of the current window or context."),
     ("Window", "Actions that only affect the currently active window."),
     ("Navigation", "Actions that control the location open in the window or tab."),
     ("Active Context", "Actions that control the cursor of the active frame."),
-    ("Folder Tree", "Actions that are only effective when the Folder Tree is active."),
-    ("Playlist", "Actions that are only effective when the Playlist is active."),
     ("File Browser", "Actions that are only effective when the File Browser is active."),
     ("Thumbnail Bar", "Actions that are only effective when the Thumbnail Bar is active."),
     ("Media Viewer", "Actions that are only effective when the Media Viewer is open."),
     ("Image Viewer", "Actions that are only effective when an image is being viewed."),
     ("Video Viewer", "Actions that are only effective when a video is being viewed."),
+    ("Playlist", "Actions that are only effective when the Playlist is active."),
+    ("Folder Tree", "Actions that are only effective when the Folder Tree is active."),
     ("Scripts and Plugins", "Actions to run the configured scripts and the actions installed by plugins."),
 ];
 
