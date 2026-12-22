@@ -588,7 +588,7 @@ const SETTINGS_PREFERENCES: &[(&str, &str)] = &[
     ("viewer/Thumbnails/Thumbnail Bar/Float over the picture", "Viewer › Thumbnails › Float over the picture"),
     ("viewer/Thumbnails/Thumbnail Bar/Keep a floating bar shown", "Viewer › Thumbnails › Keep a floating bar shown"),
     ("viewer/Thumbnails/Thumbnail Bar/Thumbnail size", "Viewer › Thumbnails › Thumbnail size"),
-    ("viewer/Thumbnails/Thumbnail Bar/Show file names", "Viewer › Thumbnails › Show file names"),
+    ("viewer/Thumbnails/Thumbnail Bar/Show filenames", "Viewer › Thumbnails › Show filenames"),
     ("images/Fit and zoom/Fit/Default fit", "Images › Fit and zoom › Default fit"),
     ("images/Fit and zoom/Fit/Maintain fit mode when switching images", "Images › Fit and zoom › Maintain fit mode when switching images"),
     ("images/Fit and zoom/Fit/One-to-one focus", "Images › Fit and zoom › One-to-one focus"),

@@ -118,7 +118,7 @@
     </key>
     <key name="remote-titles" type="b">
       <default>true</default>
-      <summary>Show the title another system, such as Stash, knows a file by in place of its file name, in the browse view, the playlist and the viewer's thumbnail bar</summary>
+      <summary>Show the title another system, such as Stash, knows a file by in place of its file name, in the browse view and the playlist</summary>
     </key>
     <key name="collapse-on-navigate" type="b">
       <default>false</default>
@@ -498,9 +498,14 @@
       <default>80</default>
       <summary>The size of the thumbnails in the viewer's thumbnail bar, in pixels</summary>
     </key>
-    <key name="names" type="b">
-      <default>false</default>
-      <summary>Show each file's name under its thumbnail in the viewer's thumbnail bar, shortened to fit</summary>
+    <key name="names" type="s">
+      <choices>
+        <choice value="none"/>
+        <choice value="filename"/>
+        <choice value="title"/>
+      </choices>
+      <default>'none'</default>
+      <summary>What is shown under each thumbnail in the viewer's thumbnail bar: nothing, the file's name, or the title another system knows it by where it has one, shortened to fit</summary>
     </key>
   </schema>
   <schema id="au.topher.rsimgv.image" path="/au/topher/rsimgv/image/">

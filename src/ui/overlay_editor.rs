@@ -14,7 +14,7 @@ use gtk::{gdk, glib};
 use super::media_overlay::{layout_from_settings, set_preview, Preview};
 use crate::overlay::template::Template;
 use crate::overlay::{
-    sample, CountdownShape, Element, FilenameWrap, IconStyle, Items, Kind, Layout, Overflow, Slot, Visibility, BAR_WIDTH_RANGE, FADE_RANGE, FILENAME_CHARS_RANGE, MIN_SIZE_RANGE, TEXT_ROTATION_RANGE, FONT_SIZE_RANGE, MARGIN_RANGE, SHADOW_BLUR_RANGE, SHADOW_OFFSET_RANGE, STROKE_RANGE, MAX_NOTIFICATIONS_RANGE, PADDING_RANGE, PROPERTIES, RADIUS_RANGE,
+    sample, CountdownShape, Element, FilenameDisplay, FilenameWrap, IconStyle, Items, Kind, Layout, Overflow, Slot, Visibility, BAR_WIDTH_RANGE, FADE_RANGE, FILENAME_CHARS_RANGE, MIN_SIZE_RANGE, TEXT_ROTATION_RANGE, FONT_SIZE_RANGE, MARGIN_RANGE, SHADOW_BLUR_RANGE, SHADOW_OFFSET_RANGE, STROKE_RANGE, MAX_NOTIFICATIONS_RANGE, PADDING_RANGE, PROPERTIES, RADIUS_RANGE,
     SECONDS_RANGE, RING_SIZE_RANGE, RING_WIDTH_RANGE, STATUS_PARTS, RotationFormat, SpeedFormat, TextPosition, ChildAlign, Justify, SPACING_RANGE,
 };
 
@@ -876,6 +876,22 @@ impl Editor {
             });
             group.add(&row);
         }
+        let titles: Vec<&str> = FilenameDisplay::ALL.iter().map(|display| display.title()).collect();
+        let line = adw::ComboRow::builder().title("Display video title under it").model(&gtk::StringList::new(&titles)).build();
+        line.set_selected(FilenameDisplay::ALL.iter().position(|candidate| *candidate == element.filename_display()).unwrap_or(0) as u32);
+        line.connect_selected_notify({
+            let weak = Rc::downgrade(self);
+            let update = update.clone();
+            move |row| {
+                if let Some(editor) = weak.upgrade() {
+                    if let Some(display) = FilenameDisplay::ALL.get(row.selected() as usize) {
+                        editor.edit(|element| element.set_filename_display(*display));
+                        update();
+                    }
+                }
+            }
+        });
+        group.add(&line);
         page.add(&group);
         let icons = adw::ComboRow::builder()
             .title("State icons")
@@ -904,7 +920,7 @@ impl Editor {
         let page = adw::PreferencesPage::new();
         let group = adw::PreferencesGroup::new();
         group.set_title("Text");
-        group.set_description(Some("The line under the status. Turn it on with Filename under it, on the Status tab."));
+        group.set_description(Some("The line under the status. Turn it on with Display video title under it, on the Status tab."));
 
         let template = adw::EntryRow::builder().title("Filename template").text(element.filename_template.as_str()).build();
         template.connect_changed({

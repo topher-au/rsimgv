@@ -31,7 +31,7 @@ use crate::mpv::framing::{CropRect, Framing};
 use super::backdrop::Backdrop;
 use super::media_overlay::{clock, fraction, Frame, MediaOverlay};
 use crate::overlay::{Layout, Trigger, TRIGGERS};
-use super::thumbnail_bar::ThumbnailBar;
+use super::thumbnail_bar::{LabelDisplay, ThumbnailBar};
 use crate::vfs::{self, Location};
 
 mod timed_settings;
@@ -135,11 +135,13 @@ impl Default for ControlsLayout {
     }
 }
 
-/// How wide the controls are in a frame `frame_width` wide, when they need `natural` pixels.
-fn controls_width(frame_width: f64, natural: f64, layout: &ControlsLayout) -> f64 {
+/// How wide the controls are in a frame `frame_width` wide, when they need `natural` pixels and at least `minimum`:
+/// never narrower than the minimum the content needs (a dragged-in width below it would squeeze the buttons), and
+/// never wider than the room the frame leaves, which is the minimum itself when even that does not fit.
+fn controls_width(frame_width: f64, minimum: f64, natural: f64, layout: &ControlsLayout) -> f64 {
     let room = (frame_width - 2.0 * CONTROLS_EDGE).max(1.0);
     let width = if layout.width > 0.0 { frame_width * layout.width } else { natural };
-    width.min(room)
+    width.max(minimum.min(room)).min(room)
 }
 
 /// The left and top of controls `size` big in a frame `frame` big, centred where the layout says and kept within the frame.
@@ -170,6 +172,8 @@ const HEAT_MAX: f64 = 100.0;
 const SKIP_PEEK: std::time::Duration = std::time::Duration::from_millis(2000);
 /// How long the playback speed has to stay put before SVP is rebuilt for it, as each rebuild holds up the video.
 const SVP_SPEED_SETTLE: std::time::Duration = std::time::Duration::from_millis(300);
+/// How long a screenshot may wait for the player before it gives up, as its reply should come with the next frame.
+const SCREENSHOT_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
 /// How long, in milliseconds, a video waits to start by default after the viewer steps to it.
 const DEFAULT_VIDEO_START_DELAY: u64 = 150;
 
@@ -681,6 +685,8 @@ mod imp {
         pub(super) watch_rating: Cell<Option<u8>>,
         /// What another system knows of the item shown, looked up through its filesystem, if it was asked.
         pub(super) enrichment: RefCell<Option<vfs::Enrichment>>,
+        /// The title another system knows the item shown by, from its metadata or its enrichment, for the overlay's `title`.
+        pub(super) status_title: RefCell<Option<String>>,
         /// Where the video controls sit, and the drag that is moving them, with the layout and width it started from.
         pub(super) controls_layout: Cell<ControlsLayout>,
         pub(super) controls_drag: Cell<Option<(ControlsDrag, ControlsLayout, f64)>>,
@@ -1125,14 +1131,9 @@ impl MediaViewer {
         self.imp().thumbnail_bar.set_thumbnail_size(size);
     }
 
-    /// Shows the file name under each thumbnail, or not.
-    pub fn set_thumbnail_names(&self, shown: bool) {
-        self.imp().thumbnail_bar.set_names(shown);
-    }
-
-    /// Names each thumbnail by the title another system knows its file by where it has one, or by its file name.
-    pub fn set_remote_titles(&self, shown: bool) {
-        self.imp().thumbnail_bar.set_remote_titles(shown);
+    /// Shows `display` under each thumbnail in the thumbnail bar: nothing, the file name, or its title.
+    pub fn set_thumbnail_label_display(&self, display: LabelDisplay) {
+        self.imp().thumbnail_bar.set_names(display);
     }
 
     /// Shows the thumbnail bar for a moment, then leaves it to the pointer.
@@ -2527,15 +2528,16 @@ impl MediaViewer {
             "performers",
             imp.status_performers.label().to_string().strip_prefix("Performers: ").unwrap_or_default().to_owned(),
         );
+        if let Some(title) = imp.status_title.borrow().as_ref().filter(|title| !title.is_empty()) {
+            values.insert("title", title.clone());
+        }
         let (views, watched) = self.watch_totals();
         values.insert("views", views.to_string());
-        values.insert(
-            "rating",
-            imp.watch_rating
-                .get()
-                .or_else(|| imp.enrichment.borrow().as_ref().and_then(|enriched| enriched.rating))
-                .map_or_else(String::new, rating_text),
-        );
+        let rating = imp.watch_rating.get().or_else(|| imp.enrichment.borrow().as_ref().and_then(|enriched| enriched.rating));
+        values.insert("rating", rating.map_or_else(String::new, rating_text));
+        if let Some(rating) = rating {
+            values.insert("rating-percent", rating.to_string());
+        }
         values.insert("watch-time", format_duration(watched));
         // The history as the widget shows it, each part left out while the settings do not count it, or it is empty.
         let history = imp.history.get();
@@ -2555,9 +2557,6 @@ impl MediaViewer {
             if !parts.is_empty() {
                 values.insert("history", parts.join("  "));
             }
-        }
-        if let Some(rating) = imp.watch_rating.get() {
-            values.insert("rating-percent", rating.to_string());
         }
         if is_favourite(&path) {
             values.insert("favourite", "yes".to_owned());
@@ -2810,7 +2809,11 @@ impl MediaViewer {
                     ControlsDrag::ResizeLeft | ControlsDrag::ResizeRight => {
                         // The controls grow around their centre, so the edge moves half as far as the width changes.
                         let grow = if matches!(mode, ControlsDrag::ResizeRight) { 2.0 * dx } else { -2.0 * dx };
-                        layout.width = ((start_width + grow) / frame_width).clamp(CONTROLS_MIN_WIDTH, 1.0);
+                        // No narrower than the content needs, when the frame has room for that; `controls_width` keeps it so.
+                        let (minimum, _, _, _) = imp.controls.measure(gtk::Orientation::Horizontal, -1);
+                        let room = (frame_width - 2.0 * CONTROLS_EDGE).max(1.0);
+                        let floor_share = if f64::from(minimum) <= room { (f64::from(minimum) / frame_width).max(CONTROLS_MIN_WIDTH) } else { CONTROLS_MIN_WIDTH };
+                        layout.width = ((start_width + grow) / frame_width).clamp(floor_share, 1.0);
                     }
                 }
                 imp.controls_layout.set(layout);
@@ -2884,9 +2887,12 @@ impl MediaViewer {
             return None;
         }
         let layout = imp.controls_layout.get();
-        let (_, natural, _, _) = imp.controls.measure(gtk::Orientation::Horizontal, -1);
-        let width = controls_width(frame.0, f64::from(natural), &layout);
-        let (_, height, _, _) = imp.controls.measure(gtk::Orientation::Vertical, width.ceil() as i32);
+        let (minimum, natural, _, _) = imp.controls.measure(gtk::Orientation::Horizontal, -1);
+        let width = controls_width(frame.0, f64::from(minimum), f64::from(natural), &layout);
+        // Measuring for a width below the minimum GTK warns about and clamps to the minimum anyway, so ask at the
+        // minimum when the frame itself is narrower than the controls need.
+        let height_width = width.max(f64::from(minimum)).ceil() as i32;
+        let (_, height, _, _) = imp.controls.measure(gtk::Orientation::Vertical, height_width);
         let height = f64::from(height);
         let (x, y) = controls_origin(frame, (width, height), &layout);
         Some((x, y, width, height))
@@ -2915,9 +2921,37 @@ impl MediaViewer {
     pub fn screenshot(&self) -> Option<gdk::Texture> {
         let imp = self.imp();
         let Some(media) = imp.media.borrow().clone() else { return imp.canvas.texture() };
-        // mpv captures the frame itself, at the video's own size.
+        // mpv captures the frame itself, at the video's own size. The capture is asked for without waiting
+        // and waited for in a nested loop instead, so the events it waits behind (a seek landing, the frame
+        // after it) keep being read while it is outstanding: waiting on the player outright here froze the
+        // whole application after a seek, as the player could not finish the capture until this thread had
+        // read those events and let the frame be rendered.
         if let Some(stream) = media.downcast_ref::<crate::mpv::MpvStream>() {
-            return stream.screenshot();
+            let loop_ = glib::MainLoop::new(None, false);
+            let captured = std::rc::Rc::new(RefCell::new(None::<Option<gdk::Texture>>));
+            let timeout_loop = loop_.clone();
+            let timeout = glib::timeout_add_local_once(SCREENSHOT_WAIT, move || {
+                timeout_loop.quit();
+            });
+            let (done_loop, done) = (loop_.clone(), captured.clone());
+            stream.screenshot_async(move |texture| {
+                *done.borrow_mut() = Some(texture);
+                done_loop.quit();
+            });
+            if captured.borrow().is_none() {
+                // Let go of the GIL while waiting, if this thread holds it (a plugin asking over the
+                // idle pump does): the player's VapourSynth filter runs Python in this same interpreter,
+                // and a seek landing can need it at once, so holding it here would leave the seek -- and
+                // this capture behind it -- waiting on this thread itself.
+                #[cfg(feature = "python")]
+                if pyo3::Python::try_attach(|py| py.detach(|| loop_.run())).is_none() {
+                    loop_.run();
+                }
+                #[cfg(not(feature = "python"))]
+                loop_.run();
+            }
+            unsafe { glib::ffi::g_source_remove(timeout.as_raw()) };
+            return captured.borrow_mut().take().flatten();
         }
         let frame = media.current_image();
         if let Ok(texture) = frame.clone().downcast::<gdk::Texture>() {
@@ -3353,21 +3387,30 @@ impl MediaViewer {
         imp.status_performers.set_label("");
         imp.status_performers.set_visible(false);
         *imp.enrichment.borrow_mut() = None;
+        *imp.status_title.borrow_mut() = None;
         // The file is read on a worker, so a slow or remote file does not hold up the viewer. What another
         // system knows of it is looked up there too, by what the file is: a local file Stash also has is found
         // by its hash, and its tags, performers, rating and watching there fill in what rsimgv does not hold.
         let stat_path = path.clone();
         let weak = self.downgrade();
         glib::spawn_future_local(async move {
-            let stat = vfs::stat(&stat_path).await.map(|file| (file.size, file.modified.unwrap_or_default(), file.tags, file.performers));
+            let stat = vfs::stat(&stat_path).await.map(|file| (file.size, file.modified.unwrap_or_default(), file.tags, file.performers, file.title));
             let enriched = vfs::enrich(&stat_path).await;
             let Some(viewer) = weak.upgrade() else { return };
             if viewer.shown_path().as_ref() != Some(&path) {
                 return;
             }
             *viewer.imp().enrichment.borrow_mut() = enriched.clone();
+            *viewer.imp().status_title.borrow_mut() = enriched
+                .as_ref()
+                .and_then(|enriched| enriched.title.clone())
+                .map(|title| title.trim().to_owned())
+                .filter(|title| !title.is_empty());
             // The file is only shown if it is still the one shown when its stat returns.
-            if let Ok((size, mtime, tags, performers)) = stat {
+            if let Ok((size, mtime, tags, performers, title)) = stat {
+                if let Some(title) = title.map(|title| title.trim().to_owned()).filter(|title| !title.is_empty()) {
+                    *viewer.imp().status_title.borrow_mut() = Some(title);
+                }
                 let tags = if tags.is_empty() {
                     enriched.as_ref().map_or_else(Vec::new, |enriched| enriched.tags.clone())
                 } else {
@@ -3847,6 +3890,7 @@ impl MediaViewer {
         imp.watch_hash.take();
         imp.watch_rating.set(None);
         imp.enrichment.borrow_mut().take();
+        imp.status_title.borrow_mut().take();
         imp.watch_stored.set((0, 0.0));
         imp.watch_session.set(WatchSession::default());
         imp.watch_last_tick.set(None);

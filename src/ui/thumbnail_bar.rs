@@ -42,6 +42,30 @@ const BADGE_MAX: i32 = 32;
 const BADGE_MIN: i32 = 12;
 
 /// The size of the heart on a thumbnail `thumbnail` pixels across: a quarter of it, so a small thumbnail is not covered.
+/// What is shown under each thumbnail: nothing, the file's name, or the title another system knows it by where it has one.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum LabelDisplay {
+    #[default]
+    None,
+    Filename,
+    Title,
+}
+
+impl LabelDisplay {
+    /// The display named `name`, as the settings name it; anything else is `None`.
+    pub fn from_name(name: &str) -> Self {
+        match name {
+            "filename" => Self::Filename,
+            "title" => Self::Title,
+            _ => Self::None,
+        }
+    }
+
+    /// Whether anything is shown under the thumbnail.
+    fn shown(self) -> bool {
+        self != Self::None
+    }
+}
 fn badge_size(thumbnail: i32) -> i32 {
     (thumbnail / 4).clamp(BADGE_MIN, BADGE_MAX)
 }
@@ -84,11 +108,8 @@ mod imp {
         /// Whether the close button is wanted, as the bar being floated and not pinned hides it. It is also left out when
         /// the bar is too thin for it.
         pub(super) close_wanted: Cell<bool>,
-        /// Whether each thumbnail has its file name under it, shared with the factory.
-        pub(super) names: Rc<Cell<bool>>,
-        /// Whether each thumbnail is named by the title another system knows its file by, where it has
-        /// one, shared with the factory.
-        pub(super) remote_titles: Rc<Cell<bool>>,
+        /// What is shown under each thumbnail, shared with the factory.
+        pub(super) names: Rc<Cell<LabelDisplay>>,
         /// Which item is shown out of how many, as `3 / 120`.
         pub(super) counter: RotatedLabel,
         /// Whether the bar is being dragged to another side.
@@ -120,11 +141,10 @@ mod imp {
             let rows = Rc::new(RefCell::new(Vec::new()));
             let shown = Rc::new(Cell::new(None));
             let stamps = Rc::new(RefCell::new(HashMap::new()));
-            let names = Rc::new(Cell::new(false));
-            let remote_titles = Rc::new(Cell::new(true));
+            let names = Rc::new(Cell::new(LabelDisplay::None));
             let list = gtk::ListView::new(
                 Some(selection.clone()),
-                Some(factory(size.clone(), rows.clone(), shown.clone(), stamps.clone(), names.clone(), remote_titles.clone())),
+                Some(factory(size.clone(), rows.clone(), shown.clone(), stamps.clone(), names.clone())),
             );
             list.set_single_click_activate(true);
             list.add_css_class("thumbnail-bar-list");
@@ -199,7 +219,6 @@ mod imp {
                 overlay_button,
                 close_wanted: Cell::new(true),
                 names,
-                remote_titles,
                 counter,
                 dragging: Cell::new(false),
                 resizing: Cell::new(None),
@@ -484,28 +503,18 @@ impl ThumbnailBar {
         self.update_header();
     }
 
-    /// Names each thumbnail by the title another system knows its file by where it has one, looked up where
-    /// it is not known yet, or by its file name.
-    pub fn set_remote_titles(&self, shown: bool) {
-        let imp = self.imp();
-        if imp.remote_titles.replace(shown) == shown {
-            return;
-        }
-        self.refresh_thumbnails();
-    }
 
-    /// Shows the file name under each thumbnail, ellipsized to the thumbnail's width, or leaves it out.
-    pub fn set_names(&self, shown: bool) {
+
+    /// Shows `display` under each thumbnail, ellipsized to the thumbnail's width: nothing, the file name, or the
+    /// title another system knows its file by where it has one, looked up where it is not known yet.
+    pub fn set_names(&self, display: LabelDisplay) {
         let imp = self.imp();
-        if imp.names.replace(shown) == shown {
+        if imp.names.replace(display) == display {
             return;
         }
-        imp.rows.borrow_mut().retain(|row| {
-            let Some(label) = row.upgrade().and_then(|row| label_of(&row)) else { return false };
-            label.set_visible(shown);
-            true
-        });
-        // The bar is taller, or wider, with the names, so the thumbnails are fitted to it again.
+        // Rebinding rewrites each label as the new display asks. The bar is taller, or wider, with the
+        // text under the thumbnails, so the thumbnails are fitted to it again.
+        self.refresh_thumbnails();
         self.update_header();
         self.queue_resize();
     }
@@ -637,7 +646,6 @@ impl ThumbnailBar {
             imp.shown.clone(),
             imp.stamps.clone(),
             imp.names.clone(),
-            imp.remote_titles.clone(),
         )));
         if let Some(position) = (imp.selection.selected() != gtk::INVALID_LIST_POSITION).then(|| imp.selection.selected()) {
             imp.list.scroll_to(position, gtk::ListScrollFlags::NONE, None);
@@ -937,11 +945,11 @@ fn factory(
     rows: Rc<RefCell<Vec<glib::WeakRef<gtk::ListItem>>>>,
     shown: Rc<Cell<Option<u32>>>,
     stamps: Rc<RefCell<HashMap<Location, i64>>>,
-    names: Rc<Cell<bool>>,
-    remote_titles: Rc<Cell<bool>>,
+    names: Rc<Cell<LabelDisplay>>,
 ) -> gtk::SignalListItemFactory {
     let factory = gtk::SignalListItemFactory::new();
     let setup_size = size.clone();
+    let bind_names = names.clone();
     let setup_names = names;
     factory.connect_setup(move |_, item| {
         let Some(item) = item.downcast_ref::<gtk::ListItem>() else { return };
@@ -953,13 +961,13 @@ fn factory(
             .height_request(pixels)
             .build();
         image.add_css_class("thumbnail");
-        // The file name goes under the thumbnail, ellipsized to its width: the label asks for almost no width of its own,
+        // The display goes under the thumbnail, ellipsized to its width: the label asks for almost no width of its own,
         // so the row is as wide as the thumbnail.
         let name = gtk::Label::builder()
             .ellipsize(gtk::pango::EllipsizeMode::Middle)
             .max_width_chars(1)
             .xalign(0.5)
-            .visible(setup_names.get())
+            .visible(setup_names.get().shown())
             .css_classes(["caption", "thumbnail-name"])
             .build();
         // A favourite has a heart in the thumbnail's upper right corner, overlaid on its picture.
@@ -997,22 +1005,20 @@ fn factory(
         let video = is_video(&path);
         image.set_icon_name(Some(if video { "video-x-generic-symbolic" } else { "image-x-generic-symbolic" }));
         let file_name = path.file_name().map(|name| name.to_string_lossy().into_owned());
-        // Named by its remote title where remote titles are shown and one is known, looked up where it is not.
-        let known = crate::fs::remote_title(&path);
-        let shown_name = (remote_titles.get() && known.is_some())
-            .then(|| known.clone().flatten())
-            .flatten()
-            .or_else(|| file_name.clone());
+        // Named by its remote title where titles are displayed and one is known, looked up where it is not.
+        let display = bind_names.get();
+        let known = (display == LabelDisplay::Title).then(|| crate::fs::remote_title(&path)).flatten();
+        let shown_name = known.clone().flatten().or_else(|| file_name.clone());
         image.set_tooltip_text(shown_name.as_deref());
         if let Some(label) = label_of(item) {
             label.set_label(shown_name.as_deref().unwrap_or_default());
         }
-        if remote_titles.get() && known.is_none() {
+        if display == LabelDisplay::Title && known.is_none() {
             let (weak_item, wanted_path) = (item.downgrade(), path.clone());
-            let titles = remote_titles.clone();
+            let titles = bind_names.clone();
             crate::vfs::request_remote_title(&path, move |title| {
                 let Some(title) = title else { return };
-                if !titles.get() {
+                if titles.get() != LabelDisplay::Title {
                     return;
                 }
                 let Some(item) = weak_item.upgrade() else { return };

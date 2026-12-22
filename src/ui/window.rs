@@ -28,6 +28,7 @@ use super::{CursorMove, Level, Message};
 use super::message_overlay::MessageId;
 use super::keybinds_overlay::KeybindsOverlay;
 use super::playlist_panel::{stamp, PlaylistPanel, SortColumn};
+use super::thumbnail_bar::LabelDisplay;
 use crate::media::zoom::ZOOM_STEP;
 use crate::media::orientation::Orientation;
 use crate::fs::caches::{self, Cache};
@@ -526,7 +527,7 @@ impl Window {
                     settings.boolean("viewer.thumbnail-bar.pinned"),
                 );
                 window.imp().viewer.set_thumbnail_size(settings.int("viewer.thumbnail-bar.size"));
-                window.imp().viewer.set_thumbnail_names(settings.boolean("viewer.thumbnail-bar.names"));
+                window.imp().viewer.set_thumbnail_label_display(LabelDisplay::from_name(&settings.string("viewer.thumbnail-bar.names")));
             }
         };
         apply_thumbnail_bar(settings, "viewer.thumbnail-bar.side");
@@ -540,16 +541,13 @@ impl Window {
         ] {
             handlers.borrow_mut().push(settings.connect_changed(key, apply_thumbnail_bar.clone()));
         }
-        // Remote titles are shown in the browse view through its bound property, and here in the playlist
-        // and the viewer's thumbnail bar, which have no such property.
-        imp.viewer.set_remote_titles(settings.boolean("browse.remote-titles"));
+        // Remote titles are shown in the browse view through its bound property, and here in the playlist,
+        // which has no such property. The thumbnail bar has its own choice, under Show filenames.
         handlers.borrow_mut().push(settings.connect_changed("browse.remote-titles", {
             let weak = window.downgrade();
-            move |settings, _| {
+            move |_settings, _| {
                 let Some(window) = weak.upgrade() else { return };
-                let on = settings.boolean("browse.remote-titles");
                 for other in window.app_windows() {
-                    other.imp().viewer.set_remote_titles(on);
                     if let Some(panel) = other.imp().playlist_panel.get() {
                         panel.refresh();
                     }

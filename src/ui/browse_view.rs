@@ -230,7 +230,7 @@ fn rating_at(path: &Location) -> Option<u8> {
 
 /// The value a custom text's template reads for `name`, for `entry`: the fields' own values where it
 /// names one (`duration`, `codec`, ...), and besides them `name` and `filename` for the file's name,
-/// `title` for its defined title, `created` for its creation time, `width` and `height`, and the raw
+/// `title`, `tags` and `performers` for what another system knows the file by, `created` for its creation time, `width` and `height`, and the raw
 /// counts `views`, `watched` (seconds) and `rating`, so conditions can compare them as numbers, such
 /// as `${?views!=0:${views} views}`. A name with no value is `None`, which a fallback or a condition
 /// reads as its absence.
@@ -251,6 +251,8 @@ fn template_value(name: &str, entry: &FileEntry, metadata: Option<&MediaMetadata
         "views" => watch_totals(entry.location()).map(|(views, _)| views.to_string()),
         "watched" => watch_totals(entry.location()).map(|(_, seconds)| seconds.round() as u64).map(|seconds| seconds.to_string()),
         "rating" => rating_at(entry.location()).or_else(|| entry.rating()).map(|rating| rating.to_string()),
+        "tags" => (!entry.tags().is_empty()).then(|| entry.tags().join(", ")),
+        "performers" => (!entry.performers().is_empty()).then(|| entry.performers().join(", ")),
         "size" => field(&InfoField::Size),
         "modified" => field(&InfoField::Modified),
         "resolution" => field(&InfoField::Resolution),

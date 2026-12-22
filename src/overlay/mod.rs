@@ -39,6 +39,7 @@ pub const PROPERTIES: &[(&str, &str)] = &[
     ("rating", "The item's rating as stars, such as ★★★☆☆, or nothing if it has none"),
     ("rating-percent", "The item's rating from 1 to 100, or nothing if it has none"),
     ("favourite", "yes, while the item is a favourite"),
+    ("title", "The item's title, as another system knows it, or nothing if it has none"),
     ("tags", "The item's tags, as another system knows them, separated by commas, or nothing if it has none"),
     ("performers", "The item's performers, as another system knows them, separated by commas, or nothing if it has none"),
     ("history", "The views and the watch time as 👁 3 views and ⏱ viewed 2m 50s, leaving out what the history settings do not count"),
@@ -72,6 +73,7 @@ pub fn sample(name: &str) -> Option<String> {
         "volume" => "80",
         "fps" => "29.97",
         "filename" => "example.mp4",
+        "title" => "A Title",
         "path" => "/home/user/Videos/example.mp4",
         "playlist-pos" => "3",
         "playlist-count" => "12",
@@ -516,16 +518,15 @@ pub fn rotation_name(degrees: u16) -> &'static str {
 /// The template that writes a volume display's text: the level, a mute icon, or `---` for a video with no sound.
 const VOLUME_TEXT: &str = "${?no-audio:---}${!no-audio:${?mute:\u{1f507}}${!mute:${volume}%}}";
 
-/// The parts a media status element can show, in the order it writes them. The state is an icon and the filename a line
-/// under the text, so neither is in the text. The percent and the speed are written together, as `(20% @ 0.2x)`, or
-/// whichever of them there is.
+/// The parts a media status element can show in its text, in the order it writes them. The state is an icon and the
+/// filename a line under the text, so neither is in the text. The percent and the speed are written together, as
+/// `(20% @ 0.2x)`, or whichever of them there is.
 pub const STATUS_PARTS: &[(&str, &str)] = &[
     ("state", "State icon"),
     ("time", "Time"),
     ("percent", "Percent"),
     ("speed", "Speed"),
     ("volume", "Volume"),
-    ("filename", "Filename under it"),
 ];
 
 /// How a media status writes the time, and the percent and the speed beside it.
@@ -578,8 +579,31 @@ impl FilenameWrap {
     }
 }
 
+/// What a media status shows under its text: nothing, the file's name, or the title another system knows it by.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum FilenameDisplay {
+    #[default]
+    None,
+    Filename,
+    Title,
+}
+
+impl FilenameDisplay {
+    pub const ALL: [FilenameDisplay; 3] = [Self::None, Self::Filename, Self::Title];
+
+    pub fn title(self) -> &'static str {
+        match self {
+            Self::None => "Do not show",
+            Self::Filename => "Display as filename",
+            Self::Title => "Display as title",
+        }
+    }
+}
+
 /// The filename template, and how many characters wide its line goes before it wraps or is shortened.
 pub const DEFAULT_FILENAME_TEMPLATE: &str = "${filename}";
+/// The filename template that shows the item's title, falling back to its file name.
+pub const TITLE_TEMPLATE: &str = "${title:${filename}}";
 pub const FILENAME_CHARS_RANGE: (i32, i32) = (10, 200);
 /// How see-through a filename line is unless the element says otherwise.
 pub const DEFAULT_FILENAME_OPACITY: f64 = 0.75;
@@ -909,6 +933,30 @@ impl Element {
     /// Whether a media status shows the playback state as an icon, and the filename under its text.
     pub fn shows_part(&self, part: &str) -> bool {
         self.parts.iter().any(|shown| shown == part)
+    }
+
+    /// What the media status shows under its text, from the filename part and its template: a template
+    /// naming a title shows the title where the item has one, and its file name otherwise.
+    pub fn filename_display(&self) -> FilenameDisplay {
+        if !self.shows_part("filename") {
+            FilenameDisplay::None
+        } else if self.filename_template.contains("${title") {
+            FilenameDisplay::Title
+        } else {
+            FilenameDisplay::Filename
+        }
+    }
+
+    /// Shows `display` under the media status's text, setting the filename template as it asks.
+    pub fn set_filename_display(&mut self, display: FilenameDisplay) {
+        match display {
+            FilenameDisplay::None => self.parts.retain(|part| part != "filename"),
+            FilenameDisplay::Filename => self.filename_template = DEFAULT_FILENAME_TEMPLATE.to_owned(),
+            FilenameDisplay::Title => self.filename_template = TITLE_TEMPLATE.to_owned(),
+        }
+        if display != FilenameDisplay::None && !self.shows_part("filename") {
+            self.parts.push("filename".to_owned());
+        }
     }
 
     fn to_json(&self) -> Value {
