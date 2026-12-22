@@ -589,21 +589,22 @@ glib::wrapper! {
         @implements gtk::Accessible, gtk::Buildable, gtk::ConstraintTarget, gtk::Orientable;
 }
 
-/// How two bindings order in the list: by context first, as the subheadings show them, then within a context by
-/// the action's full name, then its friendly name, then the parameter the binding passes, then its chord.
-fn binding_order(a: &(&'static ActionInfo, Binding), b: &(&'static ActionInfo, Binding)) -> std::cmp::Ordering {
-    let ((action_a, binding_a), (action_b, binding_b)) = (a, b);
-    imp::scope_rank(binding_a.context)
-        .cmp(&imp::scope_rank(binding_b.context))
-        .then_with(|| action_a.name.cmp(action_b.name))
-        .then_with(|| action_a.label.to_lowercase().cmp(&action_b.label.to_lowercase()))
-        .then_with(|| parameter_order(action_a, binding_a, binding_b))
-        .then_with(|| binding_a.chord.cmp(&binding_b.chord))
+/// Sorts bindings into the list's order: by context first, as the subheadings show them, then within a context
+/// by friendly name, then by the parameter the binding passes, then by its chord.
+fn sort_bindings(bindings: &mut Vec<(&'static ActionInfo, Binding)>) {
+    bindings.sort_by(|a, b| {
+        let ((action_a, binding_a), (action_b, binding_b)) = (a, b);
+        imp::scope_rank(binding_a.context)
+            .cmp(&imp::scope_rank(binding_b.context))
+            .then_with(|| action_a.label.to_lowercase().cmp(&action_b.label.to_lowercase()))
+            .then_with(|| parameter_order(action_a, binding_a, binding_b))
+            .then_with(|| binding_a.chord.cmp(&binding_b.chord))
+    });
 }
 
 /// How the parameters two bindings of one action pass order: a chosen target by its friendly title, a passed
-/// value numerically, and a script or notification message alphabetically. Only reached for one action, whose
-/// bindings take at most one of these.
+/// value numerically, and a script or notification message alphabetically. The action is the first binding's,
+/// which is the same action whenever the friendly names being compared are one action's.
 fn parameter_order(action: &ActionInfo, a: &Binding, b: &Binding) -> std::cmp::Ordering {
     if let Some(info) = target_info(action.name) {
         return info.title(a.target.as_deref()).to_lowercase().cmp(&info.title(b.target.as_deref()).to_lowercase());
@@ -620,6 +621,7 @@ fn parameter_order(action: &ActionInfo, a: &Binding, b: &Binding) -> std::cmp::O
     };
     scripted(a).cmp(&scripted(b))
 }
+
 impl KeybindingList {
     /// The editor, showing the bindings in the live table.
     pub fn new() -> Self {
@@ -642,9 +644,9 @@ impl KeybindingList {
                 bindings.push((action, binding));
             }
         }
-        // The bindings go context by context; within a context, by the action's full name, then its friendly
-        // name, then the parameter it passes, as the headers show them (see `binding_order`).
-        bindings.sort_by(binding_order);
+        // The bindings go context by context; within a context, by friendly name, then by the parameter it
+        // passes, as the headers show them (see `sort_bindings`).
+        sort_bindings(&mut bindings);
         for (action, binding) in &bindings {
             let clashes = keybindings::with_table(|table| table.conflicts(action.name, &binding.chord, binding.context));
             list.append(&self.binding_row(action, binding, &clashes));
@@ -1117,7 +1119,7 @@ mod tests {
     }
 
     #[test]
-    fn bindings_order_by_context_then_name_then_parameter() {
+    fn bindings_order_by_context_then_friendly_name_then_parameter() {
         let extend = action("cursor.extend");
         let movement = action("cursor.move");
         let mut rows = vec![
@@ -1126,15 +1128,15 @@ mod tests {
             (movement, binding("up", Scope::Global, Some("up"))),
             (extend, binding("shift+page_up", Scope::Browse, Some("page-up"))),
         ];
-        rows.sort_by(binding_order);
+        sort_bindings(&mut rows);
         let ordered: Vec<(&str, Option<&str>)> =
             rows.iter().map(|(action, binding)| (action.name, binding.target.as_deref())).collect();
         assert_eq!(
             ordered,
             vec![
                 ("cursor.move", Some("up")),            // its context's subheading first
-                ("cursor.extend", Some("page-up")),     // then by full action name within the subheading,
-                ("cursor.extend", Some("up")),          // its bindings by parameter, Page Up before Up
+                ("cursor.extend", Some("page-up")),     // then by friendly name within it, Extend Selection
+                ("cursor.extend", Some("up")),          // before Move Cursor; its bindings by parameter
                 ("cursor.move", Some("down")),
             ]
         );
