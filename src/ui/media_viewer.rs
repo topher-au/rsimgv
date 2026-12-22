@@ -2385,6 +2385,28 @@ impl MediaViewer {
         }
     }
 
+    /// Goes to 'micros' from the start of the video, and shows how far it has got.
+    pub fn seek_to(&self, micros: i64) -> Option<i64> {
+        let imp = self.imp();
+        // Where the position stands now, counting a skip still on its way as already made: which way the
+        // overlay's direction arrow points after the move.
+        let seeking = imp.media.borrow().as_ref().is_some_and(|media| media.is_seeking());
+        let current = imp
+            .seek_landing
+            .get()
+            .filter(|_| seeking)
+            .map(|(target, _)| target)
+            .unwrap_or_else(|| imp.media.borrow().as_ref().map_or(0, |media| media.timestamp()));
+        let target = imp.controls.seek_to_position(micros)?;
+        let now = std::time::Instant::now();
+        imp.seek_landing.set(Some((target, now)));
+        self.note_change(Trigger::Seek);
+        self.peek_controls();
+        imp.seek_forward.set(target >= current);
+        self.refresh_overlay();
+        Some(target)
+    }
+
     /// Brings the video controls up for a moment, so the position slider shows where a skip went.
     fn peek_controls(&self) {
         let imp = self.imp();

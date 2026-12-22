@@ -112,6 +112,11 @@
 //!                   Sets what is given and leaves the rest. A null rating takes the rating away. Setting views,
 //!                   watched_seconds or plays replaces the file's whole history, the one not given keeping its value.
 //!   history.list    {}                       -> {"history": [{"path", "hash", "rating", "views", "watched_seconds", "plays"}, ...]}
+//!   view.seek_to    {"seconds"}              -> {"position"}
+//!                   Goes to an absolute position in the video in the viewer, in seconds from its start
+//!                   (clamped to the video), unlike the video.seek action, which moves by seconds from the
+//!                   current position. position is where it lands, in seconds. Fails when the viewer is
+//!                   closed or shows a picture.
 //!                   The history of every file that has been watched, at the path it was last seen at, newest first.
 //!                   A file that was rated but never watched is not in it, as it has no path on record.
 //!   settings.list   {}                       -> {"settings": {key: value, ...}}
@@ -303,6 +308,20 @@ pub fn handle(window: &Window, method: &str, params: &Value) -> Result<Value, Er
         "view.reload" => {
             window.reload_viewer();
             Ok(json!({}))
+        }
+        "view.seek_to" => {
+            let seconds = params
+                .get("seconds")
+                .and_then(Value::as_f64)
+                .filter(|seconds| seconds.is_finite() && *seconds >= 0.0)
+                .ok_or_else(|| Error::new("invalid_params", "the parameter seconds must be a number of 0 or more"))?;
+            if window.viewer_item().is_none() {
+                return Err(Error::new("no_media", "the viewer is not open"));
+            }
+            window
+                .seek_viewer_to((seconds * 1_000_000.0) as i64)
+                .map(|target| json!({"position": target as f64 / 1_000_000.0}))
+                .ok_or_else(|| Error::new("no_media", "the viewer is not showing a video"))
         }
         "thumbnails.get" => {
             let size = match params.get("max_size").filter(|size| !size.is_null()) {

@@ -4049,6 +4049,15 @@ impl Window {
         }
     }
 
+    /// Goes to an absolute position in the video the viewer shows, 'micros' from its start, and gives where
+    /// it lands; 'None' when the viewer is closed or shows a picture.
+    pub fn seek_viewer_to(&self, micros: i64) -> Option<i64> {
+        if !self.viewer_is_open() {
+            return None;
+        }
+        self.imp().viewer.seek_to(micros)
+    }
+
     /// The overlay that shows messages over the window.
     pub fn messages(&self) -> &MessageOverlay {
         self.imp().messages.get_or_init(|| MessageOverlay::new(&self.imp().message_layer))
