@@ -49,9 +49,15 @@ const EMBEDDED_START_DELAY: std::time::Duration = std::time::Duration::from_mill
 /// How long after the embedded preview is chosen the preview player is made, so the first video does not wait for it.
 const EMBEDDED_WARMUP_DELAY: std::time::Duration = std::time::Duration::from_millis(400);
 
-/// Pieces of information shown under an item's name.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Pieces of information shown under an item's name: the fields, a line break between them, and a
+/// custom text of the user's own, rendered as a template (see `template_value`).
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum InfoField {
+    /// Ends the current line of inline info, starting the fields after it on the next line. In stacked
+    /// layouts, where every field already has a line, it does nothing.
+    Break,
+    /// Text the user wrote, with `${...}` properties and conditions substituted as in `Template`s.
+    Template(String),
     Size,
     Modified,
     ContentType,
@@ -84,16 +90,25 @@ impl InfoField {
     ];
 
     /// Whether the field is read from a picture's or video's metadata, rather than the file's own information.
-    pub fn needs_metadata(self) -> bool {
-        matches!(
-            self,
-            InfoField::Resolution | InfoField::Duration | InfoField::Framerate | InfoField::Codec | InfoField::Bitrate | InfoField::Audio
-        )
+    /// A custom text needs it only where its template names one of the metadata properties.
+    pub fn needs_metadata(&self) -> bool {
+        match self {
+            InfoField::Resolution
+            | InfoField::Duration
+            | InfoField::Framerate
+            | InfoField::Codec
+            | InfoField::Bitrate
+            | InfoField::Audio => true,
+            InfoField::Template(source) => template_needs_metadata(source),
+            _ => false,
+        }
     }
 
     /// The name shown for a field in the preferences.
-    pub fn title(self) -> &'static str {
+    pub fn title(&self) -> &'static str {
         match self {
+            InfoField::Break => "Line break",
+            InfoField::Template(_) => "Custom text",
             InfoField::Size => "Size",
             InfoField::Modified => "Modified",
             InfoField::ContentType => "Type",
@@ -109,37 +124,54 @@ impl InfoField {
         }
     }
 
-    /// The name a field is saved under in the settings.
-    pub fn key(self) -> &'static str {
+    /// The name a field is saved under in the settings. A custom text saves its template after
+    /// `template:`, so the saved list still holds one string per item.
+    pub fn key(&self) -> String {
         match self {
-            InfoField::Size => "size",
-            InfoField::Modified => "modified",
-            InfoField::ContentType => "content-type",
-            InfoField::Resolution => "resolution",
-            InfoField::Duration => "duration",
-            InfoField::Framerate => "framerate",
-            InfoField::Codec => "codec",
-            InfoField::Bitrate => "bit-rate",
-            InfoField::Audio => "audio",
-            InfoField::Views => "views",
-            InfoField::Watched => "watched",
-            InfoField::Rating => "rating",
+            InfoField::Break => "break".to_owned(),
+            InfoField::Template(source) => format!("template:{source}"),
+            InfoField::Size => "size".to_owned(),
+            InfoField::Modified => "modified".to_owned(),
+            InfoField::ContentType => "content-type".to_owned(),
+            InfoField::Resolution => "resolution".to_owned(),
+            InfoField::Duration => "duration".to_owned(),
+            InfoField::Framerate => "framerate".to_owned(),
+            InfoField::Codec => "codec".to_owned(),
+            InfoField::Bitrate => "bit-rate".to_owned(),
+            InfoField::Audio => "audio".to_owned(),
+            InfoField::Views => "views".to_owned(),
+            InfoField::Watched => "watched".to_owned(),
+            InfoField::Rating => "rating".to_owned(),
         }
     }
 
+    /// The field saved under `key`, as the settings name them: a field by its key, a line break by
+    /// `break`, and a custom text by `template:` followed by its template.
     pub fn from_key(key: &str) -> Option<Self> {
+        if key == "break" {
+            return Some(Self::Break);
+        }
+        if let Some(source) = key.strip_prefix("template:") {
+            return Some(Self::Template(source.to_owned()));
+        }
         Self::ALL.into_iter().find(|field| field.key() == key)
     }
 
     /// Whether the field is one of the viewing-history fields, which inline layouts start on a new line.
-    fn is_watch(self) -> bool {
+    fn is_watch(&self) -> bool {
         matches!(self, InfoField::Views | InfoField::Watched | InfoField::Rating)
     }
 
     /// The field's text for `entry`, if it has one. The metadata fields need `metadata`, once it is read.
-    fn text(self, entry: &FileEntry, metadata: Option<&MediaMetadata>) -> Option<String> {
+    /// A line break has no text of its own: `info_text` reads it as the end of a line.
+    fn text(&self, entry: &FileEntry, metadata: Option<&MediaMetadata>) -> Option<String> {
         let info = entry.info();
         match self {
+            InfoField::Break => None,
+            InfoField::Template(source) => {
+                let rendered = crate::overlay::template::Template::parse(source).render(&|name| template_value(name, entry, metadata));
+                (!rendered.is_empty()).then_some(rendered)
+            }
             InfoField::Size if entry.is_dir() => None,
             InfoField::Size => Some(glib::format_size(info.size() as u64).to_string()),
             InfoField::Modified => info
@@ -196,24 +228,127 @@ fn rating_at(path: &Location) -> Option<u8> {
     WatchHistory::shared()?.rating_at(path).ok().flatten()
 }
 
-/// The info for `entry`: its chosen fields that have a value, joined by `separator`. In inline layouts,
-/// `break_before_watch` starts the viewing-history fields on a line of their own; stacked layouts already put each field
-/// on its own line, so the break is left to `separator`.
+/// The value a custom text's template reads for `name`, for `entry`: the fields' own values where it
+/// names one (`duration`, `codec`, ...), and besides them `name` and `filename` for the file's name,
+/// `title` for its defined title, `created` for its creation time, `width` and `height`, and the raw
+/// counts `views`, `watched` (seconds) and `rating`, so conditions can compare them as numbers, such
+/// as `${?views!=0:${views} views}`. A name with no value is `None`, which a fallback or a condition
+/// reads as its absence.
+fn template_value(name: &str, entry: &FileEntry, metadata: Option<&MediaMetadata>) -> Option<String> {
+    let field = |field: &InfoField| field.text(entry, metadata);
+    match name {
+        "name" | "filename" => Some(entry.filename().to_owned()),
+        "title" => entry.title(),
+        "created" => entry
+            .created()
+            .and_then(|created| glib::DateTime::from_unix_local(created as i64).ok())
+            .and_then(|time| time.format("%Y-%m-%d %H:%M").ok())
+            .map(|text| text.to_string()),
+        "type" => field(&InfoField::ContentType),
+        "content-type" => Some(entry.content_type()),
+        "width" => metadata?.width.map(|width| width.to_string()),
+        "height" => metadata?.height.map(|height| height.to_string()),
+        "views" => watch_totals(entry.location()).map(|(views, _)| views.to_string()),
+        "watched" => watch_totals(entry.location()).map(|(_, seconds)| seconds.round() as u64).map(|seconds| seconds.to_string()),
+        "rating" => rating_at(entry.location()).or_else(|| entry.rating()).map(|rating| rating.to_string()),
+        "size" => field(&InfoField::Size),
+        "modified" => field(&InfoField::Modified),
+        "resolution" => field(&InfoField::Resolution),
+        "duration" => field(&InfoField::Duration),
+        "framerate" | "fps" => field(&InfoField::Framerate),
+        "codec" => field(&InfoField::Codec),
+        "bitrate" | "bit-rate" => field(&InfoField::Bitrate),
+        "audio" => field(&InfoField::Audio),
+        _ => None,
+    }
+}
+
+/// Whether the template `source` names a property that needs a picture's or video's metadata.
+fn template_needs_metadata(source: &str) -> bool {
+    const NAMES: [&str; 10] = ["duration", "resolution", "width", "height", "framerate", "fps", "codec", "bitrate", "bit-rate", "audio"];
+    NAMES.iter().any(|name| ["${", "${?", "${!"].iter().any(|open| source.contains(&format!("{open}{name}"))))
+}
+
+/// One piece of an item's info, as `info_text` joins it: a field that has a value, or a line break.
+enum InfoPart {
+    Text(bool, String),
+    Break,
+}
+
+/// The info for `entry`: its chosen fields that have a value, joined by `separator` within each line.
+/// A line break item ends the current line, and, where `break_before_watch`, the first viewing-history
+/// field starts a line of their own as one does; stacked layouts (separator `"\n"`) put each field on
+/// its own line and leave breaks out. Empty lines -- from a break with nothing before it, a second
+/// break, or a trailing one -- are dropped.
 fn info_text(entry: &FileEntry, fields: &[InfoField], separator: &str, break_before_watch: bool, metadata: Option<&MediaMetadata>) -> String {
-    let values: Vec<(InfoField, String)> = fields.iter().filter_map(|field| field.text(entry, metadata).map(|text| (*field, text))).collect();
-    let break_at = break_before_watch.then(|| values.iter().position(|(field, _)| field.is_watch())).flatten();
-    let mut text = String::new();
-    for (index, (_, value)) in values.iter().enumerate() {
-        if index > 0 {
-            if Some(index) == break_at {
-                text.push('\n');
-            } else {
-                text.push_str(separator);
+    let parts: Vec<InfoPart> = fields
+        .iter()
+        .filter_map(|field| match field {
+            InfoField::Break => Some(InfoPart::Break),
+            _ => field.text(entry, metadata).map(|text| InfoPart::Text(field.is_watch(), text)),
+        })
+        .collect();
+    join_info(&parts, separator, break_before_watch)
+}
+
+/// Joins info parts into lines: see `info_text`.
+fn join_info(parts: &[InfoPart], separator: &str, break_before_watch: bool) -> String {
+    let stacked = separator == "\n";
+    let mut lines: Vec<Vec<&str>> = vec![Vec::new()];
+    let mut watch_started = false;
+    for part in parts {
+        match part {
+            InfoPart::Break => {
+                if !stacked && !lines.last().expect("a line is started").is_empty() {
+                    lines.push(Vec::new());
+                }
+            }
+            InfoPart::Text(watch, text) => {
+                if break_before_watch && *watch && !watch_started {
+                    watch_started = true;
+                    if !lines.last().expect("a line is started").is_empty() {
+                        lines.push(Vec::new());
+                    }
+                }
+                if stacked && !lines.last().expect("a line is started").is_empty() {
+                    lines.push(Vec::new());
+                }
+                lines.last_mut().expect("a line is started").push(text);
             }
         }
-        text.push_str(value);
     }
-    text
+    lines.retain(|line| !line.is_empty());
+    lines.iter().map(|line| line.join(separator)).collect::<Vec<_>>().join("\n")
+}
+
+/// How many lines the info of `fields` takes in the `layout`, counting every field as showing: an upper
+/// bound, used to measure an item before its info is read. Stacked fields take a line each; in inline
+/// layouts a line break, and the viewing-history fields' line of their own, add lines.
+fn info_line_count(fields: &[InfoField], layout: &str) -> usize {
+    if layout == "stacked" {
+        return fields.iter().filter(|field| !matches!(field, InfoField::Break)).count().max(1);
+    }
+    let mut lines: Vec<bool> = vec![false];
+    let mut watch_started = false;
+    for field in fields {
+        match field {
+            InfoField::Break => {
+                if *lines.last().expect("a line is started") {
+                    lines.push(false);
+                }
+            }
+            _ => {
+                if layout != "disabled" && field.is_watch() && !watch_started {
+                    watch_started = true;
+                    if *lines.last().expect("a line is started") {
+                        lines.push(false);
+                    }
+                }
+                *lines.last_mut().expect("a line is started") = true;
+            }
+        }
+    }
+    lines.iter().filter(|line| **line).count().max(1)
 }
 
 /// The tooltip for an item: its name, kind and path, then each of its details in a grid. The metadata details need
@@ -1119,7 +1254,7 @@ struct Visibility {
 }
 
 /// What a search matches an item's name or attribute against.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum SearchField {
     /// The file or folder's name.
     #[default]
@@ -1142,7 +1277,7 @@ impl SearchField {
     ];
 
     /// The name shown for the field.
-    pub fn title(self) -> &'static str {
+    pub fn title(&self) -> &'static str {
         match self {
             SearchField::Name => "Name",
             SearchField::AnyAttribute => "Any Attribute",
@@ -1195,7 +1330,7 @@ impl Search {
                         .filter_map(|field| field.text(entry, None))
                         .any(|text| contains(&text))
             }
-            SearchField::Attribute(field) => field.text(entry, None).is_some_and(|text| contains(&text)),
+            SearchField::Attribute(ref field) => field.text(entry, None).is_some_and(|text| contains(&text)),
         }
     }
 }
@@ -2752,6 +2887,10 @@ impl BrowseView {
                 if let Some(name) = cell.first_child().and_then(|visual| visual.next_sibling()).and_downcast::<gtk::Label>() {
                     show_item_name(self, &name, &entry);
                 }
+                // A custom text may read the title just learnt.
+                if let Some(info) = info_label_of(cell) {
+                    update_info(self, cell, &entry, &info);
+                }
             }
         }
         // The search matches by title too, where titles are looked up after the filter last ran.
@@ -2761,6 +2900,18 @@ impl BrowseView {
         // Sorting by title compares the title just learnt, which the items were ordered without.
         if self.imp().order.get().by == SortBy::Title {
             self.resort();
+        }
+    }
+
+    /// Shows again the info of the items shown, as what it reports has changed elsewhere: the views and
+    /// watched time of an item watched in the viewer, for instance, which are read when its cell is bound
+    /// and would otherwise stay as they were until the folder is listed again.
+    pub fn refresh_item_info(&self) {
+        for cell in self.imp().grid.shown_cells() {
+            let Some(cell) = cell.downcast_ref::<gtk::Box>() else { continue };
+            if let (Some(entry), Some(info)) = (entry_in(self, cell), info_label_of(cell)) {
+                update_info(self, cell, &entry, &info);
+            }
         }
     }
 
@@ -2783,6 +2934,11 @@ impl BrowseView {
             let Some(cell) = cell.downcast_ref::<gtk::Box>() else { continue };
             if let Some(entry) = entry_in(self, cell) {
                 update_favourite(self, cell, &entry);
+                // A rating learnt or changed elsewhere is shown by the info's rating field too, which the
+                // badge above does not cover.
+                if let Some(info) = info_label_of(cell) {
+                    update_info(self, cell, &entry, &info);
+                }
             }
         }
         // With only favourites shown, one made or taken back joins or leaves the items shown.
@@ -3243,16 +3399,15 @@ impl BrowseView {
         // The visual is the item's square, as style_item sizes it.
         visual.set_size_request(self.item_size(), self.item_size());
         cell.set_size_request(self.item_size(), -1);
-        // Two lines of text are measured when names wrap, when info is stacked, and when inline info has both ordinary
-        // fields and viewing-history fields, which start on a line of their own.
+        // The text is measured over as many lines as it takes when names wrap, and as many lines as the
+        // info fields take in the layout: one each when stacked, and more when a line break or the
+        // viewing-history fields' line of their own splits inline info.
         let name_lines = if self.filename_display() == "wrapped" { "Ag\nAg" } else { "Ag" };
         name.set_label(name_lines);
         name.set_visible(self.filename_display() != "off");
         let fields = self.imp().info_fields.borrow();
-        let two_info_lines = self.info_layout() == "stacked"
-            || (fields.iter().any(|field| field.is_watch()) && fields.iter().any(|field| !field.is_watch()));
-        let info_lines = if two_info_lines { "Ag\nAg" } else { "Ag" };
-        info.set_label(info_lines);
+        let info_lines = (0..info_line_count(&fields, &self.info_layout())).map(|_| "Ag").collect::<Vec<_>>().join("\n");
+        info.set_label(&info_lines);
         info.set_visible(self.info_layout() != "disabled");
         cell.measure(gtk::Orientation::Vertical, self.item_size()).1
     }
@@ -4387,5 +4542,46 @@ mod change_tests {
         // A move from a path that is not shown brings the entry in.
         apply_to_items(&store, &ListingChange::Moved(vec![(path("elsewhere"), entry("arrived", 1))]));
         assert_eq!(names(&store), ["b", "beta", "a", "arrived"]);
+    }
+
+    fn part(watch: bool, text: &str) -> InfoPart {
+        InfoPart::Text(watch, text.to_owned())
+    }
+
+    #[test]
+    fn inline_info_breaks_at_line_breaks_and_before_the_watch_fields() {
+        let parts = vec![part(false, "a"), part(false, "b"), InfoPart::Break, part(true, "3 views"), part(true, "1m watched")];
+        assert_eq!(join_info(&parts, " · ", true), "a · b\n3 views · 1m watched");
+        // Without the break, the watch fields still start their own line.
+        let parts = vec![part(false, "a"), part(true, "3 views")];
+        assert_eq!(join_info(&parts, " · ", true), "a\n3 views");
+        assert_eq!(join_info(&parts, " · ", false), "a · 3 views");
+        // Leading, repeated and trailing breaks make no empty lines.
+        let parts = vec![InfoPart::Break, part(false, "a"), InfoPart::Break, InfoPart::Break, part(false, "b"), InfoPart::Break];
+        assert_eq!(join_info(&parts, " · ", true), "a\nb");
+        // Stacked, every field has its line and breaks do nothing.
+        let parts = vec![part(false, "a"), InfoPart::Break, part(false, "b")];
+        assert_eq!(join_info(&parts, "\n", false), "a\nb");
+    }
+
+    #[test]
+    fn info_lines_count_breaks_and_watch_lines() {
+        use InfoField::{Break, Modified, Size, Views, Watched};
+        assert_eq!(info_line_count(&[Size, Modified], "inline"), 1);
+        assert_eq!(info_line_count(&[Size, Modified, Break, Views, Watched], "inline"), 2);
+        assert_eq!(info_line_count(&[Size, Views], "inline"), 2);
+        assert_eq!(info_line_count(&[Size, Modified, Views], "stacked"), 3);
+        assert_eq!(info_line_count(&[Break, Size, Break], "inline"), 1);
+    }
+
+    #[test]
+    fn a_template_needs_metadata_only_where_it_names_some() {
+        assert!(template_needs_metadata("${duration}"));
+        assert!(template_needs_metadata("${?codec:${codec}}"));
+        assert!(!template_needs_metadata("${size} · ${modified}"));
+        assert!(!template_needs_metadata("plain text"));
+        assert_eq!(InfoField::from_key("break"), Some(InfoField::Break));
+        assert_eq!(InfoField::from_key("template:${size}"), Some(InfoField::Template("${size}".to_owned())));
+        assert_eq!(InfoField::Template("${size}".to_owned()).key(), "template:${size}");
     }
 }

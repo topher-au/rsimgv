@@ -1123,6 +1123,9 @@ impl Window {
     fn hide_viewer_page(&self) {
         let imp = self.imp();
         imp.viewer_open.set(false);
+        // Leaving the viewer records the visit, whose views and watched time the browse items show:
+        // show them again, since they were read when their cells were bound, before the visit.
+        self.refresh_browse_info();
         self.cover_browsers(false);
         self.place_playlist();
         imp.playlist_playing.set(false);
@@ -2181,6 +2184,17 @@ impl Window {
         crate::services::remote::favourite_changed(&path, favourite);
         self.notify(if favourite { "Added to favourites" } else { "Removed from favourites" });
         self.refresh_favourites();
+    }
+
+    /// Shows again the info of the browse items of every window, as what it reports has changed elsewhere.
+    fn refresh_browse_info(&self) {
+        for window in self.app_windows() {
+            for page in window.imp().tab_view.pages().iter::<adw::TabPage>().flatten() {
+                if let Ok(browse) = page.child().downcast::<BrowseView>() {
+                    browse.refresh_item_info();
+                }
+            }
+        }
     }
 
     /// Shows again which items are favourites, and which ratings, on the browse items, the playlist's names and the

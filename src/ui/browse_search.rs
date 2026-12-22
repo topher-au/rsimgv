@@ -78,7 +78,7 @@ impl BrowseSearch {
 
     /// The search the bar currently makes. With the bar closed, its text is empty, so nothing is filtered.
     pub fn search(&self) -> Search {
-        let field = usize::try_from(self.field.selected()).ok().and_then(|index| SearchField::ALL.get(index)).copied();
+        let field = usize::try_from(self.field.selected()).ok().and_then(|index| SearchField::ALL.get(index).cloned());
         Search::new(&self.entry.text(), field.unwrap_or_default(), self.subfolders.is_active())
     }
 
