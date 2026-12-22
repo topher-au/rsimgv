@@ -204,6 +204,8 @@ fn section(scope: Scope, rows: &[&(&'static ActionInfo, Binding)]) -> gtk::Box {
             None => shown.push((action, label, vec![binding])),
         }
     }
+    // The rows stand by the action's full name, then its friendly name with its parameter, as in the editor's list.
+    shown.sort_by(|a, b| a.0.name.cmp(b.0.name).then_with(|| a.1.to_lowercase().cmp(&b.1.to_lowercase())));
     for (row, (_, label, keys)) in shown.iter().enumerate() {
         let name = gtk::Label::new(Some(label));
         name.set_xalign(0.0);

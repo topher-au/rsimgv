@@ -589,6 +589,37 @@ glib::wrapper! {
         @implements gtk::Accessible, gtk::Buildable, gtk::ConstraintTarget, gtk::Orientable;
 }
 
+/// How two bindings order in the list: by context first, as the subheadings show them, then within a context by
+/// the action's full name, then its friendly name, then the parameter the binding passes, then its chord.
+fn binding_order(a: &(&'static ActionInfo, Binding), b: &(&'static ActionInfo, Binding)) -> std::cmp::Ordering {
+    let ((action_a, binding_a), (action_b, binding_b)) = (a, b);
+    imp::scope_rank(binding_a.context)
+        .cmp(&imp::scope_rank(binding_b.context))
+        .then_with(|| action_a.name.cmp(action_b.name))
+        .then_with(|| action_a.label.to_lowercase().cmp(&action_b.label.to_lowercase()))
+        .then_with(|| parameter_order(action_a, binding_a, binding_b))
+        .then_with(|| binding_a.chord.cmp(&binding_b.chord))
+}
+
+/// How the parameters two bindings of one action pass order: a chosen target by its friendly title, a passed
+/// value numerically, and a script or notification message alphabetically. Only reached for one action, whose
+/// bindings take at most one of these.
+fn parameter_order(action: &ActionInfo, a: &Binding, b: &Binding) -> std::cmp::Ordering {
+    if let Some(info) = target_info(action.name) {
+        return info.title(a.target.as_deref()).to_lowercase().cmp(&info.title(b.target.as_deref()).to_lowercase());
+    }
+    if let Some(info) = value_info(action.name) {
+        return a.value.unwrap_or(info.default).partial_cmp(&b.value.unwrap_or(info.default)).unwrap_or(std::cmp::Ordering::Equal);
+    }
+    let scripted = |binding: &Binding| {
+        binding
+            .script
+            .clone()
+            .or_else(|| binding.notification.as_ref().map(|notification| notification.message.clone()))
+            .unwrap_or_default()
+    };
+    scripted(a).cmp(&scripted(b))
+}
 impl KeybindingList {
     /// The editor, showing the bindings in the live table.
     pub fn new() -> Self {
@@ -611,8 +642,9 @@ impl KeybindingList {
                 bindings.push((action, binding));
             }
         }
-        // The bindings go context by context, and alphabetically by action within each, as the headers show them.
-        bindings.sort_by_cached_key(|(action, binding)| (imp::scope_rank(binding.context), action.label.to_lowercase(), binding.chord.clone()));
+        // The bindings go context by context; within a context, by the action's full name, then its friendly
+        // name, then the parameter it passes, as the headers show them (see `binding_order`).
+        bindings.sort_by(binding_order);
         for (action, binding) in &bindings {
             let clashes = keybindings::with_table(|table| table.conflicts(action.name, &binding.chord, binding.context));
             list.append(&self.binding_row(action, binding, &clashes));
@@ -1064,3 +1096,47 @@ impl KeybindingList {
     }
 }
 
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn action(name: &str) -> &'static ActionInfo {
+        all().iter().find(|action| action.name == name).copied().expect("the action is in the catalogue")
+    }
+
+    fn binding(chord: &str, context: Scope, target: Option<&str>) -> Binding {
+        Binding {
+            chord: chord.to_owned(),
+            context,
+            value: None,
+            target: target.map(str::to_owned),
+            script: None,
+            notification: None,
+        }
+    }
+
+    #[test]
+    fn bindings_order_by_context_then_name_then_parameter() {
+        let extend = action("cursor.extend");
+        let movement = action("cursor.move");
+        let mut rows = vec![
+            (movement, binding("down", Scope::Browse, Some("down"))),
+            (extend, binding("shift+up", Scope::Browse, Some("up"))),
+            (movement, binding("up", Scope::Global, Some("up"))),
+            (extend, binding("shift+page_up", Scope::Browse, Some("page-up"))),
+        ];
+        rows.sort_by(binding_order);
+        let ordered: Vec<(&str, Option<&str>)> =
+            rows.iter().map(|(action, binding)| (action.name, binding.target.as_deref())).collect();
+        assert_eq!(
+            ordered,
+            vec![
+                ("cursor.move", Some("up")),            // its context's subheading first
+                ("cursor.extend", Some("page-up")),     // then by full action name within the subheading,
+                ("cursor.extend", Some("up")),          // its bindings by parameter, Page Up before Up
+                ("cursor.move", Some("down")),
+            ]
+        );
+    }
+}
