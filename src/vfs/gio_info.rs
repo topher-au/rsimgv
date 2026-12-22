@@ -7,7 +7,7 @@ use super::{Cancel, FileKind, Metadata, VfsError};
 
 /// The attributes read for every file listed.
 pub const LIST_ATTRIBUTES: &str = "standard::name,standard::display-name,standard::type,standard::size,\
-standard::icon,standard::content-type,standard::is-hidden,standard::is-symlink,time::modified";
+standard::icon,standard::content-type,standard::is-hidden,standard::is-symlink,time::modified,time::created";
 
 /// The attributes read to describe one file fully.
 pub const DETAIL_ATTRIBUTES: &str = "standard::name,standard::display-name,standard::type,standard::size,\

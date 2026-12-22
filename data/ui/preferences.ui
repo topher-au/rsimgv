@@ -591,9 +591,13 @@
                                     <property name="model">
                                       <object class="GtkStringList">
                                         <items>
-                                          <item>Alphabetical</item>
+                                          <item>Filename</item>
+                                          <item>Title</item>
                                           <item>Modification Time</item>
+                                          <item>Creation Time</item>
                                           <item>Size</item>
+                                          <item>Duration</item>
+                                          <item>Resolution</item>
                                           <item>Type</item>
                                         </items>
                                       </object>

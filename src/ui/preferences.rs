@@ -15,7 +15,7 @@ use adw::subclass::prelude::*;
 use super::keybinding_list::KeybindingList;
 use crate::services::scripts::{read_scripts, write_scripts, Script};
 use super::tight_layout::TightLayout;
-use super::browse_view::InfoField;
+use super::browse_view::{sort_direction_labels, InfoField};
 use gtk::prelude::*;
 use gtk::{gio, glib};
 
@@ -1287,6 +1287,9 @@ fn bind_switches(settings: &Settings, imp: &imp::PreferencesDialog) {
     }
 }
 
+/// The sorts the default-sorting row offers, in the order its list shows them.
+const SORT_BY_CHOICES: [&str; 8] = ["filename", "title", "modified", "created", "size", "duration", "resolution", "type"];
+
 /// Binds each combo row to a string setting whose value is one of `choices`, by position in the row.
 /// The ids of what a mouse button's click can do, in the order the Mouse page lists them.
 const MOUSE_ACTIONS: &[&str] = &["none", "play-pause", "mute", "fullscreen", "context-menu", "seek-back", "seek-forward", "previous-chapter", "next-chapter", "previous", "next", "back", "forward", "up"];
@@ -1299,7 +1302,7 @@ fn bind_choices(settings: &Settings, imp: &imp::PreferencesDialog) {
         ("video.crop.method", imp.video_crop_method_row.upcast_ref(), &["cropdetect", "edges", "static", "across"]),
         ("video.crop.ratio", imp.video_crop_ratio_row.upcast_ref(), &["auto", "4:3", "16:9", "9:16", "1:1", "3:2", "2:3", "21:9"]),
         ("viewer.folder-end", imp.folder_end_row.upcast_ref(), &["stop", "loop", "next-folder"]),
-        ("browse.sort.by", imp.default_sort_by_row.upcast_ref(), &["name", "modified", "size", "type"]),
+        ("browse.sort.by", imp.default_sort_by_row.upcast_ref(), &SORT_BY_CHOICES),
         ("browse.sort.order", imp.default_sort_order_row.upcast_ref(), &["ascending", "descending"]),
         ("mouse.left-click", imp.left_click_row.upcast_ref(), MOUSE_ACTIONS),
         ("mouse.left-double-click", imp.left_double_click_row.upcast_ref(), MOUSE_ACTIONS),
@@ -1342,6 +1345,25 @@ fn bind_choices(settings: &Settings, imp: &imp::PreferencesDialog) {
                 choices.get(index).map(|choice| choice.to_variant())
             })
             .build();
+    }
+    // The default-order row says what each direction does under the default sort, as the sort menu
+    // does, and follows that row when it changes.
+    show_sort_directions(&imp.default_sort_order_row, &settings.string("browse.sort.by"));
+    imp.default_sort_by_row.connect_selected_notify({
+        let order_row = imp.default_sort_order_row.clone();
+        move |by_row| {
+            if let Some(by) = SORT_BY_CHOICES.get(by_row.selected() as usize) {
+                show_sort_directions(&order_row, by);
+            }
+        }
+    });
+}
+
+/// Has the default-order row offer the two directions as `by` calls them, replacing its list's strings.
+fn show_sort_directions(row: &adw::ComboRow, by: &str) {
+    let (ascending, descending) = sort_direction_labels(by);
+    if let Some(model) = row.model().and_then(|model| model.downcast::<gtk::StringList>().ok()) {
+        model.splice(0, model.n_items(), &[ascending, descending]);
     }
 }
 
@@ -1576,7 +1598,7 @@ pub(crate) mod tests {
         imp.folder_end_row.set_selected(2);
         assert_eq!(settings.string("viewer.folder-end"), "next-folder");
         settings.reset("viewer.folder-end");
-        imp.default_sort_by_row.set_selected(1);
+        imp.default_sort_by_row.set_selected(2);
         imp.default_sort_order_row.set_selected(1);
         assert_eq!(settings.string("browse.sort.by"), "modified");
         assert_eq!(settings.string("browse.sort.order"), "descending");

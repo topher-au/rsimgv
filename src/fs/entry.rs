@@ -16,6 +16,8 @@ mod imp {
         pub(super) info: OnceCell<gio::FileInfo>,
         /// The display name, kept so that sorting compares names without making a copy of each one.
         pub(super) name: OnceCell<String>,
+        /// The file's own name in its folder, as the filesystem spells it, which sorting by filename compares.
+        pub(super) filename: OnceCell<String>,
         /// The tags another system knows the file by, as its metadata gave them. Kept mutable, as tags can be
         /// changed while the entry is shown.
         pub(super) tags: RefCell<Vec<String>>,
@@ -50,6 +52,7 @@ impl FileEntry {
         let entry: Self = glib::Object::new();
         let info = file_info(metadata);
         let _ = entry.imp().name.set(info.display_name().to_string());
+        let _ = entry.imp().filename.set(info.name().to_string_lossy().into_owned());
         *entry.imp().tags.borrow_mut() = metadata.tags.clone();
         entry.imp().rating.set(metadata.rating);
         *entry.imp().performers.borrow_mut() = metadata.performers.clone();
@@ -76,6 +79,12 @@ impl FileEntry {
     /// The display name, borrowed.
     pub fn sort_name(&self) -> &str {
         self.imp().name.get().expect("name is set in new")
+    }
+
+    /// The file's own name in its folder, borrowed: what sorting by filename compares, and what a file
+    /// with no title falls back to when sorting by title.
+    pub fn filename(&self) -> &str {
+        self.imp().filename.get().expect("filename is set in new")
     }
 
     /// The tags another system knows the file by, such as a Stash scene's. Empty where none are known.
@@ -153,6 +162,13 @@ impl FileEntry {
         self.info().attribute_uint64("time::modified")
     }
 
+    /// When the entry was created, in seconds since the epoch, where the filesystem says. Unlike the
+    /// modification time, a listing may not know it at all.
+    pub fn created(&self) -> Option<u64> {
+        let info = self.info();
+        info.has_attribute("time::created").then(|| info.attribute_uint64("time::created")).filter(|created| *created > 0)
+    }
+
     /// The content type, or empty if the listing did not give one.
     pub fn content_type(&self) -> String {
         self.info().attribute_string("standard::content-type").map(|kind| kind.to_string()).unwrap_or_default()
@@ -175,6 +191,9 @@ fn file_info(metadata: &Metadata) -> gio::FileInfo {
     info.set_is_symlink(metadata.is_symlink);
     if let Some(modified) = metadata.modified {
         info.set_attribute_uint64("time::modified", modified.max(0) as u64);
+    }
+    if let Some(created) = metadata.created {
+        info.set_attribute_uint64("time::created", created.max(0) as u64);
     }
     let content_type = match &metadata.content_type {
         Some(content_type) => content_type.clone(),

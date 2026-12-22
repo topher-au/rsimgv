@@ -1019,12 +1019,82 @@ fn has_content_type(entry: &FileEntry, prefix: &str) -> bool {
 
 /// What the files are sorted by.
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
-enum SortBy {
+pub enum SortBy {
+    /// The file's own name in its folder.
     #[default]
-    Name,
+    Filename,
+    /// The title another system knows the file by, where it has one, and otherwise its filename.
+    Title,
     Modified,
+    Created,
     Size,
+    /// A video's duration. Pictures have none.
+    Duration,
+    /// A picture's or video's resolution: its width times its height.
+    Resolution,
     Type,
+}
+
+impl SortBy {
+    /// Every sort, in the order the sort menu and the preferences list them.
+    pub const ALL: [SortBy; 8] = [
+        SortBy::Filename,
+        SortBy::Title,
+        SortBy::Modified,
+        SortBy::Created,
+        SortBy::Size,
+        SortBy::Duration,
+        SortBy::Resolution,
+        SortBy::Type,
+    ];
+
+    /// The name this sort is saved under in the settings and a folder's remembered sort.
+    pub fn key(self) -> &'static str {
+        match self {
+            SortBy::Filename => "filename",
+            SortBy::Title => "title",
+            SortBy::Modified => "modified",
+            SortBy::Created => "created",
+            SortBy::Size => "size",
+            SortBy::Duration => "duration",
+            SortBy::Resolution => "resolution",
+            SortBy::Type => "type",
+        }
+    }
+
+    /// The sort named `key`, as the settings name them. The filename sort was saved as `name` until it
+    /// was renamed, so that still parses as it, keeping sorts saved before the rename working.
+    pub fn parse(key: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|by| by.key() == key).or((key == "name").then_some(Self::Filename))
+    }
+
+    /// The sort named `key`, or the filename sort where the name is not one.
+    pub fn from_key(key: &str) -> Self {
+        Self::parse(key).unwrap_or_default()
+    }
+
+    /// What ascending and descending are called for this sort, such as "Oldest first" and "Newest
+    /// first" for modification time: the words the choice makes, rather than the direction alone.
+    pub fn direction_labels(self) -> (&'static str, &'static str) {
+        match self {
+            SortBy::Filename | SortBy::Title | SortBy::Type => ("A to Z", "Z to A"),
+            SortBy::Modified | SortBy::Created => ("Oldest first", "Newest first"),
+            SortBy::Size => ("Smallest first", "Biggest first"),
+            SortBy::Duration => ("Shortest first", "Longest first"),
+            SortBy::Resolution => ("Lowest resolution first", "Highest resolution first"),
+        }
+    }
+
+    /// Whether the sort needs a picture's or video's metadata, which is read in the background where
+    /// it is not known yet: see `request_sort_metadata`.
+    pub fn needs_metadata(self) -> bool {
+        matches!(self, SortBy::Duration | SortBy::Resolution)
+    }
+}
+
+/// What ascending and descending are called for the sort named `by`, for the sort menu to show.
+pub fn sort_direction_labels(by: &str) -> (&'static str, &'static str) {
+    SortBy::from_key(by).direction_labels()
 }
 
 /// The sort settings, as the sorter reads them.
@@ -1130,13 +1200,56 @@ impl Search {
     }
 }
 
-/// Orders `a` and `b` by the `by` key. Names are equal under `Name`, so the caller breaks those ties.
-fn compare_by(by: SortBy, a: &FileEntry, b: &FileEntry) -> std::cmp::Ordering {
+/// The metadata of `entry` where it is a picture or video whose metadata is known, as `request_metadata`
+/// reads it for a cell but without asking for a read: the sort compares what is known, and the caller
+/// asks for the rest in the background.
+fn entry_metadata(entry: &FileEntry) -> Option<MediaMetadata> {
+    thumbnail_media(entry)?;
+    MediaInfo::shared().get(entry.location(), modified_secs(entry), entry.size().max(0) as u64)
+}
+
+/// `entry`'s duration in milliseconds, where it is a video whose metadata says.
+fn duration_millis(entry: &FileEntry) -> Option<i64> {
+    entry_metadata(entry)?.duration.filter(|seconds| seconds.is_finite() && *seconds >= 0.0).map(|seconds| (seconds * 1000.0).round() as i64)
+}
+
+/// `entry`'s resolution in pixels, where it is a picture or video whose metadata says.
+fn resolution_pixels(entry: &FileEntry) -> Option<u64> {
+    let metadata = entry_metadata(entry)?;
+    let pixels = u64::from(metadata.width?) * u64::from(metadata.height?);
+    (pixels > 0).then_some(pixels)
+}
+
+/// Orders two sort keys that may be missing, `tie` being their filenames. A file with no key comes
+/// after one with one in both directions -- a picture has no duration, and that should not put it
+/// first when sorting shortest first -- while two known keys, and two missing ones, follow the direction.
+fn cmp_option<T: Ord>(a: Option<T>, b: Option<T>, descending: bool, tie: std::cmp::Ordering) -> std::cmp::Ordering {
+    let ordered = |order: std::cmp::Ordering| if descending { order.reverse() } else { order };
+    match (a, b) {
+        (Some(a), Some(b)) => ordered(a.cmp(&b).then_with(|| tie)),
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        (None, None) => ordered(tie),
+    }
+}
+
+/// Orders `a` and `b` by the `by` key, highest first where `descending`. Ties go by filename, then by
+/// the display name.
+fn compare_entries(by: SortBy, descending: bool, a: &FileEntry, b: &FileEntry) -> std::cmp::Ordering {
+    let tie = natural_cmp(a.filename(), b.filename()).then_with(|| natural_cmp(a.sort_name(), b.sort_name()));
+    let ordered = |order: std::cmp::Ordering| if descending { order.reverse() } else { order };
     match by {
-        SortBy::Modified => a.modified().cmp(&b.modified()),
-        SortBy::Size => a.size().cmp(&b.size()),
-        SortBy::Type => a.content_type().cmp(&b.content_type()),
-        SortBy::Name => std::cmp::Ordering::Equal,
+        SortBy::Filename => ordered(tie),
+        SortBy::Title => {
+            let title = |entry: &FileEntry| entry.title().unwrap_or_else(|| entry.filename().to_owned());
+            ordered(natural_cmp(&title(a), &title(b)).then_with(|| tie))
+        }
+        SortBy::Modified => cmp_option((a.modified() > 0).then(|| a.modified()), (b.modified() > 0).then(|| b.modified()), descending, tie),
+        SortBy::Created => cmp_option(a.created(), b.created(), descending, tie),
+        SortBy::Size => ordered(a.size().cmp(&b.size()).then_with(|| tie)),
+        SortBy::Duration => cmp_option(duration_millis(a), duration_millis(b), descending, tie),
+        SortBy::Resolution => cmp_option(resolution_pixels(a), resolution_pixels(b), descending, tie),
+        SortBy::Type => ordered(a.content_type().cmp(&b.content_type()).then_with(|| tie)),
     }
 }
 
@@ -1277,11 +1390,14 @@ mod imp {
         item_size: Cell<i32>,
         #[property(get, set)]
         show_directories: RefCell<String>,
-        /// What the files and folders are sorted by: `name`, `modified`, `size` or `type`.
+        /// What the files and folders are sorted by: one of the `SortBy::key`s.
         #[property(get, set)]
         sort_by: RefCell<String>,
         /// The sort and filter settings as plain values, from the properties above; see `cache_settings`.
         pub(super) order: Cell<Order>,
+        /// Whether the metadata a duration or resolution sort needs is being read for the folder shown, so
+        /// asking again while it is does not queue it twice: see `request_sort_metadata`.
+        pub(super) sort_metadata_pending: Cell<bool>,
         pub(super) visibility: Cell<Visibility>,
         /// The search the items are filtered by. Set by `set_search`.
         pub(super) search: RefCell<Search>,
@@ -1347,7 +1463,7 @@ mod imp {
             self.filename_display.replace("ellipsized".to_owned());
             self.info_layout.replace("inline".to_owned());
             self.show_directories.replace("first-last".to_owned());
-            self.sort_by.replace("name".to_owned());
+            self.sort_by.replace("filename".to_owned());
             self.sort_order.replace("ascending".to_owned());
             self.info_fields
                 .replace(vec![InfoField::Size, InfoField::Modified]);
@@ -1402,9 +1518,11 @@ mod imp {
                         (true, _) => 0,
                         (false, is_dir) => u8::from(!is_dir),
                     };
-                    let order = compare_by(settings.by, a, b).then_with(|| natural_cmp(a.sort_name(), b.sort_name()));
-                    let order = if settings.descending { order.reverse() } else { order };
-                    match rank(a).cmp(&rank(b)).then(order) {
+                    let order = match rank(a).cmp(&rank(b)) {
+                        std::cmp::Ordering::Equal => compare_entries(settings.by, settings.descending, a, b),
+                        other => other,
+                    };
+                    match order {
                         std::cmp::Ordering::Less => gtk::Ordering::Smaller,
                         std::cmp::Ordering::Equal => gtk::Ordering::Equal,
                         std::cmp::Ordering::Greater => gtk::Ordering::Larger,
@@ -2640,6 +2758,10 @@ impl BrowseView {
         if self.imp().search.borrow().is_active() {
             self.refresh_filter();
         }
+        // Sorting by title compares the title just learnt, which the items were ordered without.
+        if self.imp().order.get().by == SortBy::Title {
+            self.resort();
+        }
     }
 
     /// Gives the item at `location`, if shown, this remote title, as it was changed elsewhere.
@@ -2743,6 +2865,59 @@ impl BrowseView {
         let imp = self.imp();
         let (Some(sorted), Some(sorter)) = (imp.sorted.get(), imp.sorter.get()) else { return };
         sorted.set_sorter(if sorting { Some(sorter) } else { None::<&gtk::CustomSorter> });
+        if sorting {
+            self.request_sort_metadata();
+        }
+    }
+
+    /// Reads the metadata of the pictures and videos shown, where the sort needs it and it is not known,
+    /// and re-sorts once they are all read. Unknown durations and resolutions come last, so until the
+    /// reads finish such items sit at the end; the finished reads are kept in the metadata store, so a
+    /// folder sorted this way again compares what is known at once. Nothing is queued while a batch is
+    /// already being read: its finishing re-sorts, which asks again for anything still unknown, such as
+    /// items that arrived while it ran.
+    fn request_sort_metadata(&self) {
+        let imp = self.imp();
+        if !imp.order.get().by.needs_metadata() || imp.sort_metadata_pending.get() {
+            return;
+        }
+        let Some(store) = imp.store.get() else { return };
+        let info = MediaInfo::shared();
+        let unknown: Vec<FileEntry> = (0..store.n_items())
+            .filter_map(|position| store.item(position).and_downcast::<FileEntry>())
+            .filter(|entry| thumbnail_media(entry).is_some())
+            .filter(|entry| info.get(entry.location(), modified_secs(entry), entry.size().max(0) as u64).is_none())
+            .collect();
+        if unknown.is_empty() {
+            return;
+        }
+        imp.sort_metadata_pending.set(true);
+        let remaining = Rc::new(Cell::new(0usize));
+        let folder = self.path();
+        for entry in &unknown {
+            remaining.set(remaining.get() + 1);
+            let waiting = remaining.clone();
+            let weak = self.downgrade();
+            let wanted_weak = self.downgrade();
+            let folder = folder.clone();
+            let done = move || {
+                waiting.set(waiting.get() - 1);
+                if waiting.get() > 0 {
+                    return;
+                }
+                let Some(view) = weak.upgrade() else { return };
+                view.imp().sort_metadata_pending.set(false);
+                if view.path() == folder {
+                    view.resort();
+                }
+            };
+            if info.request(entry.location(), modified_secs(entry), entry.size().max(0) as u64, move || wanted_weak.upgrade().is_some(), done).is_some() {
+                remaining.set(remaining.get() - 1);
+            }
+        }
+        if remaining.get() == 0 {
+            imp.sort_metadata_pending.set(false);
+        }
     }
 
     /// Whether something is arranged for once `folder` has listed.
@@ -2940,6 +3115,7 @@ impl BrowseView {
 
     /// Re-sorts the items after the sort key, its direction or the folders' placement changes.
     fn resort(&self) {
+        self.request_sort_metadata();
         let Some(sorter) = self.imp().sorter.get() else { return };
         // The item selected before the sort stays selected, wherever it lands, and is scrolled into view.
         let selected = self
@@ -3181,12 +3357,7 @@ impl BrowseView {
     /// each comparison without allocating. Called when any of them changes.
     fn cache_settings(&self) {
         let imp = self.imp();
-        let by = match self.sort_by().as_str() {
-            "modified" => SortBy::Modified,
-            "size" => SortBy::Size,
-            "type" => SortBy::Type,
-            _ => SortBy::Name,
-        };
+        let by = SortBy::from_key(&self.sort_by());
         let folders = self.show_directories();
         imp.order.set(Order {
             by,

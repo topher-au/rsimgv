@@ -280,9 +280,14 @@
                         <menu id="sort-menu">
                           <section>
                             <item>
-                              <attribute name="label">Alphabetical</attribute>
+                              <attribute name="label">Filename</attribute>
                               <attribute name="action">win.sort-by</attribute>
-                              <attribute name="target">name</attribute>
+                              <attribute name="target">filename</attribute>
+                            </item>
+                            <item>
+                              <attribute name="label">Title</attribute>
+                              <attribute name="action">win.sort-by</attribute>
+                              <attribute name="target">title</attribute>
                             </item>
                             <item>
                               <attribute name="label">Modification Time</attribute>
@@ -290,9 +295,24 @@
                               <attribute name="target">modified</attribute>
                             </item>
                             <item>
+                              <attribute name="label">Creation Time</attribute>
+                              <attribute name="action">win.sort-by</attribute>
+                              <attribute name="target">created</attribute>
+                            </item>
+                            <item>
                               <attribute name="label">Size</attribute>
                               <attribute name="action">win.sort-by</attribute>
                               <attribute name="target">size</attribute>
+                            </item>
+                            <item>
+                              <attribute name="label">Duration</attribute>
+                              <attribute name="action">win.sort-by</attribute>
+                              <attribute name="target">duration</attribute>
+                            </item>
+                            <item>
+                              <attribute name="label">Resolution</attribute>
+                              <attribute name="action">win.sort-by</attribute>
+                              <attribute name="target">resolution</attribute>
                             </item>
                             <item>
                               <attribute name="label">Type</attribute>
