@@ -21,26 +21,73 @@
           </object>
         </property>
         <child type="overlay">
-          <object class="GtkImage" id="favourite">
-            <property name="icon-name">emblem-favorite-symbolic</property>
-            <property name="pixel-size">32</property>
+          <object class="GtkBox" id="badges-top-left">
+            <property name="halign">start</property>
+            <property name="valign">start</property>
+            <property name="spacing">4</property>
+            <property name="can-target">false</property>
+            <child>
+              <object class="GtkLabel" id="playlist">
+                <property name="name">playlist-badge</property>
+                <property name="label">📜</property>
+                <property name="can-target">false</property>
+                <property name="visible">false</property>
+                <style><class name="playlist-badge"/></style>
+              </object>
+            </child>
+          </object>
+        </child>
+        <child type="overlay">
+          <object class="GtkBox" id="badges-top-right">
             <property name="halign">end</property>
             <property name="valign">start</property>
+            <property name="spacing">4</property>
             <property name="can-target">false</property>
-            <property name="visible">false</property>
-            <style><class name="favourite-badge"/></style>
+            <child>
+              <object class="GtkLabel" id="favourite">
+                <property name="name">favourite-badge</property>
+                <property name="label">❤️</property>
+                <property name="can-target">false</property>
+                <property name="visible">false</property>
+                <style><class name="favourite-badge"/></style>
+              </object>
+            </child>
           </object>
         </child>
         <child type="overlay">
-          <object class="GtkLabel" id="rating">
+          <object class="GtkBox" id="badges-bottom-left">
             <property name="halign">start</property>
             <property name="valign">end</property>
+            <property name="spacing">4</property>
             <property name="can-target">false</property>
-            <property name="visible">false</property>
-            <style><class name="rating-badge"/></style>
+            <child>
+              <object class="GtkLabel" id="watched">
+                <property name="name">watched-badge</property>
+                <property name="label">👁</property>
+                <property name="can-target">false</property>
+                <property name="visible">false</property>
+                <style><class name="watched-badge"/></style>
+              </object>
+            </child>
           </object>
         </child>
         <child type="overlay">
+          <object class="GtkBox" id="badges-bottom-right">
+            <property name="halign">end</property>
+            <property name="valign">end</property>
+            <property name="spacing">4</property>
+            <property name="can-target">false</property>
+            <child>
+              <object class="GtkLabel" id="rating">
+                <property name="name">rating-badge</property>
+                <property name="label"></property>
+                <property name="can-target">false</property>
+                <property name="visible">false</property>
+                <style><class name="rating-badge"/></style>
+              </object>
+            </child>
+          </object>
+        </child>        <child type="overlay">
           <object class="GtkPicture" id="player">
             <property name="halign">fill</property>
             <property name="valign">fill</property>

@@ -81,19 +81,27 @@
   }
 }
 
-// A favourite has a red heart in the corner of its item. Its size is set from the item's.
-.favourite-badge {
-  margin: 4px;
-  color: #e01b24;
-  -gtk-icon-shadow: 0 1px 2px rgba(0, 0, 0, 0.6);
-}
-
-// A rated item has its rating in a pill in the opposite corner. The text size is set from the item's.
-.rating-badge {
-  margin: 4px;
+// Badges sit in the corners of an item, in boxes at each corner: a badge's setting chooses its corner, and badges
+// sharing one stand in a line or a stack in the box there. Their text size is set from the item's. The semi-opaque
+// background behind them is the badges-background setting, on the visual part.
+.favourite-badge,
+.rating-badge,
+.playlist-badge,
+.watched-badge {
   padding: 0 0.4em;
   border-radius: 99px;
   font-weight: bold;
-  color: #f9f06b;
+  text-shadow: 0 1px 3px rgba(0, 0, 0, 0.8);
+}
+
+.badges-background .favourite-badge,
+.badges-background .rating-badge,
+.badges-background .playlist-badge,
+.badges-background .watched-badge {
   background-color: rgba(0, 0, 0, 0.6);
+}
+
+// The number after the star is read as part of the star.
+.rating-badge {
+  color: #f9f06b;
 }

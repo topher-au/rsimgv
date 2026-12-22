@@ -560,28 +560,107 @@ fn icon_of(cell: &gtk::Box) -> Option<gtk::Image> {
     cell.first_child().and_then(|visual| visual.first_child()).and_downcast::<gtk::Image>()
 }
 
-/// The heart in a cell's visual part, which shows while the item is a favourite.
-fn heart_of(cell: &gtk::Box) -> Option<gtk::Image> {
-    cell.first_child().and_then(|visual| visual.first_child()).and_then(|icon| icon.next_sibling()).and_downcast::<gtk::Image>()
+/// Where a badge goes on an item, or nowhere. A setting value names it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum BadgeCorner {
+    #[default]
+    None,
+    TopLeft,
+    TopRight,
+    BottomLeft,
+    BottomRight,
 }
 
-/// The rating badge in a cell's visual part, which is just after the heart.
-fn rating_of(cell: &gtk::Box) -> Option<gtk::Label> {
-    heart_of(cell).and_then(|heart| heart.next_sibling()).and_downcast::<gtk::Label>()
+impl BadgeCorner {
+    /// The corner the setting value `name` names, or `None` for any other.
+    fn from_name(name: &str) -> Self {
+        match name {
+            "top-left" => Self::TopLeft,
+            "top-right" => Self::TopRight,
+            "bottom-left" => Self::BottomLeft,
+            "bottom-right" => Self::BottomRight,
+            _ => Self::None,
+        }
+    }
+
+    /// Which of an item's corner boxes, in the order the item's template lays them out after its icon, is this
+    /// corner's. `None` has none and is never asked.
+    fn slot(self) -> usize {
+        match self {
+            Self::TopLeft => 0,
+            Self::TopRight => 1,
+            Self::BottomLeft => 2,
+            Self::BottomRight => 3,
+            Self::None => 0,
+        }
+    }
 }
 
-/// The largest a badge is, in pixels, and the smallest it is made for a thumbnail too small to carry that.
-const BADGE_MAX: i32 = 32;
+/// How badges assigned to the same corner of an item are arranged, in a line along the edge or stacked into the
+/// item. A setting value names it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum BadgeLayout {
+    #[default]
+    Line,
+    Stack,
+}
+
+impl BadgeLayout {
+    /// The layout the setting value `name` names, or `Line` for any other.
+    fn from_name(name: &str) -> Self {
+        match name {
+            "stack" => Self::Stack,
+            _ => Self::Line,
+        }
+    }
+}
+
+/// The badge label called `name` anywhere in a cell's visual part. A badge lives in the box of the corner its
+/// setting chooses, which moves, so it is found by name rather than by where it sits.
+fn badge_of(cell: &gtk::Box, name: &str) -> Option<gtk::Label> {
+    fn find_label(widget: &gtk::Widget, name: &str) -> Option<gtk::Label> {
+        if widget.widget_name() == name {
+            return widget.clone().downcast::<gtk::Label>().ok();
+        }
+        let mut child = widget.first_child();
+        while let Some(next) = child {
+            if let Some(found) = find_label(&next, name) {
+                return Some(found);
+            }
+            child = next.next_sibling();
+        }
+        None
+    }
+    find_label(cell.upcast_ref(), name)
+}
+
+/// The box in a cell's visual part at `corner`, holding the badges assigned there. The boxes follow the icon in
+/// the order `BadgeCorner::slot` numbers them.
+fn corner_box_of(cell: &gtk::Box, corner: BadgeCorner) -> Option<gtk::Box> {
+    let mut overlay_child = icon_of(cell)?.next_sibling()?;
+    for _ in 0..corner.slot() {
+        overlay_child = overlay_child.next_sibling()?;
+    }
+    overlay_child.downcast::<gtk::Box>().ok()
+}
+/// The largest a badge is made, in pixels, and the smallest it is made for a thumbnail too small to carry that.
+const BADGE_MAX: i32 = 128;
 const BADGE_MIN: i32 = 12;
 
-/// The size of the badges on a thumbnail `thumbnail` pixels across: a quarter of it, so a small thumbnail is not covered.
-fn badge_size(thumbnail: i32) -> i32 {
-    (thumbnail / 4).clamp(BADGE_MIN, BADGE_MAX)
+/// The size of the badges on a thumbnail `thumbnail` pixels across: `percent` of it (a quarter by default), so a
+/// small thumbnail is not covered.
+fn badge_size(thumbnail: i32, percent: i32) -> i32 {
+    (thumbnail * percent / 100).clamp(BADGE_MIN, BADGE_MAX)
 }
 
-/// The rating as a badge writes it: its whole stars after one star, such as `★4`.
+/// The rating as a badge writes it: a star followed by its whole stars, such as ⭐ 4.
 fn rating_badge_text(rating: u8) -> String {
-    format!("★{}", ((u32::from(rating) + 10) / 20).clamp(1, 5))
+    format!("⭐ {}", ((u32::from(rating) + 10) / 20).clamp(1, 5))
+}
+
+/// The watched badge as it writes it: an eye followed by how many times the item has been viewed, such as 👁 3.
+fn watched_badge_text(views: u64) -> String {
+    format!("👁 {views}")
 }
 
 /// Whether `entry` is a favourite. Everything in the favourites folder is one, so it need not be looked up.
@@ -589,26 +668,86 @@ fn is_favourite_entry(entry: &FileEntry) -> bool {
     entry.location().scheme() == crate::vfs::FAVOURITES_SCHEME || is_favourite(entry.location())
 }
 
-/// Shows the heart on `cell` if `entry` is a favourite, and the rating badge if ratings are shown and it has one. A
-/// folder has neither.
-fn update_favourite(view: &BrowseView, cell: &gtk::Box, entry: &FileEntry) {
-    let (Some(heart), Some(badge)) = (heart_of(cell), rating_of(cell)) else { return };
-    let favourite = is_favourite_entry(entry);
-    heart.set_visible(!entry.is_dir() && favourite);
+/// Shows the badges on a cell that the entry has earned, each in the corner its setting chooses: the scroll for
+/// the playlist, the heart for a favourite, the star and its rating, and the eye and its view count. A folder
+/// has none, and a badge whose setting is nowhere is not shown.
+fn update_badges(view: &BrowseView, cell: &gtk::Box, entry: &FileEntry) {
+    let (Some(playlist), Some(favourite), Some(badge), Some(watched)) = (
+        badge_of(cell, "playlist-badge"),
+        badge_of(cell, "favourite-badge"),
+        badge_of(cell, "rating-badge"),
+        badge_of(cell, "watched-badge"),
+    ) else {
+        return;
+    };
+    let file = !entry.is_dir();
+    let playlist_corner = BadgeCorner::from_name(&view.playlist_badge());
+    let favourite_corner = BadgeCorner::from_name(&view.favourite_badge());
+    let rating_corner = BadgeCorner::from_name(&view.rating_badge());
+    let watched_corner = BadgeCorner::from_name(&view.watched_badge());
+    playlist.set_visible(file && playlist_corner != BadgeCorner::None && crate::playlist::contains(entry.location()));
+    favourite.set_visible(file && favourite_corner != BadgeCorner::None && is_favourite_entry(entry));
     // The item's own rating first, then one looked up elsewhere for it.
-    let rating = (view.rating_badges() && !entry.is_dir()).then(|| rating_at(entry.location()).or_else(|| entry.rating())).flatten();
+    let rating = (file && rating_corner != BadgeCorner::None).then(|| rating_at(entry.location()).or_else(|| entry.rating())).flatten();
     match rating {
         Some(rating) => badge.set_label(&rating_badge_text(rating)),
         None => badge.set_label(""),
     }
     badge.set_visible(rating.is_some());
-    place_badges(cell);
+    let views = (file && watched_corner != BadgeCorner::None)
+        .then(|| watch_totals(entry.location()).map(|(views, _)| views).filter(|views| *views > 0))
+        .flatten();
+    match views {
+        Some(views) => watched.set_label(&watched_badge_text(views)),
+        None => watched.set_label(""),
+    }
+    watched.set_visible(views.is_some());
+    place_badges(view, cell);
 }
-
-/// Sizes the badges on `cell` for its thumbnail, and moves them to the corners of the thumbnail, which a picture
-/// narrower or shorter than the item leaves inset from the item's own corners.
-fn place_badges(cell: &gtk::Box) {
-    let (Some(heart), Some(badge), Some(icon)) = (heart_of(cell), rating_of(cell), icon_of(cell)) else { return };
+/// Sizes the badges on `cell` for its thumbnail, puts each in the box of the corner its setting chooses, and
+/// moves those boxes to the corners of the thumbnail, which a picture narrower or shorter than the item leaves
+/// inset from the item's own corners. Badges sharing a corner stand in the box in a line or a stack, as the
+/// layout setting says, in the order they are put in here.
+fn place_badges(view: &BrowseView, cell: &gtk::Box) {
+    let (Some(playlist), Some(favourite), Some(badge), Some(watched), Some(icon), Some(visual)) = (
+        badge_of(cell, "playlist-badge"),
+        badge_of(cell, "favourite-badge"),
+        badge_of(cell, "rating-badge"),
+        badge_of(cell, "watched-badge"),
+        icon_of(cell),
+        cell.first_child(),
+    ) else {
+        return;
+    };
+    if view.badge_background() {
+        visual.add_css_class("badges-background");
+    } else {
+        visual.remove_css_class("badges-background");
+    }
+    let orientation = match BadgeLayout::from_name(&view.badge_layout()) {
+        BadgeLayout::Line => gtk::Orientation::Horizontal,
+        BadgeLayout::Stack => gtk::Orientation::Vertical,
+    };
+    for corner in [BadgeCorner::TopLeft, BadgeCorner::TopRight, BadgeCorner::BottomLeft, BadgeCorner::BottomRight] {
+        if let Some(corner_box) = corner_box_of(cell, corner) {
+            corner_box.set_orientation(orientation);
+        }
+    }
+    // In this order, so badges sharing a corner stand playlist, favourite, rating, watched.
+    for (label, setting) in [
+        (&playlist, view.playlist_badge()),
+        (&favourite, view.favourite_badge()),
+        (&badge, view.rating_badge()),
+        (&watched, view.watched_badge()),
+    ] {
+        let corner = BadgeCorner::from_name(&setting);
+        if corner != BadgeCorner::None {
+            if let Some(corner_box) = corner_box_of(cell, corner) {
+                label.unparent();
+                corner_box.append(label);
+            }
+        }
+    }
     let (mut inset_x, mut inset_y) = (0, 0);
     let size = icon.pixel_size().max(0);
     if let Some(paintable) = icon.paintable() {
@@ -621,16 +760,39 @@ fn place_badges(cell: &gtk::Box) {
             inset_y = ((size - height) / 2.0).round() as i32;
         }
     }
-    let badge_size = badge_size(size);
-    heart.set_pixel_size(badge_size);
-    heart.set_margin_end(inset_x);
-    heart.set_margin_top(inset_y);
-    // The rating's text is about half the height of the heart, so a pill is as tall as a heart's half.
+    let badge_size = badge_size(size, view.badge_size());
+    let margin = view.badge_margin().max(0);
+    // A badge's text is about half the height of a heart icon, so a pill is as tall as a heart's half.
     let attributes = gtk::pango::AttrList::new();
     attributes.insert(gtk::pango::AttrSize::new_size_absolute(badge_size * gtk::pango::SCALE / 2));
-    badge.set_attributes(Some(&attributes));
-    badge.set_margin_start(inset_x);
-    badge.set_margin_bottom(inset_y);
+    for label in [&playlist, &favourite, &badge, &watched] {
+        label.set_attributes(Some(&attributes));
+    }
+    // Each corner box sits in its corner of the thumbnail, a badge's margin in from the picture's edge.
+    if let Some(corner_box) = corner_box_of(cell, BadgeCorner::TopLeft) {
+        corner_box.set_margin_start(inset_x + margin);
+        corner_box.set_margin_end(0);
+        corner_box.set_margin_top(inset_y + margin);
+        corner_box.set_margin_bottom(0);
+    }
+    if let Some(corner_box) = corner_box_of(cell, BadgeCorner::TopRight) {
+        corner_box.set_margin_start(0);
+        corner_box.set_margin_end(inset_x + margin);
+        corner_box.set_margin_top(inset_y + margin);
+        corner_box.set_margin_bottom(0);
+    }
+    if let Some(corner_box) = corner_box_of(cell, BadgeCorner::BottomLeft) {
+        corner_box.set_margin_start(inset_x + margin);
+        corner_box.set_margin_end(0);
+        corner_box.set_margin_top(0);
+        corner_box.set_margin_bottom(inset_y + margin);
+    }
+    if let Some(corner_box) = corner_box_of(cell, BadgeCorner::BottomRight) {
+        corner_box.set_margin_start(0);
+        corner_box.set_margin_end(inset_x + margin);
+        corner_box.set_margin_top(0);
+        corner_box.set_margin_bottom(inset_y + margin);
+    }
 }
 
 /// The picture in a cell's visual part, where an embedded video preview is shown.
@@ -674,6 +836,7 @@ fn request_thumbnail(
     // A video's still is drawn between film strips.
     let film = media == ThumbnailMedia::Video;
     let crop = view.thumbnail_crop();
+    let view_weak = view.downgrade();
     Thumbnails::shared().request_still(
         &path,
         crate::fs::thumbnail::stamp(&path),
@@ -686,8 +849,8 @@ fn request_thumbnail(
                 icon.set_paintable(Some(&picture_paintable(texture, crop, film)));
                 if let Some(visual) = icon.parent() {
                     visual.add_css_class("has-thumbnail");
-                    if let Some(cell) = visual.parent().and_downcast::<gtk::Box>() {
-                        place_badges(&cell);
+                    if let (Some(cell), Some(view)) = (visual.parent().and_downcast::<gtk::Box>(), view_weak.upgrade()) {
+                        place_badges(&view, &cell);
                     }
                 }
             }
@@ -1432,9 +1595,30 @@ mod imp {
         /// Crop each picture and video thumbnail to a square that fills the item's visual part.
         #[property(get, set)]
         thumbnail_crop: Cell<bool>,
-        /// Show each rated item's rating as a badge on it.
+        /// Where the heart goes on each favourited item.
         #[property(get, set)]
-        rating_badges: Cell<bool>,
+        favourite_badge: RefCell<String>,
+        /// Where each rated item's rating badge goes.
+        #[property(get, set)]
+        rating_badge: RefCell<String>,
+        /// Where the badge goes on each item in the current playlist.
+        #[property(get, set)]
+        playlist_badge: RefCell<String>,
+        /// Where the badge showing how many times each item has been viewed goes.
+        #[property(get, set)]
+        watched_badge: RefCell<String>,
+        /// Show a semi-opaque background behind each badge.
+        #[property(get, set)]
+        badge_background: Cell<bool>,
+        /// How badges sharing a corner are arranged: `line` or `stack`.
+        #[property(get, set)]
+        badge_layout: RefCell<String>,
+        /// The size of badges as a percentage of an item's size.
+        #[property(get, set)]
+        badge_size: Cell<i32>,
+        /// How far in pixels badges sit in from the edge of an item's picture.
+        #[property(get, set)]
+        badge_margin: Cell<i32>,
         /// Show the title another system knows a file by in place of its file name.
         #[property(get, set)]
         remote_titles: Cell<bool>,
@@ -1914,7 +2098,14 @@ mod imp {
             });
             obj.connect_favourites_only_notify(|view| view.refresh_filter());
             obj.connect_thumbnail_crop_notify(|view| view.refresh_items());
-            obj.connect_rating_badges_notify(|view| view.refresh_favourites());
+            obj.connect_favourite_badge_notify(|view| view.refresh_favourites());
+            obj.connect_rating_badge_notify(|view| view.refresh_favourites());
+            obj.connect_playlist_badge_notify(|view| view.refresh_favourites());
+            obj.connect_watched_badge_notify(|view| view.refresh_favourites());
+            obj.connect_badge_background_notify(|view| view.refresh_favourites());
+            obj.connect_badge_layout_notify(|view| view.refresh_favourites());
+            obj.connect_badge_size_notify(|view| view.refresh_favourites());
+            obj.connect_badge_margin_notify(|view| view.refresh_favourites());
             obj.connect_remote_titles_notify(|view| view.refresh_items());
             obj.connect_directory_previews_notify(|view| view.refresh_items());
             obj.connect_folder_preview_cycle_notify(|view| view.update_cycle());
@@ -2114,7 +2305,7 @@ fn style_item(view: &BrowseView, cell: &gtk::Box, entry: &FileEntry) {
     info.set_wrap_mode(gtk::pango::WrapMode::WordChar);
 
     update_info(view, cell, entry, &info);
-    update_favourite(view, cell, entry);
+    update_badges(view, cell, entry);
 }
 
 /// Shows `entry`'s name in `name`: its remote title where remote titles are shown and it has one, and
@@ -2520,7 +2711,7 @@ impl BrowseView {
                 if let Some(visual) = icon.parent() {
                     visual.add_css_class("has-thumbnail");
                 }
-                place_badges(&cell);
+                place_badges(&view, &cell);
             },
         );
     }
@@ -2846,6 +3037,12 @@ impl BrowseView {
     /// Shows again which of the items are in the playlist, as it has changed.
     pub fn refresh_playlist_marks(&self) {
         self.imp().grid.update_selected_classes();
+        for cell in self.imp().grid.shown_cells() {
+            let Some(cell) = cell.downcast_ref::<gtk::Box>() else { continue };
+            if let Some(entry) = entry_in(self, cell) {
+                update_badges(self, cell, &entry);
+            }
+        }
     }
 
     /// Shows the items' thumbnails again, as the thumbnail cache was cleared and they are to be made again.
@@ -2933,7 +3130,7 @@ impl BrowseView {
         for cell in self.imp().grid.shown_cells() {
             let Some(cell) = cell.downcast_ref::<gtk::Box>() else { continue };
             if let Some(entry) = entry_in(self, cell) {
-                update_favourite(self, cell, &entry);
+                update_badges(self, cell, &entry);
                 // A rating learnt or changed elsewhere is shown by the info's rating field too, which the
                 // badge above does not cover.
                 if let Some(info) = info_label_of(cell) {
@@ -4501,6 +4698,23 @@ mod change_tests {
 
     fn names(store: &gio::ListStore) -> Vec<String> {
         (0..store.n_items()).filter_map(|i| store.item(i).and_downcast::<FileEntry>()).map(|e| e.name()).collect()
+    }
+
+    #[test]
+    fn badges_write_a_star_or_an_eye_and_their_number() {
+        assert_eq!(rating_badge_text(100), "⭐ 5");
+        assert_eq!(rating_badge_text(20), "⭐ 1");
+        assert_eq!(rating_badge_text(73), "⭐ 4");
+        assert_eq!(watched_badge_text(3), "👁 3");
+        assert_eq!(BadgeCorner::from_name("top-right"), BadgeCorner::TopRight);
+        assert_eq!(BadgeCorner::from_name("bottom-left"), BadgeCorner::BottomLeft);
+        assert_eq!(BadgeCorner::from_name("nowhere"), BadgeCorner::None);
+        assert_eq!(BadgeLayout::from_name("stack"), BadgeLayout::Stack);
+        assert_eq!(BadgeLayout::from_name("nowhere"), BadgeLayout::Line);
+        assert_eq!(badge_size(128, 25), 32);
+        assert_eq!(badge_size(64, 50), 32);
+        assert_eq!(badge_size(32, 10), 12, "no smaller than the smallest badge");
+        assert_eq!(badge_size(2048, 50), 128, "no larger than the largest badge");
     }
 
     #[test]

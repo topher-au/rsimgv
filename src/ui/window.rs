@@ -4981,7 +4981,14 @@ impl Window {
             settings.bind("browse.show-videos", browse, "show-videos").build();
             settings.bind("browse.favourites-only", browse, "favourites-only").build();
             settings.bind("thumbnails.crop", browse, "thumbnail-crop").build();
-            settings.bind("browse.rating-badges", browse, "rating-badges").build();
+            settings.bind("browse.favourite-badge", browse, "favourite-badge").build();
+            settings.bind("browse.rating-badge", browse, "rating-badge").build();
+            settings.bind("browse.playlist-badge", browse, "playlist-badge").build();
+            settings.bind("browse.watched-badge", browse, "watched-badge").build();
+            settings.bind("browse.badge-background", browse, "badge-background").build();
+            settings.bind("browse.badge-layout", browse, "badge-layout").build();
+            settings.bind("browse.badge-size", browse, "badge-size").build();
+            settings.bind("browse.badge-margin", browse, "badge-margin").build();
             settings.bind("browse.remote-titles", browse, "remote-titles").build();
             settings.bind("browse.video-frame-previews", browse, "video-frame-previews").build();
             settings.bind("video.mpv.args", browse, "mpv-options").build();

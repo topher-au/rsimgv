@@ -1,12 +1,18 @@
 """Sends what rsimgv holds of how a file was watched to the scene of a Stash server.
 
-What rsimgv holds is the truth. A file's rating, the time of each of its views, the time spent watching it and whether
-it is a favourite are sent to the scene that is the file, replacing whatever the server holds: a rating the server has
-and rsimgv does not is taken away there, a play the server has and rsimgv does not is taken away there, and the time
-watched on the server becomes the time rsimgv holds. Nothing is ever read back into rsimgv, so a change made in Stash
-is replaced by rsimgv's next time the file is opened, watched, rated or favourited, or at the next polling of the file in
-the viewer. A favourite is held on a scene as a tag named ``Favourite``, created in Stash if the server has none, as
-scenes have no favourite flag of their own.
+What rsimgv holds is the truth for the time of each of its views, the time spent watching it and whether it is a
+favourite: those are sent to the scene that is the file, replacing whatever the server holds, a play the server has
+and rsimgv does not is taken away there, and the time watched on the server becomes the time rsimgv holds. Nothing
+of those is ever read back into rsimgv, so a change made in Stash is replaced by rsimgv's next time the file is
+opened, watched, rated or favourited, or at the next polling of the file in the viewer.
+
+A rating is the exception: it is kept the same on both sides where either side changed it. The last rating the two
+sides agreed on is remembered while rsimgv runs. If the server's rating has moved from that agreement and the local
+one has not, the server's rating is brought here instead of being replaced; if the local one has moved, it is sent
+there as before. The first time a scene is synced in a run there is no agreement to compare with, so the server's
+rating is taken unless a rating was changed here after the scene last changed there. An explicit export still sends
+what rsimgv holds, rating included. A favourite is held on a scene as a tag named ``Favourite``, created in Stash if
+the server has none, as scenes have no favourite flag of their own.
 
 A file is matched to a scene by its oshash. If the server has none with that hash, the scene whose file is at the same
 path, and the same size, is taken. If several scenes share the hash, the one with the file's path is taken, and then
@@ -17,6 +23,7 @@ import hashlib
 import os
 import struct
 import threading
+import time
 from datetime import datetime, timezone
 
 import rsimgv
@@ -30,7 +37,7 @@ MIN_SECONDS = 0.5
 # The tag a favourite scene carries in Stash.
 FAVOURITE_TAG = "Favourite"
 
-SCENE_FIELDS = "id rating100 play_duration play_history tags { id name } files { path size fingerprints { type value } }"
+SCENE_FIELDS = "id rating100 updated_at play_duration play_history tags { id name } files { path size fingerprints { type value } }"
 
 
 def oshash_of(file, size):
@@ -82,6 +89,13 @@ class StashSync:
         self.again = set()
         # The scene each file is, by its place and size and time, with None for a file the server does not know.
         self.known = {}
+        # The rating each scene and this side last agreed on, by scene id, remembered while rsimgv runs. A scene
+        # whose rating here still matches it while the server's has moved was rated on the server, and is brought
+        # here; one whose rating here has moved from it was rated here, and is sent there.
+        self.agreed_ratings = {}
+        # When each file's history last changed here, by place. A first sync of a scene takes the server's rating
+        # unless the file's history changed here after the scene last changed there.
+        self.changed_here = {}
         # The id of the ``Favourite`` tag on the server, once it has been looked up or made.
         self.tag_lock = threading.Lock()
         self.favourite_tag = None
@@ -119,6 +133,9 @@ class StashSync:
         elif name == "viewer.closed":
             self.shown = None
             return
+        if where and name == "history.changed":
+            with self.lock:
+                self.changed_here[where] = time.time()
         if where and name in ("viewer.item_changed", "viewer.opened", "history.changed", "favourites.changed"):
             self.request(where)
 
@@ -244,7 +261,7 @@ class StashSync:
                 skipped += 1
             else:
                 try:
-                    if self.sync(where, local, scene_id):
+                    if self.sync(where, local, scene_id, from_export=True):
                         sent += 1
                         done.add(str(scene_id))
                     else:
@@ -267,9 +284,10 @@ class StashSync:
 
     # ---- Sending one file
 
-    def sync(self, where, local, scene_id=None):
-        """Brings the scene that is the file at ``where`` to ``local``. True if the server has such a scene. Runs on a
-        worker thread."""
+    def sync(self, where, local, scene_id=None, from_export=False):
+        """Brings the scene that is the file at ``where`` to ``local``, save that a rating the server has moved
+        since the two sides last agreed, and this side has not, is brought here instead. True if the server has
+        such a scene. Runs on a worker thread."""
         if scene_id is None:
             scene_id = self.find_scene(where)
         if scene_id is None:
@@ -278,8 +296,46 @@ class StashSync:
             f"query($id: ID) {{ findScene(id: $id) {{ {SCENE_FIELDS} }} }}", {"id": scene_id})["findScene"]
         if scene is None:
             return False
+        server_rating = scene.get("rating100") or None
+        if local["rating"] != server_rating and not from_export and self.server_rating_wins(where, scene_id, local["rating"], scene):
+            was = local["rating"]
+            local["rating"] = server_rating
+            rsimgv.ui.idle_add(lambda: self.import_rating(where, was, server_rating))
         self.push(scene_id, scene, local)
+        with self.lock:
+            if len(self.agreed_ratings) >= MAX_KNOWN:
+                self.agreed_ratings.clear()
+            self.agreed_ratings[str(scene_id)] = local["rating"]
         return True
+
+    def server_rating_wins(self, where, scene_id, local_rating, scene):
+        """Whether the server's rating should be brought here rather than replaced by ``local_rating``: the two
+        sides agreed on a rating and only the server has moved from it, or they have not agreed in this run and
+        this file's history did not change here after the scene last changed there."""
+        with self.lock:
+            agreed_known = str(scene_id) in self.agreed_ratings
+            agreed = self.agreed_ratings.get(str(scene_id))
+            changed_here = self.changed_here.get(where, 0)
+        if agreed_known:
+            return agreed == local_rating
+        updated = 0
+        if scene.get("updated_at"):
+            try:
+                updated = to_seconds(scene["updated_at"])
+            except Exception:
+                updated = 0
+        return changed_here <= updated
+
+    def import_rating(self, where, was, rating):
+        """Sets the rating rsimgv holds of ``where`` to ``rating``, the server's, unless it has been rated here
+        since --- the rating it held when the server's was read, ``was``. Runs on the main thread, as the
+        ``host.call`` it makes does."""
+        try:
+            if rsimgv.host.call("history.get", {"path": where}).get("rating") != was:
+                return
+            rsimgv.host.call("history.set", {"path": where, "rating": rating})
+        except Exception as exc:
+            self.warn(exc)
 
     def push(self, scene_id, scene, local):
         """Brings the scene ``scene`` on the server to ``local``: its rating and time watched as one update, its plays

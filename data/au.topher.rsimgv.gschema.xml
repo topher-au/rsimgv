@@ -50,9 +50,71 @@
       <default>'first-last'</default>
       <summary>Where folders are listed: not at all, before and after the files as the sort order says, or among the files</summary>
     </key>
-    <key name="rating-badges" type="b">
+    <key name="favourite-badge" type="s">
+      <choices>
+        <choice value="none"/>
+        <choice value="top-left"/>
+        <choice value="top-right"/>
+        <choice value="bottom-left"/>
+        <choice value="bottom-right"/>
+      </choices>
+      <default>'top-right'</default>
+      <summary>Where a heart badge goes on each favourited picture and video in the browse view, or nowhere</summary>
+    </key>
+    <key name="rating-badge" type="s">
+      <choices>
+        <choice value="none"/>
+        <choice value="top-left"/>
+        <choice value="top-right"/>
+        <choice value="bottom-left"/>
+        <choice value="bottom-right"/>
+      </choices>
+      <default>'bottom-right'</default>
+      <summary>Where each rated picture and video's rating badge goes in the browse view, or nowhere</summary>
+    </key>
+    <key name="playlist-badge" type="s">
+      <choices>
+        <choice value="none"/>
+        <choice value="top-left"/>
+        <choice value="top-right"/>
+        <choice value="bottom-left"/>
+        <choice value="bottom-right"/>
+      </choices>
+      <default>'none'</default>
+      <summary>Where a badge goes on each picture and video in the current playlist in the browse view, or nowhere</summary>
+    </key>
+    <key name="watched-badge" type="s">
+      <choices>
+        <choice value="none"/>
+        <choice value="top-left"/>
+        <choice value="top-right"/>
+        <choice value="bottom-left"/>
+        <choice value="bottom-right"/>
+      </choices>
+      <default>'none'</default>
+      <summary>Where a badge showing how many times each picture and video has been viewed goes in the browse view, or nowhere</summary>
+    </key>
+    <key name="badge-background" type="b">
       <default>false</default>
-      <summary>Show each rated picture and video's rating as a badge on its item</summary>
+      <summary>Show a semi-opaque background behind each badge on items in the browse view</summary>
+    </key>
+    <key name="badge-layout" type="s">
+      <choices>
+        <choice value="line"/>
+        <choice value="stack"/>
+      </choices>
+      <default>'line'</default>
+      <summary>How badges assigned to the same corner of an item in the browse view are arranged: in a line along the edge, or stacked into the item</summary>
+    </key>
+    <key name="badge-size" type="i">
+      <default>25</default>
+      <range min="10" max="50"/>
+      <summary>Size of badges on items in the browse view, as a percentage of the item's size</summary>
+    </key>
+    <key name="badge-margin" type="i">
+      <default>4</default>
+      <range min="0" max="64"/>
+      <summary>How far in pixels badges on items in the browse view sit in from the edge of the item's picture</summary>
     </key>
     <key name="remote-titles" type="b">
       <default>true</default>

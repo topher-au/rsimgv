@@ -126,7 +126,21 @@ mod imp {
         #[template_child]
         pub cache_all_row: TemplateChild<adw::ActionRow>,
         #[template_child]
-        pub rating_badges_row: TemplateChild<adw::SwitchRow>,
+        pub favourite_badge_row: TemplateChild<adw::ComboRow>,
+        #[template_child]
+        pub rating_badge_row: TemplateChild<adw::ComboRow>,
+        #[template_child]
+        pub playlist_badge_row: TemplateChild<adw::ComboRow>,
+        #[template_child]
+        pub watched_badge_row: TemplateChild<adw::ComboRow>,
+        #[template_child]
+        pub badge_layout_row: TemplateChild<adw::ComboRow>,
+        #[template_child]
+        pub badge_background_row: TemplateChild<adw::SwitchRow>,
+        #[template_child]
+        pub badge_size_row: TemplateChild<adw::SpinRow>,
+        #[template_child]
+        pub badge_margin_row: TemplateChild<adw::SpinRow>,
         #[template_child]
         pub remote_titles_row: TemplateChild<adw::SwitchRow>,
         #[template_child]
@@ -603,6 +617,8 @@ impl PreferencesDialog {
         bind_port(settings, &imp.video_start_delay_row, "video.start-delay");
         bind_port(settings, &imp.scroll_speed_row, "mouse.scroll.speed");
         bind_port(settings, &imp.thumbnail_bar_size_row, "viewer.thumbnail-bar.size");
+        bind_port(settings, &imp.badge_size_row, "browse.badge-size");
+        bind_port(settings, &imp.badge_margin_row, "browse.badge-margin");
         dialog.bind_video_backend(settings);
         dialog.bind_remote(settings);
         settings.bind("remote.external-access", &*imp.ipc_external_row, "active").build();
@@ -1270,7 +1286,7 @@ fn bind_switches(settings: &Settings, imp: &imp::PreferencesDialog) {
         ("viewer.thumbnail-bar.overlay", &imp.thumbnail_bar_overlay_row),
         ("viewer.thumbnail-bar.pinned", &imp.thumbnail_bar_pinned_row),
         ("viewer.thumbnail-bar.names", &imp.thumbnail_bar_names_row),
-        ("browse.rating-badges", &imp.rating_badges_row),
+        ("browse.badge-background", &imp.badge_background_row),
         ("browse.remote-titles", &imp.remote_titles_row),
         ("thumbnails.crop-video", &imp.thumbnail_crop_video_row),
         ("video.scaled-times", &imp.video_scaled_times_row),
@@ -1290,12 +1306,18 @@ fn bind_switches(settings: &Settings, imp: &imp::PreferencesDialog) {
 /// The sorts the default-sorting row offers, in the order its list shows them.
 const SORT_BY_CHOICES: [&str; 8] = ["filename", "title", "modified", "created", "size", "duration", "resolution", "type"];
 
+/// The corners a badge on a browse item can go to, or nowhere, in the order the Badges rows offer them.
+const BADGE_CORNERS: [&str; 5] = ["none", "top-left", "top-right", "bottom-left", "bottom-right"];
+
+/// The arrangements badges sharing a corner can take, in the order the Badges row offers them.
+const BADGE_LAYOUTS: [&str; 2] = ["line", "stack"];
+
 /// Binds each combo row to a string setting whose value is one of `choices`, by position in the row.
 /// The ids of what a mouse button's click can do, in the order the Mouse page lists them.
 const MOUSE_ACTIONS: &[&str] = &["none", "play-pause", "mute", "fullscreen", "context-menu", "seek-back", "seek-forward", "previous-chapter", "next-chapter", "previous", "next", "back", "forward", "up"];
 
 fn bind_choices(settings: &Settings, imp: &imp::PreferencesDialog) {
-    let combos: [(&str, &glib::Object, &[&str]); 34] = [
+    let combos: [(&str, &glib::Object, &[&str]); 39] = [
         ("browse.tree-monitoring", imp.tree_monitoring_row.upcast_ref(), &["off", "expanded", "visible"]),
         ("browse.video-frame-previews", imp.video_frame_previews_row.upcast_ref(), &["none", "frames", "embedded"]),
         ("thumbnails.aggression", imp.thumbnail_aggression_row.upcast_ref(), &["low", "standard", "increased", "high", "extreme"]),
@@ -1330,6 +1352,11 @@ fn bind_choices(settings: &Settings, imp: &imp::PreferencesDialog) {
         ("browse.info.layout", imp.info_layout_dropdown.upcast_ref(), &["disabled", "stacked", "inline"]),
         ("video.svp.fps.mode", imp.svp_fps_mode_row.upcast_ref(), &["default", "fixed", "variable", "display"]),
         ("playlist.window.headerbar", imp.playlist_window_headerbar_row.upcast_ref(), &["full", "compact", "none"]),
+        ("browse.favourite-badge", imp.favourite_badge_row.upcast_ref(), &BADGE_CORNERS),
+        ("browse.rating-badge", imp.rating_badge_row.upcast_ref(), &BADGE_CORNERS),
+        ("browse.playlist-badge", imp.playlist_badge_row.upcast_ref(), &BADGE_CORNERS),
+        ("browse.watched-badge", imp.watched_badge_row.upcast_ref(), &BADGE_CORNERS),
+        ("browse.badge-layout", imp.badge_layout_row.upcast_ref(), &BADGE_LAYOUTS),
     ];
     for (key, object, choices) in combos {
         let choices: &'static [&'static str] = choices;

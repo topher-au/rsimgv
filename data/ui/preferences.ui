@@ -494,12 +494,6 @@
                                   </object>
                                 </child>
                                 <child>
-                                  <object class="AdwSwitchRow" id="rating_badges_row">
-                                    <property name="title">Show ratings on items</property>
-                                    <property name="subtitle">A badge in the corner of each rated picture and video; only files that have been viewed are found</property>
-                                  </object>
-                                </child>
-                                <child>
                                   <object class="AdwSwitchRow" id="remote_titles_row">
                                     <property name="title">Show remote titles</property>
                                     <property name="subtitle">The title another system, such as Stash, knows a file by, in place of its file name, in the browse view, the playlist and the thumbnail bar</property>
@@ -522,6 +516,129 @@
                                           <item>Frames</item>
                                           <item>Embedded Player</item>
                                         </items>
+                                      </object>
+                                    </property>
+                                  </object>
+                                </child>
+                              </object>
+                            </child>
+                            <child>
+                              <object class="AdwPreferencesGroup">
+                                <property name="title">Badges</property>
+                                <child>
+                                  <object class="AdwComboRow" id="favourite_badge_row">
+                                    <property name="title">❤️ Favourites</property>
+                                    <property name="subtitle">Where the heart goes on a favourited picture or video</property>
+                                    <property name="model">
+                                      <object class="GtkStringList">
+                                        <items>
+                                          <item>None</item>
+                                          <item>Top-left</item>
+                                          <item>Top-right</item>
+                                          <item>Bottom-left</item>
+                                          <item>Bottom-right</item>
+                                        </items>
+                                      </object>
+                                    </property>
+                                  </object>
+                                </child>
+                                <child>
+                                  <object class="AdwComboRow" id="rating_badge_row">
+                                    <property name="title">⭐ Rating</property>
+                                    <property name="subtitle">Where a rated picture or video's rating (1 to 5) goes; only files that have been viewed are found</property>
+                                    <property name="model">
+                                      <object class="GtkStringList">
+                                        <items>
+                                          <item>None</item>
+                                          <item>Top-left</item>
+                                          <item>Top-right</item>
+                                          <item>Bottom-left</item>
+                                          <item>Bottom-right</item>
+                                        </items>
+                                      </object>
+                                    </property>
+                                  </object>
+                                </child>
+                                <child>
+                                  <object class="AdwComboRow" id="playlist_badge_row">
+                                    <property name="title">📜 Playlist</property>
+                                    <property name="subtitle">Where the badge goes on a picture or video in the current playlist</property>
+                                    <property name="model">
+                                      <object class="GtkStringList">
+                                        <items>
+                                          <item>None</item>
+                                          <item>Top-left</item>
+                                          <item>Top-right</item>
+                                          <item>Bottom-left</item>
+                                          <item>Bottom-right</item>
+                                        </items>
+                                      </object>
+                                    </property>
+                                  </object>
+                                </child>
+                                <child>
+                                  <object class="AdwComboRow" id="watched_badge_row">
+                                    <property name="title">👁 Views</property>
+                                    <property name="subtitle">Where the badge showing how many times a picture or video has been viewed goes</property>
+                                    <property name="model">
+                                      <object class="GtkStringList">
+                                        <items>
+                                          <item>None</item>
+                                          <item>Top-left</item>
+                                          <item>Top-right</item>
+                                          <item>Bottom-left</item>
+                                          <item>Bottom-right</item>
+                                        </items>
+                                      </object>
+                                    </property>
+                                  </object>
+                                </child>
+                                <child>
+                                  <object class="AdwComboRow" id="badge_layout_row">
+                                    <property name="title">Badges sharing a corner</property>
+                                    <property name="subtitle">Whether they stand in a line along the edge, or stacked into the item</property>
+                                    <property name="model">
+                                      <object class="GtkStringList">
+                                        <items>
+                                          <item>In a line</item>
+                                          <item>In a stack</item>
+                                        </items>
+                                      </object>
+                                    </property>
+                                  </object>
+                                </child>
+                                <child>
+                                  <object class="AdwSwitchRow" id="badge_background_row">
+                                    <property name="title">Background behind badges</property>
+                                    <property name="subtitle">A semi-opaque background behind each badge, so it stands out over any picture</property>
+                                  </object>
+                                </child>
+                                <child>
+                                  <object class="AdwSpinRow" id="badge_size_row">
+                                    <property name="title">Badge size</property>
+                                    <property name="subtitle">Size of badges as a percentage of each item's size</property>
+                                    <property name="adjustment">
+                                      <object class="GtkAdjustment">
+                                        <property name="lower">10</property>
+                                        <property name="upper">50</property>
+                                        <property name="step-increment">5</property>
+                                        <property name="page-increment">5</property>
+                                        <property name="value">25</property>
+                                      </object>
+                                    </property>
+                                  </object>
+                                </child>
+                                <child>
+                                  <object class="AdwSpinRow" id="badge_margin_row">
+                                    <property name="title">Badge margin</property>
+                                    <property name="subtitle">How far badges sit in, in pixels, from the edge of an item's picture</property>
+                                    <property name="adjustment">
+                                      <object class="GtkAdjustment">
+                                        <property name="lower">0</property>
+                                        <property name="upper">64</property>
+                                        <property name="step-increment">1</property>
+                                        <property name="page-increment">4</property>
+                                        <property name="value">4</property>
                                       </object>
                                     </property>
                                   </object>
