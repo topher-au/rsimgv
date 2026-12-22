@@ -1120,6 +1120,7 @@
     <child name="socket" schema="au.topher.rsimgv.remote.socket"/>
     <child name="tcp" schema="au.topher.rsimgv.remote.tcp"/>
     <child name="http" schema="au.topher.rsimgv.remote.http"/>
+    <child name="mcp" schema="au.topher.rsimgv.remote.mcp"/>
     <key name="external-access" type="b">
       <default>false</default>
       <summary>Let other machines reach the TCP and HTTP IPC ports, rather than only localhost</summary>
@@ -1145,6 +1146,33 @@
       <default>9780</default>
       <range min="1" max="65535"/>
       <summary>The HTTP port the JSON IPC is served on, when HTTP is enabled</summary>
+    </key>
+  </schema>
+  <schema id="au.topher.rsimgv.remote.mcp" path="/au/topher/rsimgv/remote/mcp/">
+    <key name="enabled" type="b">
+      <default>false</default>
+      <summary>Serve the Model Context Protocol over HTTP for MCP clients such as Claude</summary>
+    </key>
+    <key name="port" type="i">
+      <default>8765</default>
+      <range min="1024" max="65535"/>
+      <summary>The port the MCP server listens on, when enabled</summary>
+    </key>
+    <key name="bind-address" type="s">
+      <default>'127.0.0.1'</default>
+      <summary>The address the MCP server listens on; a non-loopback address needs a token</summary>
+    </key>
+    <key name="token" type="s">
+      <default>''</default>
+      <summary>The bearer token MCP clients must present; required for a non-loopback listen address</summary>
+    </key>
+    <key name="read-only" type="b">
+      <default>false</default>
+      <summary>Offer only the MCP tools that look, not those that navigate, run actions or change settings</summary>
+    </key>
+    <key name="allow-raw-methods" type="b">
+      <default>false</default>
+      <summary>Offer the MCP call_method tool, which reaches any host method and bypasses the limits the other tools apply</summary>
     </key>
   </schema>
   <schema id="au.topher.rsimgv.scripts" path="/au/topher/rsimgv/scripts/">
