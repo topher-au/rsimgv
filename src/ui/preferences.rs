@@ -1382,7 +1382,7 @@ fn rebuild_info_list(settings: &Settings, imp: &imp::PreferencesDialog) {
     }
 
     let menu = gio::Menu::new();
-    for field in InfoField::ALL.into_iter().filter(|field| !shown.iter().any(|key| key == field.key())) {
+    for field in InfoField::ALL.into_iter().filter(|field| !shown.iter().any(|key| *key == field.key())) {
         let item = gio::MenuItem::new(Some(field.title()), None);
         item.set_action_and_target_value(Some("prefs.add-info"), Some(&field.key().to_variant()));
         menu.append_item(&item);
@@ -1402,7 +1402,8 @@ fn info_row(settings: &Settings, index: usize, field: InfoField) -> gtk::Box {
 
     let drag = gtk::DragSource::new();
     drag.set_actions(gtk::gdk::DragAction::MOVE);
-    drag.connect_prepare(move |_, _, _| Some(gtk::gdk::ContentProvider::for_value(&field.key().to_value())));
+    let drag_key = field.key();
+    drag.connect_prepare(move |_, _, _| Some(gtk::gdk::ContentProvider::for_value(&drag_key.to_value())));
     handle.add_controller(drag);
 
     let drop = gtk::DropTarget::new(String::static_type(), gtk::gdk::DragAction::MOVE);
@@ -1424,7 +1425,7 @@ fn info_row(settings: &Settings, index: usize, field: InfoField) -> gtk::Box {
         let settings = settings.clone();
         move |_| {
             let keys: Vec<String> =
-                settings.strv("browse.info.fields").iter().map(|key| key.to_string()).filter(|key| key != field.key()).collect();
+                settings.strv("browse.info.fields").iter().map(|key| key.to_string()).filter(|key| *key != field.key()).collect();
             let _ = settings.set_strv("browse.info.fields", keys.as_slice());
         }
     });
