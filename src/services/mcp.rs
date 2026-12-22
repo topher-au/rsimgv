@@ -1643,30 +1643,33 @@ fn serve_one(reader: &mut BufReader<TcpStream>, host: &Host, config: &Config) ->
     let close_after = connection.contains("close")
         || (version == "HTTP/1.0" && !connection.contains("keep-alive"));
 
-    let stream = reader.get_mut();
     if headers_too_large {
-        respond(stream, "431 Request Header Fields Too Large", "text/plain", b"the request headers are too large\n", &[], true);
+        respond(reader.get_mut(), "431 Request Header Fields Too Large", "text/plain", b"the request headers are too large\n", &[], true);
         return false;
     }
     if method != "POST" {
-        respond(stream, "405 Method Not Allowed", "text/plain", b"", &[("Allow", "POST")], true);
+        respond(reader.get_mut(), "405 Method Not Allowed", "text/plain", b"", &[("Allow", "POST")], true);
         return false;
     }
+    // A refused request's body is read and thrown away before answering and closing: closing a
+    // socket with unread input can reset the connection and lose the answer just sent.
     if !allowed(&headers, config) {
-        respond(stream, "403 Forbidden", "text/plain", b"forbidden", &[], true);
+        drain_body(reader, &headers);
+        respond(reader.get_mut(), "403 Forbidden", "text/plain", b"forbidden", &[], true);
         return false;
     }
     if target.split('?').next().unwrap_or_default() != "/mcp" {
-        respond(stream, "404 Not Found", "text/plain", b"not found", &[], true);
+        drain_body(reader, &headers);
+        respond(reader.get_mut(), "404 Not Found", "text/plain", b"not found", &[], true);
         return false;
     }
     let length: i64 = header("content-length").and_then(|value| value.parse().ok()).unwrap_or(0);
     if !(0 < length && (length as usize) <= MAX_BODY) {
-        respond(stream, "400 Bad Request", "text/plain", b"bad request", &[], true);
+        respond(reader.get_mut(), "400 Bad Request", "text/plain", b"bad request", &[], true);
         return false;
     }
     if header("expect").is_some_and(|expect| expect.to_ascii_lowercase().contains("100-continue")) {
-        if stream.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").is_err() {
+        if reader.get_mut().write_all(b"HTTP/1.1 100 Continue\r\n\r\n").is_err() {
             return false;
         }
     }
@@ -1689,6 +1692,21 @@ fn serve_one(reader: &mut BufReader<TcpStream>, host: &Host, config: &Config) ->
             !close_after
         }
     }
+}
+
+/// Reads and throws away a request body of a known, acceptable length, as `serve_one` does before
+/// refusing a request without a token or for a wrong path.
+fn drain_body(reader: &mut BufReader<TcpStream>, headers: &[(String, String)]) {
+    let Some(length) = headers
+        .iter()
+        .find(|(name, _)| name == "content-length")
+        .and_then(|(_, value)| value.parse::<usize>().ok())
+        .filter(|length| *length <= MAX_BODY)
+    else {
+        return;
+    };
+    let mut sink = vec![0u8; length];
+    let _ = reader.read_exact(&mut sink);
 }
 
 /// Writes one JSON-RPC payload as the 200 answer, and says whether the connection stays open.
