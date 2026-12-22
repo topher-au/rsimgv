@@ -135,11 +135,13 @@ impl Default for ControlsLayout {
     }
 }
 
-/// How wide the controls are in a frame `frame_width` wide, when they need `natural` pixels.
-fn controls_width(frame_width: f64, natural: f64, layout: &ControlsLayout) -> f64 {
+/// How wide the controls are in a frame `frame_width` wide, when they need `natural` pixels and at least `minimum`:
+/// never narrower than the minimum the content needs (a dragged-in width below it would squeeze the buttons), and
+/// never wider than the room the frame leaves, which is the minimum itself when even that does not fit.
+fn controls_width(frame_width: f64, minimum: f64, natural: f64, layout: &ControlsLayout) -> f64 {
     let room = (frame_width - 2.0 * CONTROLS_EDGE).max(1.0);
     let width = if layout.width > 0.0 { frame_width * layout.width } else { natural };
-    width.min(room)
+    width.max(minimum.min(room)).min(room)
 }
 
 /// The left and top of controls `size` big in a frame `frame` big, centred where the layout says and kept within the frame.
@@ -2805,7 +2807,11 @@ impl MediaViewer {
                     ControlsDrag::ResizeLeft | ControlsDrag::ResizeRight => {
                         // The controls grow around their centre, so the edge moves half as far as the width changes.
                         let grow = if matches!(mode, ControlsDrag::ResizeRight) { 2.0 * dx } else { -2.0 * dx };
-                        layout.width = ((start_width + grow) / frame_width).clamp(CONTROLS_MIN_WIDTH, 1.0);
+                        // No narrower than the content needs, when the frame has room for that; `controls_width` keeps it so.
+                        let (minimum, _, _, _) = imp.controls.measure(gtk::Orientation::Horizontal, -1);
+                        let room = (frame_width - 2.0 * CONTROLS_EDGE).max(1.0);
+                        let floor_share = if f64::from(minimum) <= room { (f64::from(minimum) / frame_width).max(CONTROLS_MIN_WIDTH) } else { CONTROLS_MIN_WIDTH };
+                        layout.width = ((start_width + grow) / frame_width).clamp(floor_share, 1.0);
                     }
                 }
                 imp.controls_layout.set(layout);
@@ -2879,9 +2885,12 @@ impl MediaViewer {
             return None;
         }
         let layout = imp.controls_layout.get();
-        let (_, natural, _, _) = imp.controls.measure(gtk::Orientation::Horizontal, -1);
-        let width = controls_width(frame.0, f64::from(natural), &layout);
-        let (_, height, _, _) = imp.controls.measure(gtk::Orientation::Vertical, width.ceil() as i32);
+        let (minimum, natural, _, _) = imp.controls.measure(gtk::Orientation::Horizontal, -1);
+        let width = controls_width(frame.0, f64::from(minimum), f64::from(natural), &layout);
+        // Measuring for a width below the minimum GTK warns about and clamps to the minimum anyway, so ask at the
+        // minimum when the frame itself is narrower than the controls need.
+        let height_width = width.max(f64::from(minimum)).ceil() as i32;
+        let (_, height, _, _) = imp.controls.measure(gtk::Orientation::Vertical, height_width);
         let height = f64::from(height);
         let (x, y) = controls_origin(frame, (width, height), &layout);
         Some((x, y, width, height))
