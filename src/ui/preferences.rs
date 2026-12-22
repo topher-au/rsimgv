@@ -1607,6 +1607,11 @@ pub(crate) mod tests {
         }
         dialog.show_section("keybindings");
         assert_eq!(imp.section_stack.visible_child_name().as_deref(), Some("keybindings"), "the keybindings action still finds its section");
+        // A target naming a tab, or a preference in one, finds its section and tab likewise.
+        dialog.show_target("browsing/Folders/Contents/Show hidden files and folders");
+        assert_eq!(imp.section_stack.visible_child_name().as_deref(), Some("browsing"), "a named preference finds its section");
+        dialog.show_target("viewer/Display");
+        assert_eq!(imp.section_stack.visible_child_name().as_deref(), Some("viewer"), "a named tab finds its section");
         dialog.show_section("general");
 
         // Every page with groups stacks them with no gap.
@@ -1820,6 +1825,39 @@ impl PreferencesDialog {
         let row = imp.section_list.row_at_index(index as i32);
         imp.section_list.select_row(row.as_ref());
     }
+
+    /// Shows what `target` names, as a Settings action binding chooses it (see `show_section` for a section
+    /// alone): a tab in a section, named `section/tab`, or a preference in a tab, named
+    /// `section/tab/group/item` -- an empty group, or none where the path has three parts, for a row in no
+    /// group. The preference is scrolled to and highlighted for a few seconds.
+    pub fn show_target(&self, target: &str) {
+        let parts: Vec<&str> = target.splitn(4, '/').collect();
+        let Some(section) = parts.first().copied() else { return };
+        self.show_section(section);
+        let Some(tab) = parts.get(1) else { return };
+        let imp = self.imp();
+        let Some(stack) = imp.section_stack.child_by_name(section).and_downcast::<adw::ViewStack>() else { return };
+        let mut tab_page = None;
+        for page in stack.pages().iter::<adw::ViewStackPage>().flatten() {
+            let child = page.child();
+            if child.downcast_ref::<adw::PreferencesPage>().is_some_and(|preferences| preferences.title() == *tab) {
+                tab_page = Some(child);
+                break;
+            }
+        }
+        let Some(tab_page) = tab_page else { return };
+        stack.set_visible_child(&tab_page);
+        let Some(item) = parts.get(2) else { return };
+        let (group, item) = if parts.len() == 3 { ("", *item) } else { (parts[2], parts[3]) };
+        if let Some(row) = find_row(&tab_page, group, item) {
+            row.add_css_class(PREFERENCE_HIGHLIGHT);
+            let highlighted = row.clone();
+            glib::timeout_add_local_once(std::time::Duration::from_millis(3000), move || {
+                highlighted.remove_css_class(PREFERENCE_HIGHLIGHT);
+            });
+            glib::idle_add_local_once(move || scroll_to_row(&row));
+        }
+    }
 }
 
 /// The box inside each preferences page under `widget` that holds the page's groups.
@@ -1891,6 +1929,9 @@ const MAX_RESULTS: usize = 50;
 
 /// The stack page that lists the search results in place of a section.
 const SEARCH_PAGE: &str = "search";
+
+/// The class a preference opened by name wears while it is highlighted.
+const PREFERENCE_HIGHLIGHT: &str = "preference-highlight";
 
 /// One preference in the search: where it lives, and how to reach it.
 struct SearchEntry {
@@ -2110,6 +2151,33 @@ fn fuzzy_score(query: &str, text: &str) -> Option<i32> {
 }
 
 /// Scrolls the page holding `row` so the row sits near the top, and focuses it.
+/// The preference row called `title` in group `group` under `widget`, if there is one. An empty `group`
+/// matches a row in any group.
+fn find_row(widget: &gtk::Widget, group: &str, title: &str) -> Option<gtk::Widget> {
+    fn search(widget: &gtk::Widget, group: &str, title: &str, in_group: &str) -> Option<gtk::Widget> {
+        let own_group;
+        let in_group = if let Some(preferences_group) = widget.downcast_ref::<adw::PreferencesGroup>() {
+            own_group = preferences_group.title().to_string();
+            &own_group
+        } else {
+            in_group
+        };
+        if (group.is_empty() || in_group == group)
+            && widget.downcast_ref::<adw::PreferencesRow>().is_some_and(|row| row.title().to_string() == title)
+        {
+            return Some(widget.clone());
+        }
+        let mut child = widget.first_child();
+        while let Some(next) = child {
+            if let Some(found) = search(&next, group, title, in_group) {
+                return Some(found);
+            }
+            child = next.next_sibling();
+        }
+        None
+    }
+    search(widget, group, title, "")
+}
 fn scroll_to_row(row: &gtk::Widget) {
     let Some(scrolled) = row.ancestor(gtk::ScrolledWindow::static_type()).and_then(|w| w.downcast::<gtk::ScrolledWindow>().ok()) else {
         return;

@@ -1449,7 +1449,7 @@ impl Window {
             "app.quit" => {
                 let _ = WidgetExt::activate_action(self, "app.quit", None);
             }
-            "win.settings" => self.present_preferences((target == "keybindings").then_some("keybindings")),
+            "win.settings" | "win.settings-highlight" => self.present_preferences(Some(target)),
             "win.toggle-fullscreen" => {
                 if self.is_fullscreen() {
                     self.unfullscreen();
@@ -5117,10 +5117,11 @@ impl Window {
         }
     }
 
-    /// Opens the preferences dialog on the page named `page`, or on the first page. While one is already
+    /// Opens the preferences dialog where `target` names -- a page, a tab in it, or a preference row in a tab
+    /// to highlight -- or on the first page where it names none. While one is already
     /// open it is raised instead of building another: each dialog wires its own settings handlers, so a
     /// second one would stack a duplicate set on the shared `Settings`.
-    fn present_preferences(&self, page: Option<&str>) {
+    fn present_preferences(&self, target: Option<&str>) {
         if let Some(settings) = self.imp().settings.get() {
             // Bound first: a `borrow()` temporary in the match scrutinee would live across the arms and
             // panic on the `borrow_mut()` that records a newly built dialog.
@@ -5134,8 +5135,8 @@ impl Window {
                     dialog
                 }
             };
-            if let Some(page) = page {
-                dialog.show_section(page);
+            if let Some(target) = target {
+                dialog.show_target(target);
             }
             adw::prelude::AdwDialogExt::present(&dialog, Some(self));
         }
