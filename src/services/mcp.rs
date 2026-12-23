@@ -263,6 +263,16 @@ fn build_tools() -> Vec<ToolDef> {
                  "bounds": bounds_prop(),
                  "format": format_prop_with_default("jpeg"), "quality": quality_prop(), "max_size": max_size_prop(), "metadata": metadata_prop(),
              }), &["bounds"]), true, false, false, false),
+        tool("get_screenshots_at", "Capture frames at timestamps",
+             "Capture the video the viewer shows at each of `timestamps` (seconds from the start of the video: 94 is 1:34, 0 is the start, fractions allowed; at most 12), without seeking, pausing or otherwise disturbing the video in the viewer: the frames come from a separate player. Each frame is the whole frame as decoded and turned upright, with none of the viewer's filters applied (no crop, scale, pan, turn, zoom or interpolation), subtitles included as shown. A timestamp past the end captures the last frame; the text lists each frame's requested timestamp, the actual timestamp it is at, and its size, or its error where no frame could be captured. jpeg by default, at quality 85 unless quality says otherwise; max_size defaults to 1280 here, shrinking the longest side and never enlarging. The text also holds media metadata: directory, filename, width, height, position and duration by default (position and duration are the playback position now, not the timestamps captured); name others with metadata. Fails when the viewer shows a picture.",
+             object_schema(json!({
+                 "timestamps": {"type": "array", "items": {"type": "number", "minimum": 0}, "minItems": 1, "maxItems": 12,
+                                "description": "Positions in the video to capture, in seconds from its start: 94 is 1:34 and 0 is the start. At most 12."},
+                 "format": format_prop_with_default("jpeg"), "quality": quality_prop(),
+                 "max_size": {"type": "integer", "minimum": 1, "maximum": 8192, "default": 1280,
+                              "description": "Longest side in pixels. Defaults to 1280 here, to keep several frames a reasonable size; give 8192 for the frames at their own size. Larger pictures are shrunk, smaller ones are not enlarged."},
+                 "metadata": metadata_prop(),
+             }), &["timestamps"]), true, false, false, false),
         tool("get_thumbnails", "Get thumbnails",
              "Get the thumbnail images rsimgv has already made for files. A file without one is reported as missing; open its folder in rsimgv so thumbnails are made. The size is the largest cached thumbnail not above max_size.",
              object_schema(json!({
@@ -994,6 +1004,32 @@ fn handle_tool(name: &str, args: &Value, host: &Host) -> ToolResult<ToolOutput> 
             let metadata = metadata_object(&host, &arg_metadata(args)?);
             let result = host.call("view.screenshot_cropped", pick(args, &["bounds", "top", "right", "bottom", "left", "format", "quality", "max_size"]))?;
             screenshot_output(&result, metadata)
+        }
+        "get_screenshots_at" => {
+            let metadata = metadata_object(&host, &arg_metadata(args)?);
+            let mut params = pick(args, &["timestamps", "format", "quality", "max_size"]);
+            if params.get("max_size").is_none() {
+                params["max_size"] = json!(1280);
+            }
+            let result = host.call("view.screenshots_at", params)?;
+            let mut listed = Vec::new();
+            let mut blocks = Vec::new();
+            for shot in string_list(field(&result, "screenshots")) {
+                let mut entry = Map::new();
+                for key in ["timestamp", "actual_timestamp", "format", "width", "height", "source_width", "source_height", "error"] {
+                    if !field(&shot, key).is_null() {
+                        entry.insert(key.to_owned(), field(&shot, key).clone());
+                    }
+                }
+                listed.push(Value::Object(entry));
+                if truthy(field(&shot, "data")) {
+                    blocks.push(json!({"type": "image", "data": field(&shot, "data"), "mimeType": field_string(&shot, "mime_type").unwrap_or_else(|| "image/jpeg".to_owned())}));
+                }
+            }
+            // The text lists the frames in the order their images follow it.
+            let mut content = vec![text_block(&json!({"screenshots": listed, "metadata": metadata}))];
+            content.extend(blocks);
+            Ok(ToolOutput::Blocks(content))
         }
         "get_thumbnails" => {
             let mut params = pick(args, &["max_size", "format", "quality"]);
@@ -2052,8 +2088,8 @@ mod tests {
     #[test]
     fn the_registry_has_the_documented_tools() {
         let all = tools();
-        assert_eq!(all.len(), 62);
-        assert_eq!(all.iter().filter(|tool| tool.read_only).count(), 22);
+        assert_eq!(all.len(), 63);
+        assert_eq!(all.iter().filter(|tool| tool.read_only).count(), 23);
         // seek is absolute (seconds from the start) and seek_relative moves from the current position.
         let seek = all.iter().find(|tool| tool.name == "seek").expect("seek is listed");
         assert!(!seek.read_only);
@@ -2074,13 +2110,13 @@ mod tests {
             allow_raw_methods: false,
         };
         let enabled: Vec<&str> = tools().iter().filter(|tool| tool_enabled(tool, &config)).map(|tool| tool.name).collect();
-        assert_eq!(enabled.len(), 22);
+        assert_eq!(enabled.len(), 23);
         assert!(enabled.contains(&"get_status"));
         assert!(!enabled.contains(&"set_setting"));
         let mut raw_off = config.clone();
         raw_off.read_only = false;
         let enabled: Vec<&str> = tools().iter().filter(|tool| tool_enabled(tool, &raw_off)).map(|tool| tool.name).collect();
-        assert_eq!(enabled.len(), 61);
+        assert_eq!(enabled.len(), 62);
         assert!(!enabled.contains(&"call_method"));
     }
 
