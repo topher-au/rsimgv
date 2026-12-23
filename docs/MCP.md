@@ -10,7 +10,7 @@ so set a token if other local users share the machine.
 
 ## Enabling and settings
 
-Enable it and set its options under **Preferences → Integration → Remote control → MCP server**. Changes
+Enable it and set its options under **Preferences → Integration → MCP server**. Changes
 apply at once. The same settings live under `remote.mcp.*` in `rsimgv.conf`:
 
 | Setting | Default | Meaning |
