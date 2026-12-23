@@ -71,6 +71,14 @@
 //!                   Crops the video shown by exactly those amounts from each side, in pixels of the video turned
 //!                   upright, and keeps the crop with the file. The kept rectangle's edges are rounded to even
 //!                   pixels, as the crop filter needs. Fails when the viewer is closed or shows a picture.
+//!   view.screenshots_at {"timestamps", "format"?, "quality"?, "max_size"?}
+//!                                            -> {"screenshots": [{"timestamp", "actual_timestamp", "format", "mime_type", "width", "height",
+//!                                                "source_width", "source_height", "data"} or {"timestamp", "error"}, ...], "total"}
+//!                   The video shown captured at each timestamp (seconds from its start, at most 12), on a
+//!                   separate player, so the video in the viewer is not seeked or paused: each frame is the
+//!                   whole frame as decoded and turned upright, with none of the viewer's filters applied,
+//!                   encoded as view.screenshot_full encodes. A timestamp past the end captures the last
+//!                   frame; one whose frame cannot be captured gives its error in its place.
 //!   view.info       {}                       -> {"directory", "filename", "position", "duration", "width", "height",
 //!                                                "fps", "speed", "mime_type", "favourite", "playing", "volume", "muted", "repeat",
 //!                                                "slideshow", "rotation", "mirrored", "zoom", "fit", "scale"}
@@ -342,6 +350,36 @@ pub fn handle(window: &Window, method: &str, params: &Value) -> Result<Value, Er
                 return Err(Error::new("no_video", "the viewer is not showing a video"));
             }
             Ok(json!({"bounds": applied.json(), "source_width": width, "source_height": height}))
+        }
+        "view.screenshots_at" => {
+            let timestamps = timestamps_param(params)?;
+            let options = Options::from_params_with_default_format(params, Format::Jpeg)?;
+            if window.viewer_item().is_none() {
+                return Err(Error::new("no_media", "the viewer is not open"));
+            }
+            if window.viewer_source_size().is_none() {
+                return Err(Error::new("no_video", "the viewer is not showing a video"));
+            }
+            let micros: Vec<i64> = timestamps.iter().map(|seconds| (seconds * 1_000_000.0) as i64).collect();
+            let Some(captures) = window.viewer_screenshots_at(&micros) else {
+                return Err(Error::new("capture_failed", "the video's frames could not be captured"));
+            };
+            let screenshots: Vec<Value> = timestamps
+                .iter()
+                .zip(captures)
+                .map(|(requested, capture)| match capture {
+                    Some((texture, actual)) => match screenshot_result(&texture, &options) {
+                        Ok(mut shot) => {
+                            shot["timestamp"] = json!(requested);
+                            shot["actual_timestamp"] = actual.map_or(Value::Null, |micros| json!(micros as f64 / 1_000_000.0));
+                            shot
+                        }
+                        Err(err) => json!({"timestamp": requested, "error": err.message}),
+                    },
+                    None => json!({"timestamp": requested, "error": "no frame could be captured at this timestamp"}),
+                })
+                .collect();
+            Ok(json!({"screenshots": screenshots, "total": screenshots.len()}))
         }
         "upscaled.path" => {
             let original = match optional_text(params, "path")? {
@@ -1775,6 +1813,29 @@ fn bounds_param(params: &Value) -> Result<PixelBounds, Error> {
         Some(source) => from_object(source),
         None => from_object(params),
     }
+}
+
+/// The timestamps in `params`, in seconds from the start of the video: at most twelve, each 0 or more.
+fn timestamps_param(params: &Value) -> Result<Vec<f64>, Error> {
+    let invalid = |message: &str| Error::new("invalid_params", message.to_owned());
+    let Some(values) = params.get("timestamps").and_then(Value::as_array) else {
+        return Err(invalid("the parameter timestamps must be a list of positions in seconds from the start of the video"));
+    };
+    if values.is_empty() {
+        return Err(invalid("timestamps must name at least one position"));
+    }
+    if values.len() > 12 {
+        return Err(invalid("at most 12 timestamps per call"));
+    }
+    values
+        .iter()
+        .map(|value| {
+            value
+                .as_f64()
+                .filter(|seconds| !value.is_boolean() && seconds.is_finite() && *seconds >= 0.0)
+                .ok_or_else(|| invalid("each timestamp must be a number of seconds, 0 or more"))
+        })
+        .collect()
 }
 
 fn text_param<'a>(params: &'a Value, key: &str) -> Result<&'a str, Error> {
