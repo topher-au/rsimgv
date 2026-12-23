@@ -223,17 +223,6 @@ fn max_size_prop() -> Value {
            "description": "Longest side in pixels. Larger pictures are shrunk, smaller ones are not enlarged."})
 }
 
-fn crop_prop() -> Value {
-    json!({"type": "object",
-           "description": "Region to keep, as fractions from 0 to 1 of the full picture, measured from its top left. Applied before max_size.",
-           "properties": {
-               "x": {"type": "number", "minimum": 0, "exclusiveMaximum": 1},
-               "y": {"type": "number", "minimum": 0, "exclusiveMaximum": 1},
-               "width": {"type": "number", "exclusiveMinimum": 0, "maximum": 1},
-               "height": {"type": "number", "exclusiveMinimum": 0, "maximum": 1},
-           },
-           "required": ["x", "y", "width", "height"]})
-}
 
 fn limit_prop() -> Value {
     json!({"type": "integer", "minimum": 1, "maximum": 500, "default": 100})
@@ -257,15 +246,9 @@ fn build_tools() -> Vec<ToolDef> {
         tool("view_info", "Describe the viewed item",
              "Describe the picture or video in the viewer: directory, filename, dimensions (width and height), mime_type, whether it is a favourite, and its state: playing, position, duration, fps, speed, volume (percent), muted, repeat, slideshow, rotation, mirrored, zoom, fit. Fields that do not apply are null. Fails when the viewer is not open.",
              object_schema(json!({}), &[]), true, false, false, false),
-        tool("view_screenshot", "Capture the viewer",
-             "Capture the picture or video frame the viewer shows, as an image. Use max_size to keep it small and crop to look closely at one region. With info, the text also holds what view_info reports for the item.",
-             object_schema(json!({
-                 "format": format_prop(), "quality": quality_prop(), "max_size": max_size_prop(), "crop": crop_prop(),
-                 "info": {"type": "boolean", "default": false,
-                          "description": "Also return view_info's result under the key info."},
-             }), &[]), true, false, false, false),
+
         tool("get_screenshot", "Capture the viewer as shown",
-             "Capture the picture or video frame the viewer shows, as shown. For a video the frame is cropped as the viewer crops it: to the picture found inside the black bars, or to the crop held for this file (for example one set with set_crop_bounds), narrowed to any crop aspect ratio in force, and further cropped to the zoom window when zoomed in; the answer's width, height and source_width/source_height are that cropped picture's size, not the whole frame's. For a picture no crop is applied: it is captured as the file has it, at its own size, whatever the zoom, pan, fit or turn. Subtitles are included as shown. jpeg by default, at quality 85 unless quality says otherwise; max_size shrinks the longest side and never enlarges. For the frame without those filters use get_screenshot_full, to crop the whole frame by pixels cropped from each side use get_screenshot_cropped, and for a fraction crop or the item's details with the capture use view_screenshot.",
+             "Capture the picture or video frame the viewer shows, as shown. For a video the frame is cropped as the viewer crops it: to the picture found inside the black bars, or to the crop held for this file (for example one set with set_crop_bounds), narrowed to any crop aspect ratio in force, and further cropped to the zoom window when zoomed in; the answer's width, height and source_width/source_height are that cropped picture's size, not the whole frame's. For a picture no crop is applied: it is captured as the file has it, at its own size, whatever the zoom, pan, fit or turn. Subtitles are included as shown. jpeg by default, at quality 85 unless quality says otherwise; max_size shrinks the longest side and never enlarges. For the frame without those filters use get_screenshot_full, to crop the whole frame by pixels cropped from each side use get_screenshot_cropped.",
              object_schema(json!({
                  "format": format_prop_with_default("jpeg"), "quality": quality_prop(), "max_size": max_size_prop(),
              }), &[]), true, false, false, false),
@@ -741,9 +724,8 @@ impl Host {
 
 // Tool handlers -------------------------------------------------------------------
 
-/// A screenshot host result as tool output: the image block, then its details as text. `info`, for
-/// view_screenshot's info option, is included under that key when given.
-fn screenshot_output(result: &Value, info: Option<Value>) -> ToolResult<ToolOutput> {
+/// A screenshot host result as tool output: the image block, then its details as text.
+fn screenshot_output(result: &Value) -> ToolResult<ToolOutput> {
     if !truthy(field(result, "data")) {
         return Err(tool_error("the viewer has no picture to capture"));
     }
@@ -753,9 +735,6 @@ fn screenshot_output(result: &Value, info: Option<Value>) -> ToolResult<ToolOutp
     }
     if !field(result, "bounds").is_null() {
         details.insert("bounds".to_owned(), field(result, "bounds").clone());
-    }
-    if let Some(info) = info {
-        details.insert("info".to_owned(), info);
     }
     let details = text_block(&Value::Object(details));
     Ok(ToolOutput::Blocks(vec![
@@ -943,31 +922,22 @@ fn handle_tool(name: &str, args: &Value, host: &Host) -> ToolResult<ToolOutput> 
             }))
         }
         "view_info" => json_tool(host.call("view.info", json!({}))?),
-        "view_screenshot" => {
-            let want_info = arg_bool(args, "info", false)?;
-            let result = host.call("view.screenshot", pick(args, &["format", "quality", "max_size", "crop"]))?;
-            let info = if want_info {
-                Some(host.try_call("view.info", json!({})).unwrap_or(Value::Null))
-            } else {
-                None
-            };
-            screenshot_output(&result, info)
-        }
+
         "get_screenshot" => {
             let mut params = pick(args, &["format", "quality", "max_size"]);
             if params.get("format").is_none() {
                 params["format"] = json!("jpeg");
             }
             let result = host.call("view.screenshot", params)?;
-            screenshot_output(&result, None)
+            screenshot_output(&result)
         }
         "get_screenshot_full" => {
             let result = host.call("view.screenshot_full", pick(args, &["format", "quality", "max_size"]))?;
-            screenshot_output(&result, None)
+            screenshot_output(&result)
         }
         "get_screenshot_cropped" => {
             let result = host.call("view.screenshot_cropped", pick(args, &["bounds", "top", "right", "bottom", "left", "format", "quality", "max_size"]))?;
-            screenshot_output(&result, None)
+            screenshot_output(&result)
         }
         "get_thumbnails" => {
             let mut params = pick(args, &["max_size", "format", "quality"]);
@@ -2026,8 +1996,8 @@ mod tests {
     #[test]
     fn the_registry_has_the_documented_tools() {
         let all = tools();
-        assert_eq!(all.len(), 63);
-        assert_eq!(all.iter().filter(|tool| tool.read_only).count(), 23);
+        assert_eq!(all.len(), 62);
+        assert_eq!(all.iter().filter(|tool| tool.read_only).count(), 22);
         // seek is absolute (seconds from the start) and seek_relative moves from the current position.
         let seek = all.iter().find(|tool| tool.name == "seek").expect("seek is listed");
         assert!(!seek.read_only);
@@ -2048,13 +2018,13 @@ mod tests {
             allow_raw_methods: false,
         };
         let enabled: Vec<&str> = tools().iter().filter(|tool| tool_enabled(tool, &config)).map(|tool| tool.name).collect();
-        assert_eq!(enabled.len(), 23);
+        assert_eq!(enabled.len(), 22);
         assert!(enabled.contains(&"get_status"));
         assert!(!enabled.contains(&"set_setting"));
         let mut raw_off = config.clone();
         raw_off.read_only = false;
         let enabled: Vec<&str> = tools().iter().filter(|tool| tool_enabled(tool, &raw_off)).map(|tool| tool.name).collect();
-        assert_eq!(enabled.len(), 62);
+        assert_eq!(enabled.len(), 61);
         assert!(!enabled.contains(&"call_method"));
     }
 
