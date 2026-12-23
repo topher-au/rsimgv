@@ -63,13 +63,14 @@
 //!                   has it, for a video the frame as decoded and turned upright. jpeg is the default format here.
 //!   view.screenshot_cropped {"bounds", "format"?, "quality"?, "max_size"?} -> as view.screenshot, plus "bounds"
 //!                   The whole picture cropped to bounds, {"top", "right", "bottom", "left"} (or the fields, or
-//!                   [top, right, bottom, left]) as edge positions in pixels of the whole picture, made before
-//!                   max_size. The answer's bounds are those kept.
+//!                   [top, right, bottom, left]) as the pixels cropped from each side of the whole picture:
+//!                   the part kept is the width less left and right, by the height less top and bottom, made
+//!                   before max_size. The answer's bounds are those kept.
 //!   view.set_crop_bounds {"top", "right", "bottom", "left"} or {"bounds": [top, right, bottom, left]}
 //!                                            -> {"bounds", "source_width", "source_height"}
-//!                   Crops the video shown to exactly those bounds, in pixels of the video turned upright, and
-//!                   keeps the crop with the file. Edges are rounded in to even pixels, as the crop filter needs.
-//!                   Fails when the viewer is closed or shows a picture.
+//!                   Crops the video shown by exactly those amounts from each side, in pixels of the video turned
+//!                   upright, and keeps the crop with the file. The kept rectangle's edges are rounded to even
+//!                   pixels, as the crop filter needs. Fails when the viewer is closed or shows a picture.
 //!   view.info       {}                       -> {"directory", "filename", "position", "duration", "width", "height",
 //!                                                "fps", "speed", "mime_type", "favourite", "playing", "volume", "muted", "repeat",
 //!                                                "slideshow", "rotation", "mirrored", "zoom", "fit", "scale"}
@@ -323,22 +324,20 @@ pub fn handle(window: &Window, method: &str, params: &Value) -> Result<Value, Er
                 return Err(Error::new("no_video", "the viewer is not showing a video"));
             };
             let invalid = |message: String| Error::new("invalid_params", message);
-            if bounds.top < 0 || bounds.left < 0 || bounds.right > width || bounds.bottom > height || bounds.right - bounds.left < 2 || bounds.bottom - bounds.top < 2 {
+            if bounds.top < 0 || bounds.left < 0 || bounds.right < 0 || bounds.bottom < 0 || bounds.left + bounds.right >= width || bounds.top + bounds.bottom >= height {
                 return Err(invalid(format!(
-                    "the bounds must lie inside the {width} by {height} video, keeping at least two pixels each way"
+                    "the bounds must each be 0 or more pixels cropped from a side and together crop less than the {width} by {height} video"
                 )));
             }
-            // The crop filter needs even offsets and sizes, so the edges are rounded in to even pixels.
-            let applied = PixelBounds {
-                top: bounds.top & !1,
-                right: bounds.right & !1,
-                bottom: bounds.bottom & !1,
-                left: bounds.left & !1,
-            };
-            if applied.right - applied.left < 2 || applied.bottom - applied.top < 2 {
-                return Err(invalid("the bounds are too small once rounded in to even pixels".to_owned()));
+            // The crop filter needs even offsets and sizes, so the kept rectangle's edges are rounded down
+            // to even pixels and the bounds kept are the amounts those edges crop from each side.
+            let (left, top) = (bounds.left & !1, bounds.top & !1);
+            let (right_edge, bottom_edge) = ((width - bounds.right) & !1, (height - bounds.bottom) & !1);
+            if right_edge - left < 2 || bottom_edge - top < 2 {
+                return Err(invalid("the bounds leave too little of the video once rounded to even pixels".to_owned()));
             }
-            let rect = CropRect { width: applied.right - applied.left, height: applied.bottom - applied.top, left: applied.left, top: applied.top };
+            let applied = PixelBounds { top, right: width - right_edge, bottom: height - bottom_edge, left };
+            let rect = CropRect { width: right_edge - left, height: bottom_edge - top, left, top };
             if !window.viewer_set_crop_bounds(rect) {
                 return Err(Error::new("no_video", "the viewer is not showing a video"));
             }
@@ -1751,8 +1750,8 @@ fn int_value(value: &Value) -> Option<i32> {
     (number.fract() == 0.0 && number >= f64::from(i32::MIN) && number <= f64::from(i32::MAX)).then_some(number as i32)
 }
 
-/// The crop bounds in `params`, as the edges of a rectangle in pixels: `bounds` as [top, right, bottom,
-/// left] or as {"top", "right", "bottom", "left"}, or those four fields at the top level.
+/// The crop bounds in `params`, as the pixels cropped from each side of a picture: `bounds` as
+/// [top, right, bottom, left] or as {"top", "right", "bottom", "left"}, or those four fields at the top level.
 fn bounds_param(params: &Value) -> Result<PixelBounds, Error> {
     let shape = || Error::new("invalid_params", "the bounds must be given as top, right, bottom and left in pixels, or as a bounds list [top, right, bottom, left]");
     let from_object = |source: &Value| -> Result<PixelBounds, Error> {

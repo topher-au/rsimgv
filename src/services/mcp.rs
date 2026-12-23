@@ -203,10 +203,10 @@ fn format_prop_with_default(default: &str) -> Value {
            "description": "Image format. jpeg is much smaller than png."})
 }
 
-/// Crop bounds as [top, right, bottom, left], the pixel positions of a rectangle's edges.
+/// Crop bounds as [top, right, bottom, left], the pixels cropped from each side of a picture.
 fn bounds_prop() -> Value {
     json!({"type": "array", "items": {"type": "integer", "minimum": 0}, "minItems": 4, "maxItems": 4,
-           "description": "Crop bounds as [top, right, bottom, left]: the pixel positions of the rectangle's edges in the whole picture, measured from its top left. The rectangle runs from (left, top) to (right, bottom)."})
+           "description": "Crop bounds as [top, right, bottom, left]: how many pixels to crop from the top, right, bottom and left of the whole picture. The part kept starts at (left, top) and is (width - left - right) by (height - top - bottom) pixels: on a 400-wide picture, left 0 and right 100 keep 300 pixels of width."})
 }
 
 fn edge_prop(description: &str) -> Value {
@@ -270,12 +270,12 @@ fn build_tools() -> Vec<ToolDef> {
                  "format": format_prop_with_default("jpeg"), "quality": quality_prop(), "max_size": max_size_prop(),
              }), &[]), true, false, false, false),
         tool("get_screenshot_full", "Capture the whole frame",
-             "Capture the picture or video frame the viewer shows whole, with none of the viewer's filters applied: no crop, scale, pan, turn, zoom or interpolation. For a video this is the frame as decoded and turned upright, so its width and height (source_width and source_height in the answer) are the pixels that crop bounds are measured in; use it to see the whole frame before choosing bounds. jpeg by default, at quality 85 unless quality says otherwise; max_size shrinks the longest side and never enlarges. Subtitles are included as shown.",
+             "Capture the picture or video frame the viewer shows whole, with none of the viewer's filters applied: no crop, scale, pan, turn, zoom or interpolation. For a video this is the frame as decoded and turned upright, so its width and height (source_width and source_height in the answer) are the size crop bounds (pixels cropped from each side) apply to; use it to see the whole frame before choosing bounds. jpeg by default, at quality 85 unless quality says otherwise; max_size shrinks the longest side and never enlarges. Subtitles are included as shown.",
              object_schema(json!({
                  "format": format_prop_with_default("jpeg"), "quality": quality_prop(), "max_size": max_size_prop(),
              }), &[]), true, false, false, false),
         tool("get_screenshot_cropped", "Capture part of the whole frame",
-             "Capture the picture or video frame the viewer shows whole (as get_screenshot_full captures it, with none of the viewer's filters applied), cropped to bounds: [top, right, bottom, left], the pixel positions of the rectangle's edges in the whole picture, measured from its top left. The crop is made before max_size shrinks the longest side (never enlarging). jpeg by default, at quality 85 unless quality says otherwise. The answer's text includes the bounds kept. Subtitles are included as shown.",
+             "Capture the picture or video frame the viewer shows whole (as get_screenshot_full captures it, with none of the viewer's filters applied), cropped to bounds: [top, right, bottom, left], how many pixels to crop from the top, right, bottom and left of the whole picture. The crop is made before max_size shrinks the longest side (never enlarging). jpeg by default, at quality 85 unless quality says otherwise. The answer's text includes the bounds kept. Subtitles are included as shown.",
              object_schema(json!({
                  "bounds": bounds_prop(),
                  "format": format_prop_with_default("jpeg"), "quality": quality_prop(), "max_size": max_size_prop(),
@@ -425,12 +425,12 @@ fn build_tools() -> Vec<ToolDef> {
                  "seconds": {"type": "number", "description": "Relative move in seconds from the current position: positive moves forwards, negative backwards, so 30 moves 30 seconds ahead from where playback is now and -10 moves 10 seconds back. The result is clamped to the start and end. For an absolute position from the start, use seek instead."},
              }), &["seconds"]), false, false, false, false),
         tool("set_crop_bounds", "Set a video's crop bounds",
-             "Set the exact crop of the video shown: top, right, bottom and left are the pixel positions of the crop rectangle's edges in the whole frame (the video turned upright, before any crop), measured from its top left, so the picture kept runs from (left, top) to (right, bottom). The crop is held, so it is not detected again, and kept with the file. Edges are rounded in to even pixels, as the crop filter needs. bounds as [top, right, bottom, left] is also accepted. Fails when the viewer is closed or shows a picture.",
+             "Set the exact crop of the video shown: top, right, bottom and left are how many pixels to crop from the top, right, bottom and left of the whole frame (the video turned upright, before any crop). The picture kept starts at (left, top) and is (width - left - right) by (height - top - bottom) pixels: on a 400-wide video, left 0 and right 100 keep 300 pixels of width. The crop is held, so it is not detected again, and kept with the file. The kept rectangle's edges are rounded to even pixels, as the crop filter needs. bounds as [top, right, bottom, left] is also accepted. Fails when the viewer is closed or shows a picture.",
              object_schema(json!({
-                 "top": edge_prop("Top edge of the crop, in pixels from the top of the whole frame."),
-                 "right": edge_prop("Right edge of the crop, in pixels from the left of the whole frame."),
-                 "bottom": edge_prop("Bottom edge of the crop, in pixels from the top of the whole frame."),
-                 "left": edge_prop("Left edge of the crop, in pixels from the left of the whole frame."),
+                 "top": edge_prop("Pixels to crop from the top of the whole frame."),
+                 "right": edge_prop("Pixels to crop from the right of the whole frame."),
+                 "bottom": edge_prop("Pixels to crop from the bottom of the whole frame."),
+                 "left": edge_prop("Pixels to crop from the left of the whole frame."),
                  "bounds": bounds_prop(),
              }), &[]), false, false, true, false),
         tool("video_view", "Frame a video",

@@ -6,8 +6,8 @@
 //!   max_size   the longest side in pixels, from 1 to 8192; a picture already smaller is not enlarged
 //!   crop       {"x", "y", "width", "height"}, each a fraction from 0 to 1 of the picture's full size, measured from
 //!              its top left; the crop is made before the picture is shrunk
-//!   pixel_bounds  A `PixelBounds` set by the caller, not a parameter: the picture is cropped to those edge
-//!              positions in pixels, before the fraction crop and the shrink
+//!   pixel_bounds  A `PixelBounds` set by the caller, not a parameter: the picture is cropped by those
+//!              amounts from each side, before the fraction crop and the shrink
 
 use gtk::gdk_pixbuf::{Colorspace, InterpType, Pixbuf};
 use gtk::{gio, glib};
@@ -49,9 +49,10 @@ pub struct Crop {
     height: f64,
 }
 
-/// The part of a picture to keep, by the positions of its four edges in pixels from the top left: `top`
-/// and `bottom` are measured down the picture, `left` and `right` across it, so the part kept runs from
-/// (`left`, `top`) to (`right`, `bottom`).
+/// The part of a picture to keep, by how many pixels are cropped from each side: `top` from the top,
+/// `right` from the right, `bottom` from the bottom and `left` from the left. The part kept starts at
+/// (`left`, `top`) and is the picture's width less `left` and `right`, by its height less `top` and
+/// `bottom`: a 400 pixel wide picture with `left` 0 and `right` 100 keeps 300 pixels of width.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PixelBounds {
     pub top: i32,
@@ -61,15 +62,15 @@ pub struct PixelBounds {
 }
 
 impl PixelBounds {
-    /// The bounds in pixels of a `width` by `height` picture, lying inside it.
+    /// The bounds in pixels of a `width` by `height` picture: where the part kept starts, and its size.
     fn pixels(&self, width: i32, height: i32) -> Result<(i32, i32, i32, i32), Error> {
-        if self.top < 0 || self.left < 0 || self.right <= self.left || self.bottom <= self.top || self.right > width || self.bottom > height {
+        if self.top < 0 || self.left < 0 || self.right < 0 || self.bottom < 0 || self.left + self.right >= width || self.top + self.bottom >= height {
             return Err(invalid(format!(
-                "the bounds (top {}, right {}, bottom {}, left {}) must lie inside the {width} by {height} picture",
+                "the bounds (crop top {}, right {}, bottom {}, left {}) must each be 0 or more and together crop less than the {width} by {height} picture",
                 self.top, self.right, self.bottom, self.left
             )));
         }
-        Ok((self.left, self.top, self.right - self.left, self.bottom - self.top))
+        Ok((self.left, self.top, width - self.left - self.right, height - self.top - self.bottom))
     }
 
     /// The bounds as JSON: {"top", "right", "bottom", "left"}.
