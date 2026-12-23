@@ -248,20 +248,20 @@ fn build_tools() -> Vec<ToolDef> {
              object_schema(json!({}), &[]), true, false, false, false),
 
         tool("get_screenshot", "Capture the viewer as shown",
-             "Capture the picture or video frame the viewer shows, as shown. For a video the frame is cropped as the viewer crops it: to the picture found inside the black bars, or to the crop held for this file (for example one set with set_crop_bounds), narrowed to any crop aspect ratio in force, and further cropped to the zoom window when zoomed in; the answer's width, height and source_width/source_height are that cropped picture's size, not the whole frame's. For a picture no crop is applied: it is captured as the file has it, at its own size, whatever the zoom, pan, fit or turn. Subtitles are included as shown. jpeg by default, at quality 85 unless quality says otherwise; max_size shrinks the longest side and never enlarges. For the frame without those filters use get_screenshot_full, to crop the whole frame by pixels cropped from each side use get_screenshot_cropped.",
+             "Capture the picture or video frame the viewer shows, as shown. For a video the frame is cropped as the viewer crops it: to the picture found inside the black bars, or to the crop held for this file (for example one set with set_crop_bounds), narrowed to any crop aspect ratio in force, and further cropped to the zoom window when zoomed in; the answer's width, height and source_width/source_height are that cropped picture's size, not the whole frame's. For a picture no crop is applied: it is captured as the file has it, at its own size, whatever the zoom, pan, fit or turn. Subtitles are included as shown. jpeg by default, at quality 85 unless quality says otherwise; max_size shrinks the longest side and never enlarges. For the frame without those filters use get_screenshot_full, to crop the whole frame by pixels cropped from each side use get_screenshot_cropped. The answer's text also holds media metadata: directory, filename, width, height, position and duration by default (position and duration null for a picture); name others with metadata.",
              object_schema(json!({
-                 "format": format_prop_with_default("jpeg"), "quality": quality_prop(), "max_size": max_size_prop(),
+                 "format": format_prop_with_default("jpeg"), "quality": quality_prop(), "max_size": max_size_prop(), "metadata": metadata_prop(),
              }), &[]), true, false, false, false),
         tool("get_screenshot_full", "Capture the whole frame",
-             "Capture the picture or video frame the viewer shows whole, with none of the viewer's filters applied: no crop, scale, pan, turn, zoom or interpolation. For a video this is the frame as decoded and turned upright, so its width and height (source_width and source_height in the answer) are the size crop bounds (pixels cropped from each side) apply to; use it to see the whole frame before choosing bounds. jpeg by default, at quality 85 unless quality says otherwise; max_size shrinks the longest side and never enlarges. Subtitles are included as shown.",
+             "Capture the picture or video frame the viewer shows whole, with none of the viewer's filters applied: no crop, scale, pan, turn, zoom or interpolation. For a video this is the frame as decoded and turned upright, so its width and height (source_width and source_height in the answer) are the size crop bounds (pixels cropped from each side) apply to; use it to see the whole frame before choosing bounds. jpeg by default, at quality 85 unless quality says otherwise; max_size shrinks the longest side and never enlarges. Subtitles are included as shown. The answer's text also holds media metadata: directory, filename, width, height, position and duration by default (position and duration null for a picture); name others with metadata.",
              object_schema(json!({
-                 "format": format_prop_with_default("jpeg"), "quality": quality_prop(), "max_size": max_size_prop(),
+                 "format": format_prop_with_default("jpeg"), "quality": quality_prop(), "max_size": max_size_prop(), "metadata": metadata_prop(),
              }), &[]), true, false, false, false),
         tool("get_screenshot_cropped", "Capture part of the whole frame",
-             "Capture the picture or video frame the viewer shows whole (as get_screenshot_full captures it, with none of the viewer's filters applied), cropped to bounds: [top, right, bottom, left], how many pixels to crop from the top, right, bottom and left of the whole picture. The crop is made before max_size shrinks the longest side (never enlarging). jpeg by default, at quality 85 unless quality says otherwise. The answer's text includes the bounds kept. Subtitles are included as shown.",
+             "Capture the picture or video frame the viewer shows whole (as get_screenshot_full captures it, with none of the viewer's filters applied), cropped to bounds: [top, right, bottom, left], how many pixels to crop from the top, right, bottom and left of the whole picture. The crop is made before max_size shrinks the longest side (never enlarging). jpeg by default, at quality 85 unless quality says otherwise. The answer's text includes the bounds kept, and also holds media metadata: directory, filename, width, height, position and duration by default (position and duration null for a picture); name others with metadata. Subtitles are included as shown.",
              object_schema(json!({
                  "bounds": bounds_prop(),
-                 "format": format_prop_with_default("jpeg"), "quality": quality_prop(), "max_size": max_size_prop(),
+                 "format": format_prop_with_default("jpeg"), "quality": quality_prop(), "max_size": max_size_prop(), "metadata": metadata_prop(),
              }), &["bounds"]), true, false, false, false),
         tool("get_thumbnails", "Get thumbnails",
              "Get the thumbnail images rsimgv has already made for files. A file without one is reported as missing; open its folder in rsimgv so thumbnails are made. The size is the largest cached thumbnail not above max_size.",
@@ -724,8 +724,60 @@ impl Host {
 
 // Tool handlers -------------------------------------------------------------------
 
-/// A screenshot host result as tool output: the image block, then its details as text.
-fn screenshot_output(result: &Value) -> ToolResult<ToolOutput> {
+/// The media fields a screenshot answer holds metadata for when none are named: the file's containing
+/// folder and name, the frame size, and the playback position and duration (null for a picture).
+const DEFAULT_METADATA_FIELDS: [&str; 6] = ["directory", "filename", "width", "height", "position", "duration"];
+/// Every field view_info reports, the names the metadata argument accepts.
+const METADATA_FIELDS: [&str; 20] = [
+    "directory", "filename", "position", "duration", "width", "height", "fps", "speed", "mime_type",
+    "favourite", "playing", "volume", "muted", "repeat", "slideshow", "rotation", "mirrored", "zoom",
+    "fit", "scale",
+];
+
+fn metadata_prop() -> Value {
+    json!({"type": "array", "items": {"type": "string"},
+           "description": "Media metadata to include under metadata in the answer's text, by the names view_info reports them: directory (the file's containing folder), filename, width, height, position, duration, fps, speed, mime_type, favourite, playing, volume, muted, repeat, slideshow, rotation, mirrored, zoom, fit, scale. Default: directory, filename, width, height, position and duration. An empty list includes none. Fields that do not apply (position and duration for a picture, for example) are null."})
+}
+
+/// The metadata fields `args` asks for: the default fields when `metadata` is absent or null, the list
+/// given (without repeats) when it is one, and an error for anything else or any name view_info has not.
+fn arg_metadata(args: &Value) -> ToolResult<Vec<String>> {
+    match args.get("metadata") {
+        None | Some(Value::Null) => Ok(DEFAULT_METADATA_FIELDS.iter().map(|name| name.to_string()).collect()),
+        Some(Value::Array(items)) => {
+            let mut names: Vec<String> = Vec::new();
+            for item in items {
+                let Some(name) = item.as_str() else {
+                    return Err(tool_error("metadata must be a list of metadata names"));
+                };
+                if !METADATA_FIELDS.contains(&name) {
+                    return Err(tool_error(format!("no metadata named {name}; it must be one of: {}", METADATA_FIELDS.join(", "))));
+                }
+                if !names.iter().any(|named| named == name) {
+                    names.push(name.to_owned());
+                }
+            }
+            Ok(names)
+        }
+        Some(_) => Err(tool_error("metadata must be a list of metadata names")),
+    }
+}
+
+/// The metadata `names` ask for, as view_info reports the item shown. No names needs no call.
+fn metadata_object(host: &Host, names: &[String]) -> Value {
+    if names.is_empty() {
+        return json!({});
+    }
+    let info = host.try_call("view.info", json!({})).unwrap_or(Value::Null);
+    let mut metadata = Map::new();
+    for name in names {
+        metadata.insert(name.clone(), field(&info, name).clone());
+    }
+    Value::Object(metadata)
+}
+
+/// A screenshot host result as tool output: the image block, then its details as text, `metadata` included.
+fn screenshot_output(result: &Value, metadata: Value) -> ToolResult<ToolOutput> {
     if !truthy(field(result, "data")) {
         return Err(tool_error("the viewer has no picture to capture"));
     }
@@ -736,6 +788,7 @@ fn screenshot_output(result: &Value) -> ToolResult<ToolOutput> {
     if !field(result, "bounds").is_null() {
         details.insert("bounds".to_owned(), field(result, "bounds").clone());
     }
+    details.insert("metadata".to_owned(), metadata);
     let details = text_block(&Value::Object(details));
     Ok(ToolOutput::Blocks(vec![
         json!({"type": "image", "data": field(result, "data"), "mimeType": field_string(result, "mime_type").unwrap_or_else(|| "image/png".to_owned())}),
@@ -924,20 +977,23 @@ fn handle_tool(name: &str, args: &Value, host: &Host) -> ToolResult<ToolOutput> 
         "view_info" => json_tool(host.call("view.info", json!({}))?),
 
         "get_screenshot" => {
+            let metadata = arg_metadata(args)?;
             let mut params = pick(args, &["format", "quality", "max_size"]);
             if params.get("format").is_none() {
                 params["format"] = json!("jpeg");
             }
             let result = host.call("view.screenshot", params)?;
-            screenshot_output(&result)
+            screenshot_output(&result, metadata_object(&host, &metadata))
         }
         "get_screenshot_full" => {
+            let metadata = arg_metadata(args)?;
             let result = host.call("view.screenshot_full", pick(args, &["format", "quality", "max_size"]))?;
-            screenshot_output(&result)
+            screenshot_output(&result, metadata_object(&host, &metadata))
         }
         "get_screenshot_cropped" => {
+            let metadata = arg_metadata(args)?;
             let result = host.call("view.screenshot_cropped", pick(args, &["bounds", "top", "right", "bottom", "left", "format", "quality", "max_size"]))?;
-            screenshot_output(&result)
+            screenshot_output(&result, metadata_object(&host, &metadata))
         }
         "get_thumbnails" => {
             let mut params = pick(args, &["max_size", "format", "quality"]);
