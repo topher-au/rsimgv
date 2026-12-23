@@ -977,23 +977,23 @@ fn handle_tool(name: &str, args: &Value, host: &Host) -> ToolResult<ToolOutput> 
         "get_media_info" => json_tool(host.call("view.info", json!({}))?),
 
         "get_screenshot" => {
-            let metadata = arg_metadata(args)?;
+            let metadata = metadata_object(&host, &arg_metadata(args)?);
             let mut params = pick(args, &["format", "quality", "max_size"]);
             if params.get("format").is_none() {
                 params["format"] = json!("jpeg");
             }
             let result = host.call("view.screenshot", params)?;
-            screenshot_output(&result, metadata_object(&host, &metadata))
+            screenshot_output(&result, metadata)
         }
         "get_screenshot_full" => {
-            let metadata = arg_metadata(args)?;
+            let metadata = metadata_object(&host, &arg_metadata(args)?);
             let result = host.call("view.screenshot_full", pick(args, &["format", "quality", "max_size"]))?;
-            screenshot_output(&result, metadata_object(&host, &metadata))
+            screenshot_output(&result, metadata)
         }
         "get_screenshot_cropped" => {
-            let metadata = arg_metadata(args)?;
+            let metadata = metadata_object(&host, &arg_metadata(args)?);
             let result = host.call("view.screenshot_cropped", pick(args, &["bounds", "top", "right", "bottom", "left", "format", "quality", "max_size"]))?;
-            screenshot_output(&result, metadata_object(&host, &metadata))
+            screenshot_output(&result, metadata)
         }
         "get_thumbnails" => {
             let mut params = pick(args, &["max_size", "format", "quality"]);
