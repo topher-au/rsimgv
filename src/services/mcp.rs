@@ -264,7 +264,7 @@ fn build_tools() -> Vec<ToolDef> {
                  "format": format_prop_with_default("jpeg"), "quality": quality_prop(), "max_size": max_size_prop(), "metadata": metadata_prop(),
              }), &["bounds"]), true, false, false, false),
         tool("get_screenshots_at", "Capture frames at timestamps",
-             "Capture the video the viewer shows at each of `timestamps` (seconds from the start of the video: 94 is 1:34, 0 is the start, fractions allowed; at most 12), without seeking, pausing or otherwise disturbing the video in the viewer: the frames come from a separate player. Each frame is the whole frame as decoded and turned upright, with none of the viewer's filters applied (no crop, scale, pan, turn, zoom or interpolation), subtitles included as shown. A timestamp past the end captures the last frame; the text lists each frame's requested timestamp, the actual timestamp it is at, and its size, or its error where no frame could be captured. jpeg by default, at quality 85 unless quality says otherwise; max_size defaults to 1280 here, shrinking the longest side and never enlarging. The text also holds media metadata: directory, filename, width, height, position and duration by default (position and duration are the playback position now, not the timestamps captured); name others with metadata. Fails when the viewer shows a picture.",
+             "Capture the video the viewer shows at each of `timestamps` (seconds from the start of the video: 94 is 1:34, 0 is the start, fractions allowed; at most 12), without seeking, pausing or otherwise disturbing the video in the viewer: the frames come from a separate player. Each frame is the whole frame as decoded and turned upright, with none of the viewer's filters applied (no crop, scale, pan, turn, zoom or interpolation), subtitles included as shown. A timestamp past the end captures the last frame; the text lists each frame's requested timestamp, the actual timestamp it is at, and its size, or its error where no frame could be captured; each image block also carries its timestamp and actual_timestamp. jpeg by default, at quality 85 unless quality says otherwise; max_size defaults to 1280 here, shrinking the longest side and never enlarging. The text also holds media metadata: directory, filename, width, height, position and duration by default (position and duration are the playback position now, not the timestamps captured); name others with metadata. Fails when the viewer shows a picture.",
              object_schema(json!({
                  "timestamps": {"type": "array", "items": {"type": "number", "minimum": 0}, "minItems": 1, "maxItems": 12,
                                 "description": "Positions in the video to capture, in seconds from its start: 94 is 1:34 and 0 is the start. At most 12."},
@@ -1023,7 +1023,15 @@ fn handle_tool(name: &str, args: &Value, host: &Host) -> ToolResult<ToolOutput> 
                 }
                 listed.push(Value::Object(entry));
                 if truthy(field(&shot, "data")) {
-                    blocks.push(json!({"type": "image", "data": field(&shot, "data"), "mimeType": field_string(&shot, "mime_type").unwrap_or_else(|| "image/jpeg".to_owned())}));
+                    let mut block = json!({"type": "image", "data": field(&shot, "data"), "mimeType": field_string(&shot, "mime_type").unwrap_or_else(|| "image/jpeg".to_owned())});
+                    // The frame's timestamps ride with its image, so the pairing survives clients that
+                    // reorder or drop the text listing them.
+                    for key in ["timestamp", "actual_timestamp"] {
+                        if !field(&shot, key).is_null() {
+                            block[key] = field(&shot, key).clone();
+                        }
+                    }
+                    blocks.push(block);
                 }
             }
             // The text lists the frames in the order their images follow it.
