@@ -195,8 +195,22 @@ fn bool_prop(description: &str) -> Value {
 }
 
 fn format_prop() -> Value {
-    json!({"type": "string", "enum": ["png", "jpeg"], "default": "png",
+    format_prop_with_default("png")
+}
+
+fn format_prop_with_default(default: &str) -> Value {
+    json!({"type": "string", "enum": ["png", "jpeg"], "default": default,
            "description": "Image format. jpeg is much smaller than png."})
+}
+
+/// Crop bounds as [top, right, bottom, left], the pixel positions of a rectangle's edges.
+fn bounds_prop() -> Value {
+    json!({"type": "array", "items": {"type": "integer", "minimum": 0}, "minItems": 4, "maxItems": 4,
+           "description": "Crop bounds as [top, right, bottom, left]: the pixel positions of the rectangle's edges in the whole picture, measured from its top left. The rectangle runs from (left, top) to (right, bottom)."})
+}
+
+fn edge_prop(description: &str) -> Value {
+    json!({"type": "integer", "minimum": 0, "description": description})
 }
 
 fn quality_prop() -> Value {
@@ -250,6 +264,22 @@ fn build_tools() -> Vec<ToolDef> {
                  "info": {"type": "boolean", "default": false,
                           "description": "Also return view_info's result under the key info."},
              }), &[]), true, false, false, false),
+        tool("get_screenshot", "Capture the viewer as shown",
+             "Capture the picture or video frame the viewer shows, as shown: with the viewer's crop, scale, pan and other filters applied. jpeg by default, at quality 85 unless quality says otherwise; max_size shrinks the longest side and never enlarges. For the frame without those filters use get_screenshot_full, to crop the whole frame to bounds use get_screenshot_cropped, and for a fraction crop or the item's details with the capture use view_screenshot.",
+             object_schema(json!({
+                 "format": format_prop_with_default("jpeg"), "quality": quality_prop(), "max_size": max_size_prop(),
+             }), &[]), true, false, false, false),
+        tool("get_screenshot_full", "Capture the whole frame",
+             "Capture the picture or video frame the viewer shows whole, with none of the viewer's filters applied: no crop, scale, pan, turn, zoom or interpolation. For a video this is the frame as decoded and turned upright, so its width and height (source_width and source_height in the answer) are the pixels that crop bounds are measured in; use it to see the whole frame before choosing bounds. jpeg by default, at quality 85 unless quality says otherwise; max_size shrinks the longest side and never enlarges. Subtitles are included as shown.",
+             object_schema(json!({
+                 "format": format_prop_with_default("jpeg"), "quality": quality_prop(), "max_size": max_size_prop(),
+             }), &[]), true, false, false, false),
+        tool("get_screenshot_cropped", "Capture part of the whole frame",
+             "Capture the picture or video frame the viewer shows whole (as get_screenshot_full captures it, with none of the viewer's filters applied), cropped to bounds: [top, right, bottom, left], the pixel positions of the rectangle's edges in the whole picture, measured from its top left. The crop is made before max_size shrinks the longest side (never enlarging). jpeg by default, at quality 85 unless quality says otherwise. The answer's text includes the bounds kept. Subtitles are included as shown.",
+             object_schema(json!({
+                 "bounds": bounds_prop(),
+                 "format": format_prop_with_default("jpeg"), "quality": quality_prop(), "max_size": max_size_prop(),
+             }), &["bounds"]), true, false, false, false),
         tool("get_thumbnails", "Get thumbnails",
              "Get the thumbnail images rsimgv has already made for files. A file without one is reported as missing; open its folder in rsimgv so thumbnails are made. The size is the largest cached thumbnail not above max_size.",
              object_schema(json!({
@@ -394,6 +424,15 @@ fn build_tools() -> Vec<ToolDef> {
              object_schema(json!({
                  "seconds": {"type": "number", "description": "Relative move in seconds from the current position: positive moves forwards, negative backwards, so 30 moves 30 seconds ahead from where playback is now and -10 moves 10 seconds back. The result is clamped to the start and end. For an absolute position from the start, use seek instead."},
              }), &["seconds"]), false, false, false, false),
+        tool("set_crop_bounds", "Set a video's crop bounds",
+             "Set the exact crop of the video shown: top, right, bottom and left are the pixel positions of the crop rectangle's edges in the whole frame (the video turned upright, before any crop), measured from its top left, so the picture kept runs from (left, top) to (right, bottom). The crop is held, so it is not detected again, and kept with the file. Edges are rounded in to even pixels, as the crop filter needs. bounds as [top, right, bottom, left] is also accepted. Fails when the viewer is closed or shows a picture.",
+             object_schema(json!({
+                 "top": edge_prop("Top edge of the crop, in pixels from the top of the whole frame."),
+                 "right": edge_prop("Right edge of the crop, in pixels from the left of the whole frame."),
+                 "bottom": edge_prop("Bottom edge of the crop, in pixels from the top of the whole frame."),
+                 "left": edge_prop("Left edge of the crop, in pixels from the left of the whole frame."),
+                 "bounds": bounds_prop(),
+             }), &[]), false, false, true, false),
         tool("video_view", "Frame a video",
              "Zoom and pan a video, change its aspect ratio (set_aspect needs aspect; auto is the video's own), toggle crop detection (cycle_crop steps its shape, lock_crop holds the crop it has), the blurred backdrop or SVP interpolation, manage the settings that apply from a position on (timeline_set applies the video's turn, mirror, zoom, crop and speed from here; timeline_step goes to the next or previous such position), or make the frame shown now the video's thumbnail (set_thumbnail_frame).",
              object_schema(json!({
@@ -702,6 +741,29 @@ impl Host {
 
 // Tool handlers -------------------------------------------------------------------
 
+/// A screenshot host result as tool output: the image block, then its details as text. `info`, for
+/// view_screenshot's info option, is included under that key when given.
+fn screenshot_output(result: &Value, info: Option<Value>) -> ToolResult<ToolOutput> {
+    if !truthy(field(result, "data")) {
+        return Err(tool_error("the viewer has no picture to capture"));
+    }
+    let mut details = Map::new();
+    for key in ["format", "width", "height", "source_width", "source_height"] {
+        details.insert(key.to_owned(), field(result, key).clone());
+    }
+    if !field(result, "bounds").is_null() {
+        details.insert("bounds".to_owned(), field(result, "bounds").clone());
+    }
+    if let Some(info) = info {
+        details.insert("info".to_owned(), info);
+    }
+    let details = text_block(&Value::Object(details));
+    Ok(ToolOutput::Blocks(vec![
+        json!({"type": "image", "data": field(result, "data"), "mimeType": field_string(result, "mime_type").unwrap_or_else(|| "image/png".to_owned())}),
+        details,
+    ]))
+}
+
 fn text_block(value: &Value) -> Value {
     json!({"type": "text", "text": serde_json::to_string_pretty(value).unwrap_or_default()})
 }
@@ -884,21 +946,28 @@ fn handle_tool(name: &str, args: &Value, host: &Host) -> ToolResult<ToolOutput> 
         "view_screenshot" => {
             let want_info = arg_bool(args, "info", false)?;
             let result = host.call("view.screenshot", pick(args, &["format", "quality", "max_size", "crop"]))?;
-            if !truthy(field(&result, "data")) {
-                return Err(tool_error("the viewer has no picture to capture"));
+            let info = if want_info {
+                Some(host.try_call("view.info", json!({})).unwrap_or(Value::Null))
+            } else {
+                None
+            };
+            screenshot_output(&result, info)
+        }
+        "get_screenshot" => {
+            let mut params = pick(args, &["format", "quality", "max_size"]);
+            if params.get("format").is_none() {
+                params["format"] = json!("jpeg");
             }
-            let mut details = Map::new();
-            for key in ["format", "width", "height", "source_width", "source_height"] {
-                details.insert(key.to_owned(), field(&result, key).clone());
-            }
-            if want_info {
-                details.insert("info".to_owned(), host.try_call("view.info", json!({})).unwrap_or(Value::Null));
-            }
-            let details = text_block(&Value::Object(details));
-            Ok(ToolOutput::Blocks(vec![
-                json!({"type": "image", "data": field(&result, "data"), "mimeType": field_string(&result, "mime_type").unwrap_or_else(|| "image/png".to_owned())}),
-                details,
-            ]))
+            let result = host.call("view.screenshot", params)?;
+            screenshot_output(&result, None)
+        }
+        "get_screenshot_full" => {
+            let result = host.call("view.screenshot_full", pick(args, &["format", "quality", "max_size"]))?;
+            screenshot_output(&result, None)
+        }
+        "get_screenshot_cropped" => {
+            let result = host.call("view.screenshot_cropped", pick(args, &["bounds", "top", "right", "bottom", "left", "format", "quality", "max_size"]))?;
+            screenshot_output(&result, None)
         }
         "get_thumbnails" => {
             let mut params = pick(args, &["max_size", "format", "quality"]);
@@ -1258,6 +1327,18 @@ fn handle_tool(name: &str, args: &Value, host: &Host) -> ToolResult<ToolOutput> 
         "seek_relative" => {
             let seconds = arg_number(args, "seconds", true)?.expect("required checked");
             json_tool(host.run_action("video.seek", Some(seconds), None, None)?)
+        }
+        "set_crop_bounds" => {
+            let params = if args.get("bounds").is_some_and(|bounds| !bounds.is_null()) {
+                json!({"bounds": args["bounds"].clone()})
+            } else {
+                let top = arg_integer(args, "top", None, Some(0), None)?.ok_or_else(|| tool_error("top is required"))?;
+                let right = arg_integer(args, "right", None, Some(0), None)?.ok_or_else(|| tool_error("right is required"))?;
+                let bottom = arg_integer(args, "bottom", None, Some(0), None)?.ok_or_else(|| tool_error("bottom is required"))?;
+                let left = arg_integer(args, "left", None, Some(0), None)?.ok_or_else(|| tool_error("left is required"))?;
+                json!({"top": top, "right": right, "bottom": bottom, "left": left})
+            };
+            json_tool(host.call("view.set_crop_bounds", params)?)
         }
         "video_view" => {
             let command = arg_choice(args, "command", &command_names(VIDEO_VIEW_COMMANDS), true)?.expect("required checked");
@@ -1945,8 +2026,8 @@ mod tests {
     #[test]
     fn the_registry_has_the_documented_tools() {
         let all = tools();
-        assert_eq!(all.len(), 59);
-        assert_eq!(all.iter().filter(|tool| tool.read_only).count(), 20);
+        assert_eq!(all.len(), 63);
+        assert_eq!(all.iter().filter(|tool| tool.read_only).count(), 23);
         // seek is absolute (seconds from the start) and seek_relative moves from the current position.
         let seek = all.iter().find(|tool| tool.name == "seek").expect("seek is listed");
         assert!(!seek.read_only);
@@ -1967,13 +2048,13 @@ mod tests {
             allow_raw_methods: false,
         };
         let enabled: Vec<&str> = tools().iter().filter(|tool| tool_enabled(tool, &config)).map(|tool| tool.name).collect();
-        assert_eq!(enabled.len(), 20);
+        assert_eq!(enabled.len(), 23);
         assert!(enabled.contains(&"get_status"));
         assert!(!enabled.contains(&"set_setting"));
         let mut raw_off = config.clone();
         raw_off.read_only = false;
         let enabled: Vec<&str> = tools().iter().filter(|tool| tool_enabled(tool, &raw_off)).map(|tool| tool.name).collect();
-        assert_eq!(enabled.len(), 58);
+        assert_eq!(enabled.len(), 62);
         assert!(!enabled.contains(&"call_method"));
     }
 
