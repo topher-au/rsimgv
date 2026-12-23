@@ -3988,6 +3988,31 @@ impl Window {
         self.imp().viewer.screenshot()
     }
 
+    /// The media the viewer shows whole, at its own size and with none of the viewer's filters applied, while
+    /// it is open. See the viewer's screenshot_full.
+    pub fn viewer_screenshot_full(&self) -> Option<gdk::Texture> {
+        if !self.viewer_is_open() {
+            return None;
+        }
+        self.imp().viewer.screenshot_full()
+    }
+
+    /// The video the viewer shows at its own size, turned upright and before any crop, while it is open.
+    pub fn viewer_source_size(&self) -> Option<(i32, i32)> {
+        if !self.viewer_is_open() {
+            return None;
+        }
+        self.imp().viewer.video_source_size()
+    }
+
+    /// Crops the video the viewer shows to exactly rect, holding and keeping the crop. Whether a video was shown.
+    pub fn viewer_set_crop_bounds(&self, rect: crate::mpv::CropRect) -> bool {
+        if !self.viewer_is_open() {
+            return false;
+        }
+        self.imp().viewer.set_crop_bounds(rect)
+    }
+
     /// Saves the viewer's picture or video frame as a PNG in the screenshot folder, and says where it went.
     fn save_screenshot(&self) {
         use crate::services::screenshot;

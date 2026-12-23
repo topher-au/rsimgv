@@ -80,6 +80,10 @@ const BACKDROP_SHRINK: f64 = 8.0;
 /// to fit meanwhile.
 const RESIZE_SETTLE: std::time::Duration = std::time::Duration::from_millis(120);
 
+/// How long a full-frame capture may wait for the player before it gives up and puts the display filters back,
+/// whether or not its frame ever came back.
+const FULL_SCREENSHOT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
 /// How often the position is reported to GTK, and so to the controls, while the video plays.
 const POSITION_INTERVAL: std::time::Duration = std::time::Duration::from_millis(100);
 
@@ -280,6 +284,24 @@ mod imp {
         /// look was at, so a paused video is not looked at again until it moves.
         pub(super) crop_settled: Cell<u32>,
         pub(super) crop_looked_at: Cell<Option<i64>>,
+        /// Whether a full-frame capture has taken rsimgv's display filters out of the player's chain. While it
+        /// lasts, changes to the framing, turn, zoom and interpolation are kept here and put in the chain again
+        /// when the capture ends, and frames rendered with the full frame are not shown.
+        pub(super) full_screenshot: Cell<bool>,
+        /// Whether a full-frame capture is waiting for the frame decoded with the filters out to be shown, so
+        /// its capture is only asked for when that frame restarts playback.
+        pub(super) full_screenshot_awaiting: Cell<bool>,
+        /// Callbacks waiting for a full-frame capture, in the order they were asked for. The first is the one
+        /// in flight, when there is one.
+        pub(super) full_screenshot_waiting: RefCell<Vec<Box<dyn FnOnce(Option<gdk::Texture>)>>>,
+        /// The full-frame capture in flight, counted up at each one: a reply that comes in after its capture
+        /// timed out finds a different count and is let go.
+        pub(super) full_screenshot_generation: Cell<u64>,
+        /// The timer that ends a full-frame capture the player never answers.
+        pub(super) full_screenshot_timer: RefCell<Option<glib::SourceId>>,
+        /// An interpolation filter set while the display filters are suspended, to put in place of the one
+        /// remembered when they are restored.
+        pub(super) full_screenshot_interpolation: RefCell<Option<(String, Option<String>)>>,
         /// Callbacks waiting for async screenshots, in the order they were asked for.
         pub(super) screenshot_pending: RefCell<Vec<Box<dyn FnOnce(Option<gdk::Texture>)>>>,
         /// Captures asked for while a seek is still landing, issued once it has: a capture asked for in
@@ -672,6 +694,23 @@ const MAX_FRAME_STEPS: u64 = 1000;
 impl MpvStream {
     /// Stops the video and lets go of the player, which stays alive for the next video. Nothing plays after this.
     pub fn stop(&self) {
+        // A full-frame capture in flight will never be answered now either: put the display filters back in
+        // the chain and tell its waiters, as the captures waiting on the player below are told.
+        if self.imp().full_screenshot.replace(false) {
+            self.imp().full_screenshot_awaiting.set(false);
+            self.imp().full_screenshot_generation.set(self.imp().full_screenshot_generation.get().wrapping_add(1));
+            if let Some(timer) = self.imp().full_screenshot_timer.take() {
+                timer.remove();
+            }
+            self.imp().full_screenshot_interpolation.take();
+            if let Some(player) = self.imp().player.borrow().as_ref() {
+                player.restore_display_filters();
+            }
+            let waiting: Vec<_> = self.imp().full_screenshot_waiting.borrow_mut().drain(..).collect();
+            for callback in waiting {
+                callback(None);
+            }
+        }
         for timer in [self.imp().crop_timer.take(), self.imp().position_timer.take(), self.imp().resize_timer.take()].into_iter().flatten() {
             timer.remove();
         }
@@ -896,6 +935,11 @@ impl MpvStream {
     /// Puts the filters the framing and the crop found call for in the player's chain.
     fn apply_framing_filters(&self) {
         let imp = self.imp();
+        // While a full-frame capture has the display filters out, what belongs in the chain is worked out
+        // from the kept state when the capture ends instead.
+        if imp.full_screenshot.get() {
+            return;
+        }
         let Some(player) = imp.player.borrow().clone() else { return };
         let framing = imp.framing.get();
         let source = player.source_size();
@@ -925,6 +969,12 @@ impl MpvStream {
     /// this one is done. A paused video is the same frame, so it is looked at only when it has moved since the last look.
     fn look_for_crop(&self) {
         let imp = self.imp();
+        if imp.full_screenshot.get() {
+            // Nothing is looked for while the detector is out of the chain; the look is set again for when
+            // the capture ends.
+            self.schedule_crop_check();
+            return;
+        }
         if imp.crop_locked.get() {
             return;
         }
@@ -1063,6 +1113,10 @@ impl MpvStream {
     /// Turns and mirrors the picture as `orientation` says.
     pub fn set_orientation(&self, orientation: Orientation) {
         self.imp().orientation.set(orientation);
+        // While a full-frame capture has the display filters out, the turn is put in the chain again when it ends.
+        if self.imp().full_screenshot.get() {
+            return;
+        }
         if let Some(player) = self.imp().player.borrow().as_ref() {
             player.set_orientation(orientation);
         }
@@ -1077,6 +1131,9 @@ impl MpvStream {
     pub fn set_zoom(&self, zoom: Zoom) {
         let zoom = zoom.clamped();
         self.imp().zoom.set(zoom);
+        if self.imp().full_screenshot.get() {
+            return;
+        }
         if let Some(player) = self.imp().player.borrow().as_ref() {
             player.set_zoom(zoom);
         }
@@ -1105,6 +1162,97 @@ impl MpvStream {
             return;
         }
         self.dispatch_screenshot(&player, Box::new(callback));
+    }
+
+    /// Asks for the current frame as the video is decoded and turned upright, with none of rsimgv's display
+    /// filters applied: no framing crop, aspect, turn or mirror, zoom, interpolation or backdrop square-up.
+    /// Subtitles are included as they are shown, and filters from the user's own mpv options stay.
+    ///
+    /// The display filters are taken out of the shared player's chain for the capture and put back after it,
+    /// and the frame on screen stays the frame before until they are back. One capture runs at a time; one
+    /// asked for while another is in flight follows it. `callback` is called with `None` when there is no
+    /// frame to capture, or when the player does not answer within `FULL_SCREENSHOT_TIMEOUT`.
+    pub fn screenshot_full_async(&self, callback: impl FnOnce(Option<gdk::Texture>) + 'static) {
+        self.imp().full_screenshot_waiting.borrow_mut().push(Box::new(callback));
+        if !self.imp().full_screenshot.get() {
+            self.begin_full_screenshot();
+        }
+    }
+
+    /// Begins the full-frame capture at the head of the queue: the display filters come out of the player's
+    /// chain, and the capture follows when playback restarts with a frame decoded through the full chain.
+    fn begin_full_screenshot(&self) {
+        let imp = self.imp();
+        imp.full_screenshot.set(true);
+        imp.full_screenshot_awaiting.set(true);
+        let generation = imp.full_screenshot_generation.get().wrapping_add(1);
+        imp.full_screenshot_generation.set(generation);
+        if imp.player.borrow().is_none() || !imp.loaded.get() {
+            self.finish_full_screenshot(None);
+            return;
+        }
+        let player = imp.player.borrow().clone().expect("checked above");
+        player.suspend_display_filters();
+        let weak = self.downgrade();
+        let timer = glib::timeout_add_local_once(FULL_SCREENSHOT_TIMEOUT, move || {
+            if let Some(stream) = weak.upgrade() {
+                stream.imp().full_screenshot_timer.take();
+                stream.finish_full_screenshot(None);
+            }
+        });
+        imp.full_screenshot_timer.replace(Some(timer));
+    }
+
+    /// Asks the player for the full frame whose decoding playback restarted with, calling
+    /// `finish_full_screenshot` with it. A reply that arrives after that capture timed out is let go.
+    fn dispatch_full_screenshot(&self) {
+        let generation = self.imp().full_screenshot_generation.get();
+        let weak = self.downgrade();
+        self.screenshot_async(move |texture| {
+            if let Some(stream) = weak.upgrade() {
+                if stream.imp().full_screenshot.get() && stream.imp().full_screenshot_generation.get() == generation {
+                    stream.finish_full_screenshot(texture);
+                }
+            }
+        });
+    }
+
+    /// Ends the full-frame capture in flight with `texture`: the display filters go back in the chain, what
+    /// the kept state calls for is put there, the callback at the head of the queue is called, and the next
+    /// capture queued behind it begins.
+    fn finish_full_screenshot(&self, texture: Option<gdk::Texture>) {
+        let imp = self.imp();
+        if let Some(timer) = imp.full_screenshot_timer.take() {
+            timer.remove();
+        }
+        if !imp.full_screenshot.replace(false) {
+            return;
+        }
+        imp.full_screenshot_awaiting.set(false);
+        imp.full_screenshot_generation.set(imp.full_screenshot_generation.get().wrapping_add(1));
+        let interpolation = imp.full_screenshot_interpolation.take();
+        if let Some(player) = imp.player.borrow().clone() {
+            player.restore_display_filters();
+            if let Some((label, filter)) = interpolation {
+                let _ = player.set_interpolation_filter(&label, filter.as_deref());
+            }
+        }
+        // What the kept state calls for now, which is the remembered filters unless they changed while the
+        // capture was in flight and so were kept here instead of put in the chain.
+        self.set_orientation(imp.orientation.get());
+        self.set_zoom(imp.zoom.get());
+        self.apply_framing_filters();
+        self.sync_gl_backdrop();
+        let callback = {
+            let mut waiting = imp.full_screenshot_waiting.borrow_mut();
+            if waiting.is_empty() { None } else { Some(waiting.remove(0)) }
+        };
+        if let Some(callback) = callback {
+            callback(texture);
+        }
+        if !imp.full_screenshot_waiting.borrow().is_empty() {
+            self.begin_full_screenshot();
+        }
     }
 
     /// Issues one capture with the player, calling its callback with `None` at once if the command
@@ -1162,7 +1310,12 @@ impl MpvStream {
     /// Puts `filter`, which is labelled `label`, after the other video filters in place of the one before, or takes that
     /// one out when it is `None`.
     pub fn set_interpolation_filter(&self, label: &str, filter: Option<&str>) -> Result<(), String> {
-        let player = self.imp().player.borrow();
+        let imp = self.imp();
+        if imp.full_screenshot.get() {
+            imp.full_screenshot_interpolation.replace(Some((label.to_owned(), filter.map(str::to_owned))));
+            return Ok(());
+        }
+        let player = imp.player.borrow();
         let player = player.as_ref().ok_or("no player")?;
         player.set_interpolation_filter(label, filter)
     }
@@ -1173,6 +1326,11 @@ impl MpvStream {
         if let Some(player) = self.imp().player.borrow().as_ref() {
             let rotation = player.get_i64("video-dec-params/rotate").or_else(|| player.get_i64("current-tracks/video/demux-rotation"));
             player.set_rotation(rotation.unwrap_or(0));
+            // While a full-frame capture has the display filters out, the turn and zoom are put in the chain
+            // again when it ends; the upright filter above stays in either case.
+            if self.imp().full_screenshot.get() {
+                return;
+            }
             player.set_orientation(self.imp().orientation.get());
             player.set_zoom(self.zoom());
         }
@@ -1303,6 +1461,11 @@ impl MpvStream {
                 self.update_frame_size();
             }
             Event::PlaybackRestart => {
+                // The frame shown now was decoded with the display filters out for a full-frame capture, so
+                // its capture can be asked for at last.
+                if imp.full_screenshot_awaiting.replace(false) {
+                    self.dispatch_full_screenshot();
+                }
                 // The output is configured for this file by now. A reconfiguration that came before the file counted as
                 // loaded was skipped, and the size read at the load can be the previous video's, so it is read again.
                 self.update_frame_size();
@@ -1385,6 +1548,9 @@ impl MpvStream {
     /// With OpenGL, has libmpv draw the backdrop into frames of the whole area, instead of it being made here from the frame.
     fn sync_gl_backdrop(&self) {
         let imp = self.imp();
+        if imp.full_screenshot.get() {
+            return;
+        }
         let Some(player) = imp.player.borrow().clone().filter(|player| player.uses_gl()) else { return };
         let backdrop = imp.framing.get().backdrop;
         player.set_gl_backdrop(backdrop, imp.scale.get().max(1.0));
@@ -1544,6 +1710,11 @@ impl MpvStream {
         };
         // The render thread may render the next frame now.
         drop(ticket);
+        // A frame rendered while a full-frame capture has the display filters out is not shown: the frame
+        // before stays on screen until the filters are back and a frame rendered with them arrives.
+        if imp.full_screenshot.get() {
+            return;
+        }
         let backdrop_due = !imp.backdrop_busy.get() && imp.backdrop_at.get().is_none_or(|at| at.elapsed() >= BACKDROP_INTERVAL);
         if imp.framing.get().backdrop.is_some() && (imp.backdrop_stale.get() || backdrop_due) {
             self.update_backdrop();

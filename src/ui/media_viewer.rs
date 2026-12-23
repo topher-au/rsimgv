@@ -2943,43 +2943,71 @@ impl MediaViewer {
     pub fn screenshot(&self) -> Option<gdk::Texture> {
         let imp = self.imp();
         let Some(media) = imp.media.borrow().clone() else { return imp.canvas.texture() };
-        // mpv captures the frame itself, at the video's own size. The capture is asked for without waiting
-        // and waited for in a nested loop instead, so the events it waits behind (a seek landing, the frame
-        // after it) keep being read while it is outstanding: waiting on the player outright here froze the
-        // whole application after a seek, as the player could not finish the capture until this thread had
-        // read those events and let the frame be rendered.
         if let Some(stream) = media.downcast_ref::<crate::mpv::MpvStream>() {
-            let loop_ = glib::MainLoop::new(None, false);
-            let captured = std::rc::Rc::new(RefCell::new(None::<Option<gdk::Texture>>));
-            let timeout_loop = loop_.clone();
-            let timeout = glib::timeout_add_local_once(SCREENSHOT_WAIT, move || {
-                timeout_loop.quit();
-            });
-            let (done_loop, done) = (loop_.clone(), captured.clone());
-            stream.screenshot_async(move |texture| {
-                *done.borrow_mut() = Some(texture);
-                done_loop.quit();
-            });
-            if captured.borrow().is_none() {
-                // Let go of the GIL while waiting, if this thread holds it (a plugin asking over the
-                // idle pump does): the player's VapourSynth filter runs Python in this same interpreter,
-                // and a seek landing can need it at once, so holding it here would leave the seek -- and
-                // this capture behind it -- waiting on this thread itself.
-                #[cfg(feature = "python")]
-                if pyo3::Python::try_attach(|py| py.detach(|| loop_.run())).is_none() {
-                    loop_.run();
-                }
-                #[cfg(not(feature = "python"))]
+            return Self::captured_from(stream, false);
+        }
+        self.frame_texture(&media)
+    }
+
+    /// The item shown whole, at its own size, with none of the viewer's filters applied: for a picture, the
+    /// picture as the file has it, which is what `screenshot` already gives; for a video, the frame as it is
+    /// decoded and turned upright, without the framing crop, aspect, turn, zoom, interpolation or backdrop
+    /// filters. `None` when nothing is shown, or a video has no frame yet.
+    pub fn screenshot_full(&self) -> Option<gdk::Texture> {
+        let imp = self.imp();
+        let Some(media) = imp.media.borrow().clone() else { return imp.canvas.texture() };
+        if let Some(stream) = media.downcast_ref::<crate::mpv::MpvStream>() {
+            return Self::captured_from(stream, true);
+        }
+        self.frame_texture(&media)
+    }
+
+    /// Waits for mpv to capture the stream's current frame, whole (`full`) or as shown. The capture is asked
+    /// for without waiting and waited for in a nested loop instead, so the events it waits behind (a seek
+    /// landing, the frame after it) keep being read while it is outstanding: waiting on the player outright
+    /// here froze the whole application after a seek, as the player could not finish the capture until this
+    /// thread had read those events and let the frame be rendered.
+    fn captured_from(stream: &crate::mpv::MpvStream, full: bool) -> Option<gdk::Texture> {
+        let loop_ = glib::MainLoop::new(None, false);
+        let captured = std::rc::Rc::new(RefCell::new(None::<Option<gdk::Texture>>));
+        let timeout_loop = loop_.clone();
+        let timeout = glib::timeout_add_local_once(SCREENSHOT_WAIT, move || {
+            timeout_loop.quit();
+        });
+        let (done_loop, done) = (loop_.clone(), captured.clone());
+        let answer = move |texture| {
+            *done.borrow_mut() = Some(texture);
+            done_loop.quit();
+        };
+        if full {
+            stream.screenshot_full_async(answer);
+        } else {
+            stream.screenshot_async(answer);
+        }
+        if captured.borrow().is_none() {
+            // Let go of the GIL while waiting, if this thread holds it (a plugin asking over the
+            // idle pump does): the player's VapourSynth filter runs Python in this same interpreter,
+            // and a seek landing can need it at once, so holding it here would leave the seek -- and
+            // this capture behind it -- waiting on this thread itself.
+            #[cfg(feature = "python")]
+            if pyo3::Python::try_attach(|py| py.detach(|| loop_.run())).is_none() {
                 loop_.run();
             }
-            unsafe { glib::ffi::g_source_remove(timeout.as_raw()) };
-            return captured.borrow_mut().take().flatten();
+            #[cfg(not(feature = "python"))]
+            loop_.run();
         }
+        unsafe { glib::ffi::g_source_remove(timeout.as_raw()) };
+        let texture = captured.borrow_mut().take().flatten();
+        texture
+    }
+
+    /// A frame of a stream mpv is not playing, at its own size. Any other frame than a texture is drawn at
+    /// its own size and rendered to a texture by the window's renderer.
+    fn frame_texture(&self, media: &gtk::MediaStream) -> Option<gdk::Texture> {
         let frame = media.current_image();
         if let Ok(texture) = frame.clone().downcast::<gdk::Texture>() {
             return Some(texture);
         }
-        // Any other frame is drawn at its own size and rendered to a texture by the window's renderer.
         let (width, height) = (frame.intrinsic_width(), frame.intrinsic_height());
         if width <= 0 || height <= 0 {
             return None;
@@ -2989,6 +3017,28 @@ impl MediaViewer {
         let node = snapshot.to_node()?;
         let renderer = self.native()?.renderer()?;
         Some(renderer.render_texture(node, Some(&gtk::graphene::Rect::new(0.0, 0.0, width as f32, height as f32))))
+    }
+
+    /// The video shown at its own size, turned upright and before any crop, if it is known.
+    pub fn video_source_size(&self) -> Option<(i32, i32)> {
+        let media = self.imp().media.borrow().clone()?;
+        media.downcast_ref::<crate::mpv::MpvStream>()?.source_size()
+    }
+
+    /// Crops the video shown to exactly `rect`, holding the crop so it is not looked for again, and keeps
+    /// it with the file as a dragged crop is kept. `false` when no video played by mpv is shown.
+    pub fn set_crop_bounds(&self, rect: CropRect) -> bool {
+        let imp = self.imp();
+        let Some(stream) = imp.media.borrow().as_ref().and_then(|media| media.downcast_ref::<crate::mpv::MpvStream>()).cloned() else {
+            return false;
+        };
+        stream.begin_crop_preview(rect);
+        stream.lock_crop(Some(rect));
+        // A crop set exactly is exact, so the standard shape is let go, as a dragged crop lets it go.
+        let _ = crate::settings::app_settings().set_string("video.crop.ratio", "auto");
+        self.save_crop_lock(Some(rect), true);
+        self.announce("Crop set", false);
+        true
     }
 
     /// Whether the item shown is a video.
