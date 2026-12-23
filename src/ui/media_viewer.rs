@@ -1075,6 +1075,9 @@ fn timestamp_next(state: &Rc<RefCell<TimestampCaptures>>, loop_: &glib::MainLoop
     let timer = glib::timeout_add_local_once(TIMESTAMP_STEP_WAIT, move || {
         if let Some(state) = timer_state.upgrade() {
             if state.borrow().generation == generation {
+                // This timer is firing, so its id is let go rather than removed: removing a source that
+                // is already gone panics in glib.
+                state.borrow_mut().timer.take();
                 timestamp_record(&state, &timer_loop, None);
             }
         }
@@ -3186,14 +3189,21 @@ impl MediaViewer {
                 (state.started, state.asked_at.elapsed())
             };
             if started {
+                state.borrow_mut().poll_timer.take();
                 return glib::ControlFlow::Break;
             }
             if elapsed >= TIMESTAMP_LOAD_WAIT {
+                state.borrow_mut().poll_timer.take();
                 poll_loop.quit();
                 return glib::ControlFlow::Break;
             }
             timestamp_next(&state, &poll_loop);
-            if state.borrow().started { glib::ControlFlow::Break } else { glib::ControlFlow::Continue }
+            if state.borrow().started {
+                state.borrow_mut().poll_timer.take();
+                glib::ControlFlow::Break
+            } else {
+                glib::ControlFlow::Continue
+            }
         });
         state.borrow_mut().poll_timer = Some(poll);
         // Wait in a nested loop, as capturing one frame does, so the temporary stream's events (its file
