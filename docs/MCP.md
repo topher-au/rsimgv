@@ -54,12 +54,12 @@ the same port, and the second to start would fail to listen.
 
 ## Tools
 
-62 tools by default (63 with `call_method`), each with MCP annotations (`readOnlyHint`,
+61 tools by default (62 with `call_method`), each with MCP annotations (`readOnlyHint`,
 `destructiveHint`, ...); the catalogue below lists them with their arguments, and what is deliberately
 left out. Two positioning tools are worth knowing apart: `seek` goes to an **absolute** position in seconds from the start of the video (94 is 1:34), while `seek_relative` moves by seconds from wherever playback is now; `video_playback`'s `seek` and `seek_relative` commands do the same.
 
-- **Look:** `get_status` (start here), `view_info`, `view_screenshot` (png by default, with a fractional `crop` and `info` to include `view_info`'s result), `get_screenshot` (the viewer as shown, jpeg by default), `get_screenshot_full` (the whole frame with none of the viewer's filters applied) and `get_screenshot_cropped` (the whole frame cropped to `[top, right, bottom, left]` pixel bounds), and `get_thumbnails` (images; `format`
-  png or jpeg, `quality`, `max_size`), `get_file_info`, `get_file_state`, `list_favourites`, `get_favourites`, `get_playlist`, `get_marked_files`, `get_history` and `list_history` (what rsimgv keeps of how files were watched: rating, views, watched time, plays, and a video's heat). `view_info` reports
+- **Look:** `get_status` (start here), `get_media_info`, `get_screenshot` (the viewer as shown, jpeg by default), `get_screenshot_full` (the whole frame with none of the viewer's filters applied) and `get_screenshot_cropped` (the whole frame cropped by `[top, right, bottom, left]` pixels from each side), the three screenshots' answers also holding media metadata (directory, filename, width, height, position and duration by default; `metadata` chooses others), and `get_thumbnails` (images; `format`
+  png or jpeg, `quality`, `max_size`), `get_file_info`, `get_file_state`, `list_favourites`, `get_favourites`, `get_playlist`, `get_marked_files`, `get_history` and `list_history` (what rsimgv keeps of how files were watched: rating, views, watched time, plays, and a video's heat). `get_media_info` reports
   state too: playing, volume, mute, repeat, slideshow, rotation, zoom, fit and whether the item is a favourite.
 - **Browse:** `list_files` (paged, filterable), `search_files` (the search bar's query language), `open_folder`, `navigate`, `step_folder`, `select_file`,
   `open_item`, `close_viewer`, tabs, bookmarks and favourites (`set_favourite`). The browse view's marks are
@@ -82,9 +82,9 @@ What the built-in MCP server exposes and what it leaves out, and why.
 
 ## Implementation status
 
-Everything below is implemented in `src/services/mcp.rs` (62 tools by default, 63 with `call_method`,
-23 of them read-only), on top of the host methods in `src/services/remote.rs`. Changes from the
-Python plugin it replaced: `seek` (absolute position, over the `view.seek_to` host method) sits beside `seek_relative` (a move from the current position), and `video_playback`'s `seek`/`seek_relative` commands mirror them, descriptions saying so; `get_screenshot`, `get_screenshot_full` and `get_screenshot_cropped` capture the viewer as shown, whole, and whole cropped to pixel bounds respectively (jpeg by default), over the `view.screenshot`, `view.screenshot_full` and `view.screenshot_cropped` host methods, and `set_crop_bounds` sets a video's exact crop over `view.set_crop_bounds`; `image_view`'s `steps`
+Everything below is implemented in `src/services/mcp.rs` (61 tools by default, 62 with `call_method`,
+22 of them read-only), on top of the host methods in `src/services/remote.rs`. Changes from the
+Python plugin it replaced: `seek` (absolute position, over the `view.seek_to` host method) sits beside `seek_relative` (a move from the current position), and `video_playback`'s `seek`/`seek_relative` commands mirror them, descriptions saying so; `get_screenshot`, `get_screenshot_full` and `get_screenshot_cropped` capture the viewer as shown, whole, and whole cropped by pixels from each side respectively (jpeg by default; their answers hold media metadata, by default directory, filename, width, height, position and duration), over the `view.screenshot`, `view.screenshot_full` and `view.screenshot_cropped` host methods, and `set_crop_bounds` sets a video's exact crop over `view.set_crop_bounds`; the old `view_screenshot` tool is gone (the host method's fraction crop remains for raw callers) and `view_info` is `get_media_info` now; `image_view`'s `steps`
 repeats only the zoom and pan commands it always described; and the settings tools hide `remote.*`
 as well as `plugins.*`, because the server's own settings (token included) live there now. Differences from the first draft of this list:
 
@@ -135,8 +135,8 @@ accepts one), and `view.info`'s `favourite` field joins the state it already rep
 
 | Current tool | Host method | Verdict |
 | --- | --- | --- |
-| `view_info` | `view.info` | **Keep.** Extend host to report paused, volume, mute, zoom, rotation (see gaps). |
-| `view_screenshot` | `view.screenshot` | **Keep.** Now takes format, quality, max_size and crop (done). |
+| `get_media_info` | `view.info` | **Keep** (as `get_media_info`). Extend host to report paused, volume, mute, zoom, rotation (see gaps). |
+| `view_screenshot` | `view.screenshot` | **Removed.** `get_screenshot` (jpeg by default, with `get_screenshot_full` and `get_screenshot_cropped` beside it) replaced it; the host method's fraction crop remains for raw callers. |
 | `window_info` | `window.info` | **Merge** into `get_status`. |
 | `selected_file` | `files.selected` | **Merge** into `get_status`. |
 | `list_tabs` | `tabs.list` | **Keep.** |
@@ -169,12 +169,11 @@ R = read-only, W = changes state, D = destructive.
 
 | Tool | Args | Returns | Purpose | |
 | --- | --- | --- | --- | --- |
-| `get_status` | none | `{folder, selected_file, selected_index, viewer_open, tab:{id,index}, sidebar, item?:{filename, mime_type, width, height, position, duration, fps, speed}}` | One call that orients the model. Replaces `window_info`, `selected_file`, most `view_info` use. Built from `window.info`, `files.selected`, `tabs.current`, `view.info`. | R |
-| `view_info` | none | the `view.info` object | Detail on the viewed item. Kept for when `get_status` is more than needed. | R |
-| `view_screenshot` | `format?: png\|jpeg` (default png), `quality?: 1-100` (default 85), `max_size?: int` (longest side, never enlarges), `crop?: {x,y,width,height}` (fractions 0-1 of the full picture, applied before `max_size`), `info?: bool` | image block + `{format,width,height,source_width,source_height,info?}` text, where `info` is the `view_info` result when `info` is true | See what the viewer shows, or zoom on a region. **Implemented** (host does the work). | R |
-| `get_screenshot` | `format?: png\|jpeg` (default jpeg), `quality?: 1-100` (default 85), `max_size?: int` (longest side, never enlarges) | image block + `{format,width,height,source_width,source_height}` text | The picture or video frame as the viewer shows it, with its crop, scale, pan and other filters applied. The jpeg-default form of `view_screenshot` without its crop and info options. **Implemented.** | R |
-| `get_screenshot_full` | `format?: png\|jpeg` (default jpeg), `quality?: 1-100` (default 85), `max_size?: int` (longest side, never enlarges) | image block + `{format,width,height,source_width,source_height}` text | The picture or video frame whole, with none of the viewer's filters applied: for a video, the frame as decoded and turned upright, so `source_width`/`source_height` are the pixels crop bounds are measured in. **Implemented.** | R |
-| `get_screenshot_cropped` | `bounds: [top, right, bottom, left]` (pixels cropped from each side of the whole picture), `format?: png\|jpeg` (default jpeg), `quality?: 1-100` (default 85), `max_size?: int` (longest side, never enlarges; applied after the crop) | image block + `{format,width,height,source_width,source_height,bounds}` text | The whole frame (as `get_screenshot_full` captures it) cropped to `bounds`: the part kept is the width less left and right, by the height less top and bottom. **Implemented.** | R |
+| `get_status` | none | `{folder, selected_file, selected_index, viewer_open, tab:{id,index}, sidebar, item?:{filename, mime_type, width, height, position, duration, fps, speed}}` | One call that orients the model. Replaces `window_info`, `selected_file`, most `get_media_info` use. Built from `window.info`, `files.selected`, `tabs.current`, `view.info`. | R |
+| `get_media_info` | none | the `view.info` object | Detail on the viewed item. Kept for when `get_status` is more than needed. | R |
+| `get_screenshot` | `format?: png\|jpeg` (default jpeg), `quality?: 1-100` (default 85), `max_size?: int` (longest side, never enlarges), `metadata?: string[]` (get_media_info fields; default directory, filename, width, height, position, duration; empty for none) | image block + `{format,width,height,source_width,source_height,metadata}` text | The picture or video frame as the viewer shows it, with its crop, scale, pan and other filters applied. **Implemented.** | R |
+| `get_screenshot_full` | `format?: png\|jpeg` (default jpeg), `quality?: 1-100` (default 85), `max_size?: int` (longest side, never enlarges), `metadata?: string[]` (as `get_screenshot`) | image block + `{format,width,height,source_width,source_height,metadata}` text | The picture or video frame whole, with none of the viewer's filters applied: for a video, the frame as decoded and turned upright, so `source_width`/`source_height` are the size crop bounds (pixels cropped from each side) apply to. **Implemented.** | R |
+| `get_screenshot_cropped` | `bounds: [top, right, bottom, left]` (pixels cropped from each side of the whole picture), `format?: png\|jpeg` (default jpeg), `quality?: 1-100` (default 85), `max_size?: int` (longest side, never enlarges; applied after the crop), `metadata?: string[]` (as `get_screenshot`) | image block + `{format,width,height,source_width,source_height,bounds,metadata}` text | The whole frame (as `get_screenshot_full` captures it) cropped to `bounds`: the part kept is the width less left and right, by the height less top and bottom. **Implemented.** | R |
 | `get_thumbnails` | `paths: string[]` (max 12), `max_size?: int` (default 256, max 2048), `format?`, `quality?` | text `{images:[{path,size,width,height,format}], missing:[path]}` followed by one image block per found file, in that order | Let a model look at a folder without opening each file. Size is the largest cached thumbnail not above `max_size`. **Implemented.** | R |
 | `get_file_info` (was `file_metadata`) | `paths: string[]` (max 50) | `{files:[{path,name,is_dir,size,modified,mime_type,media,media_pending,favourite}]}` | Size, type, dimensions, codec. `media_pending` means "ask again shortly". | R |
 | `get_file_state` | `path` | `{path, hash, values}` | Saved per-file state such as the resume position. | R |
