@@ -6,6 +6,7 @@
 //! see `keybindings`.
 
 use std::cell::{Cell, OnceCell, RefCell};
+use std::rc::Rc;
 
 use gtk::glib::prelude::StaticType;
 use gtk::glib::subclass::Signal;
@@ -174,6 +175,12 @@ const SKIP_PEEK: std::time::Duration = std::time::Duration::from_millis(2000);
 const SVP_SPEED_SETTLE: std::time::Duration = std::time::Duration::from_millis(300);
 /// How long a screenshot may wait for the player before it gives up, as its reply should come with the next frame.
 const SCREENSHOT_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+/// How long one capture at a timestamp may wait for its seek to land and its frame to come back.
+const TIMESTAMP_STEP_WAIT: std::time::Duration = std::time::Duration::from_secs(20);
+/// How long every capture at a timestamp together may take.
+const TIMESTAMP_ALL_WAIT: std::time::Duration = std::time::Duration::from_secs(110);
+/// How long a temporary stream may take to load its file before its captures are given up.
+const TIMESTAMP_LOAD_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
 /// How long, in milliseconds, a video waits to start by default after the viewer steps to it.
 const DEFAULT_VIDEO_START_DELAY: u64 = 150;
 
@@ -995,6 +1002,94 @@ glib::wrapper! {
     pub struct MediaViewer(ObjectSubclass<imp::MediaViewer>)
         @extends gtk::Box, gtk::Widget,
         @implements gtk::Accessible, gtk::Buildable, gtk::ConstraintTarget, gtk::Orientable;
+}
+
+/// The captures `MediaViewer::screenshots_at` is working through on its temporary stream: the positions
+/// asked for, in microseconds from the video's start, and the frames captured at them so far, each with
+/// the position its frame is at. `generation` counts the captures asked for, so a reply that comes in
+/// after its capture timed out finds a different count and is let go.
+struct TimestampCaptures {
+    stream: Option<crate::mpv::MpvStream>,
+    timestamps: Vec<i64>,
+    index: usize,
+    results: Vec<Option<(gdk::Texture, Option<i64>)>>,
+    generation: u64,
+    started: bool,
+    finished: bool,
+    asked_at: std::time::Instant,
+    timer: Option<glib::SourceId>,
+    poll_timer: Option<glib::SourceId>,
+}
+
+impl TimestampCaptures {
+    fn take_timer(&mut self) {
+        if let Some(timer) = self.timer.take() {
+            timer.remove();
+        }
+    }
+}
+
+/// Records `capture` for the timestamp in flight and goes on to the next, or ends the captures when there
+/// are none left.
+fn timestamp_record(state: &Rc<RefCell<TimestampCaptures>>, loop_: &glib::MainLoop, capture: Option<(gdk::Texture, Option<i64>)>) {
+    {
+        let mut state = state.borrow_mut();
+        if state.finished {
+            return;
+        }
+        state.take_timer();
+        state.results.push(capture);
+        state.index += 1;
+        state.generation += 1;
+    }
+    timestamp_next(state, loop_);
+}
+
+/// Asks the temporary stream for the next timestamp's frame, once it has loaded its file: it seeks there
+/// (on its own player, so the video in the viewer is not disturbed) and captures the frame the seek lands
+/// on, held until the seek lands as `screenshot_async` holds captures asked for mid-seek. A capture the
+/// player does not answer within TIMESTAMP_STEP_WAIT is recorded as missing and the next timestamp follows.
+fn timestamp_next(state: &Rc<RefCell<TimestampCaptures>>, loop_: &glib::MainLoop) {
+    let (stream, target, generation) = {
+        let mut state = state.borrow_mut();
+        if state.finished {
+            return;
+        }
+        let Some(stream) = state.stream.clone() else { return };
+        if !state.started {
+            if !stream.is_prepared() {
+                return;
+            }
+            state.started = true;
+        }
+        if state.index >= state.timestamps.len() {
+            drop(state);
+            loop_.quit();
+            return;
+        }
+        state.take_timer();
+        state.generation += 1;
+        (stream, state.timestamps[state.index], state.generation)
+    };
+    let (timer_state, timer_loop) = (Rc::downgrade(state), loop_.clone());
+    let timer = glib::timeout_add_local_once(TIMESTAMP_STEP_WAIT, move || {
+        if let Some(state) = timer_state.upgrade() {
+            if state.borrow().generation == generation {
+                timestamp_record(&state, &timer_loop, None);
+            }
+        }
+    });
+    state.borrow_mut().timer = Some(timer);
+    stream.upcast_ref::<gtk::MediaStream>().seek(target);
+    let (answer_state, answer_loop) = (state.clone(), loop_.clone());
+    let answer_stream = stream.clone();
+    stream.screenshot_async(move |texture| {
+        if answer_state.borrow().generation != generation {
+            return;
+        }
+        let actual = texture.as_ref().map(|_| answer_stream.timestamp());
+        timestamp_record(&answer_state, &answer_loop, texture.map(|frame| (frame, actual)));
+    });
 }
 
 impl MediaViewer {
@@ -3039,6 +3134,92 @@ impl MediaViewer {
         self.save_crop_lock(Some(rect), true);
         self.announce("Crop set", false);
         true
+    }
+
+    /// Captures the video shown at each of `timestamps` (microseconds from its start), on a temporary
+    /// stream through this window's preview player, so the video in the viewer is not seeked, paused or
+    /// otherwise disturbed. Each frame is the whole frame as decoded and turned upright, with none of
+    /// the viewer's filters applied, and the position it is at; a timestamp past the end captures the
+    /// last frame. A timestamp whose frame cannot be captured in time gives `None` in its place, as does
+    /// every timestamp when the temporary stream's file never loads. `None` when no video played by mpv
+    /// is shown, or its temporary stream cannot be made.
+    pub fn screenshots_at(&self, timestamps: &[i64]) -> Option<Vec<Option<(gdk::Texture, Option<i64>)>>> {
+        let imp = self.imp();
+        let viewer = imp
+            .media
+            .borrow()
+            .as_ref()
+            .and_then(|media| media.downcast_ref::<crate::mpv::MpvStream>())
+            .cloned()?;
+        let path = viewer.path();
+        if path.as_os_str().is_empty() {
+            return None;
+        }
+        let preview = match self.root().map(|root| root.upcast::<glib::Object>()) {
+            Some(owner) => crate::mpv::MpvStream::for_preview_in(&owner, &path, &imp.mpv_options.borrow()),
+            None => crate::mpv::MpvStream::for_preview(&path, &imp.mpv_options.borrow()),
+        }?;
+        let state = Rc::new(RefCell::new(TimestampCaptures {
+            stream: Some(preview),
+            timestamps: timestamps.to_vec(),
+            index: 0,
+            results: Vec::new(),
+            generation: 0,
+            started: false,
+            finished: false,
+            asked_at: std::time::Instant::now(),
+            timer: None,
+            poll_timer: None,
+        }));
+        let loop_ = glib::MainLoop::new(None, false);
+        let overall_loop = loop_.clone();
+        let overall = glib::timeout_add_local_once(TIMESTAMP_ALL_WAIT, move || {
+            overall_loop.quit();
+        });
+        // Until the temporary stream has loaded its file, ask again shortly whether it has; a file that
+        // never loads ends the captures at TIMESTAMP_LOAD_WAIT instead of waiting for a first frame.
+        let (poll_state, poll_loop) = (Rc::downgrade(&state), loop_.clone());
+        let poll = glib::timeout_add_local(std::time::Duration::from_millis(100), move || {
+            let Some(state) = poll_state.upgrade() else { return glib::ControlFlow::Break };
+            let (started, elapsed) = {
+                let state = state.borrow();
+                (state.started, state.asked_at.elapsed())
+            };
+            if started {
+                return glib::ControlFlow::Break;
+            }
+            if elapsed >= TIMESTAMP_LOAD_WAIT {
+                poll_loop.quit();
+                return glib::ControlFlow::Break;
+            }
+            timestamp_next(&state, &poll_loop);
+            if state.borrow().started { glib::ControlFlow::Break } else { glib::ControlFlow::Continue }
+        });
+        state.borrow_mut().poll_timer = Some(poll);
+        // Wait in a nested loop, as capturing one frame does, so the temporary stream's events (its file
+        // loading, its seeks landing) keep being read while the captures are outstanding.
+        #[cfg(feature = "python")]
+        if pyo3::Python::try_attach(|py| py.detach(|| loop_.run())).is_none() {
+            loop_.run();
+        }
+        #[cfg(not(feature = "python"))]
+        loop_.run();
+        unsafe { glib::ffi::g_source_remove(overall.as_raw()) };
+        let (stream, mut results) = {
+            let mut state = state.borrow_mut();
+            state.finished = true;
+            state.generation += 1;
+            state.take_timer();
+            if let Some(timer) = state.poll_timer.take() {
+                timer.remove();
+            }
+            (state.stream.take(), std::mem::take(&mut state.results))
+        };
+        if let Some(stream) = stream {
+            stream.stop();
+        }
+        results.resize_with(timestamps.len(), || None);
+        Some(results)
     }
 
     /// Whether the item shown is a video.

@@ -4013,6 +4013,17 @@ impl Window {
         self.imp().viewer.set_crop_bounds(rect)
     }
 
+    /// Captures the video the viewer shows at each of `timestamps` (microseconds from its start) on a
+    /// temporary preview stream, leaving the video shown undisturbed. Each capture is the frame and the
+    /// position it is at, or `None` where no frame could be captured. `None` when the viewer is closed or
+    /// shows no video played by mpv.
+    pub fn viewer_screenshots_at(&self, timestamps: &[i64]) -> Option<Vec<Option<(gtk::gdk::Texture, Option<i64>)>>> {
+        if !self.viewer_is_open() {
+            return None;
+        }
+        self.imp().viewer.screenshots_at(timestamps)
+    }
+
     /// Saves the viewer's picture or video frame as a PNG in the screenshot folder, and says where it went.
     fn save_screenshot(&self) {
         use crate::services::screenshot;

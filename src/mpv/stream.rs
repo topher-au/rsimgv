@@ -838,6 +838,11 @@ impl MpvStream {
         self.imp().crop.get()
     }
 
+    /// The file this stream plays, as the local path it was loaded from.
+    pub fn path(&self) -> std::path::PathBuf {
+        self.imp().path.borrow().clone()
+    }
+
     /// The video's own size, once it has loaded.
     pub fn source_size(&self) -> Option<(i32, i32)> {
         self.imp().player.borrow().as_ref()?.source_size()
