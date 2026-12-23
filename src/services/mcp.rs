@@ -243,7 +243,7 @@ fn build_tools() -> Vec<ToolDef> {
         tool("get_status", "Get status",
              "Orient yourself in one call: the folder shown, the selected file, the tab, and whether the viewer is open with what it shows.",
              object_schema(json!({}), &[]), true, false, false, false),
-        tool("view_info", "Describe the viewed item",
+        tool("get_media_info", "Describe the viewed item",
              "Describe the picture or video in the viewer: directory, filename, dimensions (width and height), mime_type, whether it is a favourite, and its state: playing, position, duration, fps, speed, volume (percent), muted, repeat, slideshow, rotation, mirrored, zoom, fit. Fields that do not apply are null. Fails when the viewer is not open.",
              object_schema(json!({}), &[]), true, false, false, false),
 
@@ -424,7 +424,7 @@ fn build_tools() -> Vec<ToolDef> {
                  "direction": enum_prop_desc(&["next", "previous", "forward", "backward", "reset"], "For cycle_crop: forward, backward or reset. For timeline_step: next or previous."),
              }), &["command"]), false, false, false, false),
         tool("slideshow", "Slideshow",
-             "Start, stop or toggle the slideshow, or switch its shuffle order (toggle_shuffle). start and stop read the viewer's slideshow state (as view_info reports it) and do nothing when it already matches; toggle runs either way. The shuffle order has no readback, so it can only be toggled.",
+             "Start, stop or toggle the slideshow, or switch its shuffle order (toggle_shuffle). start and stop read the viewer's slideshow state (as get_media_info reports it) and do nothing when it already matches; toggle runs either way. The shuffle order has no readback, so it can only be toggled.",
              object_schema(json!({"command": enum_prop(&["start", "stop", "toggle", "toggle_shuffle"])}), &["command"]),
              false, false, false, false),
         tool("playlist_control", "Control the playlist",
@@ -727,7 +727,7 @@ impl Host {
 /// The media fields a screenshot answer holds metadata for when none are named: the file's containing
 /// folder and name, the frame size, and the playback position and duration (null for a picture).
 const DEFAULT_METADATA_FIELDS: [&str; 6] = ["directory", "filename", "width", "height", "position", "duration"];
-/// Every field view_info reports, the names the metadata argument accepts.
+/// Every field get_media_info reports, the names the metadata argument accepts.
 const METADATA_FIELDS: [&str; 20] = [
     "directory", "filename", "position", "duration", "width", "height", "fps", "speed", "mime_type",
     "favourite", "playing", "volume", "muted", "repeat", "slideshow", "rotation", "mirrored", "zoom",
@@ -736,11 +736,11 @@ const METADATA_FIELDS: [&str; 20] = [
 
 fn metadata_prop() -> Value {
     json!({"type": "array", "items": {"type": "string"},
-           "description": "Media metadata to include under metadata in the answer's text, by the names view_info reports them: directory (the file's containing folder), filename, width, height, position, duration, fps, speed, mime_type, favourite, playing, volume, muted, repeat, slideshow, rotation, mirrored, zoom, fit, scale. Default: directory, filename, width, height, position and duration. An empty list includes none. Fields that do not apply (position and duration for a picture, for example) are null."})
+           "description": "Media metadata to include under metadata in the answer's text, by the names get_media_info reports them: directory (the file's containing folder), filename, width, height, position, duration, fps, speed, mime_type, favourite, playing, volume, muted, repeat, slideshow, rotation, mirrored, zoom, fit, scale. Default: directory, filename, width, height, position and duration. An empty list includes none. Fields that do not apply (position and duration for a picture, for example) are null."})
 }
 
 /// The metadata fields `args` asks for: the default fields when `metadata` is absent or null, the list
-/// given (without repeats) when it is one, and an error for anything else or any name view_info has not.
+/// given (without repeats) when it is one, and an error for anything else or any name get_media_info has not.
 fn arg_metadata(args: &Value) -> ToolResult<Vec<String>> {
     match args.get("metadata") {
         None | Some(Value::Null) => Ok(DEFAULT_METADATA_FIELDS.iter().map(|name| name.to_string()).collect()),
@@ -763,7 +763,7 @@ fn arg_metadata(args: &Value) -> ToolResult<Vec<String>> {
     }
 }
 
-/// The metadata `names` ask for, as view_info reports the item shown. No names needs no call.
+/// The metadata `names` ask for, as get_media_info reports the item shown. No names needs no call.
 fn metadata_object(host: &Host, names: &[String]) -> Value {
     if names.is_empty() {
         return json!({});
@@ -974,7 +974,7 @@ fn handle_tool(name: &str, args: &Value, host: &Host) -> ToolResult<ToolOutput> 
                 "viewer": viewer,
             }))
         }
-        "view_info" => json_tool(host.call("view.info", json!({}))?),
+        "get_media_info" => json_tool(host.call("view.info", json!({}))?),
 
         "get_screenshot" => {
             let metadata = arg_metadata(args)?;
