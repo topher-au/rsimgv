@@ -57,6 +57,19 @@
 //!                   otherwise. format is png or jpeg; quality (1 to 100, 85 by default) applies to jpeg; max_size limits the longest side, never enlarging; crop is {"x", "y", "width", "height"}
 //!                   as fractions (0 to 1) of the full picture, made before max_size. width and height are those of
 //!                   the result and source_width and source_height those of the picture before cropping.
+//!   view.screenshot_full {"format"?, "quality"?, "max_size"?} -> as view.screenshot
+//!                   The picture or video frame whole, with none of the viewer's filters applied (no crop,
+//!                   scale, pan, turn or mirror, zoom or interpolation): for a picture the picture as the file
+//!                   has it, for a video the frame as decoded and turned upright. jpeg is the default format here.
+//!   view.screenshot_cropped {"bounds", "format"?, "quality"?, "max_size"?} -> as view.screenshot, plus "bounds"
+//!                   The whole picture cropped to bounds, {"top", "right", "bottom", "left"} (or the fields, or
+//!                   [top, right, bottom, left]) as edge positions in pixels of the whole picture, made before
+//!                   max_size. The answer's bounds are those kept.
+//!   view.set_crop_bounds {"top", "right", "bottom", "left"} or {"bounds": [top, right, bottom, left]}
+//!                                            -> {"bounds", "source_width", "source_height"}
+//!                   Crops the video shown to exactly those bounds, in pixels of the video turned upright, and
+//!                   keeps the crop with the file. Edges are rounded in to even pixels, as the crop filter needs.
+//!                   Fails when the viewer is closed or shows a picture.
 //!   view.info       {}                       -> {"directory", "filename", "position", "duration", "width", "height",
 //!                                                "fps", "speed", "mime_type", "favourite", "playing", "volume", "muted", "repeat",
 //!                                                "slideshow", "rotation", "mirrored", "zoom", "fit", "scale"}
@@ -146,7 +159,8 @@ use crate::storage::bookmarks;
 use crate::storage::favourites::{is_favourite, Favourites};
 use crate::storage::file_settings::FileSettings;
 use crate::storage::watch_history::WatchHistory;
-use crate::services::image_encode::{self, Options};
+use crate::mpv::CropRect;
+use crate::services::image_encode::{self, Format, Options, PixelBounds};
 use crate::services::ipc::{Call as IpcCall, Error};
 use crate::keybindings::actions::{
     all, find, renamed_from, target_info, value_info, Scope, DEFAULT_NOTIFICATION_SECONDS, NOTIFICATION_LEVELS,
@@ -281,17 +295,54 @@ pub fn handle(window: &Window, method: &str, params: &Value) -> Result<Value, Er
             let Some(texture) = window.viewer_screenshot() else {
                 return Err(Error::new("no_media", "the viewer is not showing a picture or a video frame"));
             };
-            let png = texture.save_to_png_bytes();
-            let picture = image_encode::transcode(&png, &options)?;
-            Ok(json!({
-                "format": picture.format.name(),
-                "mime_type": picture.format.mime_type(),
-                "width": picture.width,
-                "height": picture.height,
-                "source_width": texture.width(),
-                "source_height": texture.height(),
-                "data": glib::base64_encode(&picture.bytes).as_str(),
-            }))
+            screenshot_result(&texture, &options)
+        }
+        "view.screenshot_full" => {
+            let options = Options::from_params_with_default_format(params, Format::Jpeg)?;
+            let Some(texture) = window.viewer_screenshot_full() else {
+                return Err(Error::new("no_media", "the viewer is not showing a picture or a video frame"));
+            };
+            screenshot_result(&texture, &options)
+        }
+        "view.screenshot_cropped" => {
+            let bounds = bounds_param(params)?;
+            let options = Options::from_params_with_default_format(params, Format::Jpeg)?.with_pixel_bounds(bounds);
+            let Some(texture) = window.viewer_screenshot_full() else {
+                return Err(Error::new("no_media", "the viewer is not showing a picture or a video frame"));
+            };
+            let mut result = screenshot_result(&texture, &options)?;
+            result["bounds"] = bounds.json();
+            Ok(result)
+        }
+        "view.set_crop_bounds" => {
+            let bounds = bounds_param(params)?;
+            if window.viewer_item().is_none() {
+                return Err(Error::new("no_media", "the viewer is not open"));
+            }
+            let Some((width, height)) = window.viewer_source_size() else {
+                return Err(Error::new("no_video", "the viewer is not showing a video"));
+            };
+            let invalid = |message: String| Error::new("invalid_params", message);
+            if bounds.top < 0 || bounds.left < 0 || bounds.right > width || bounds.bottom > height || bounds.right - bounds.left < 2 || bounds.bottom - bounds.top < 2 {
+                return Err(invalid(format!(
+                    "the bounds must lie inside the {width} by {height} video, keeping at least two pixels each way"
+                )));
+            }
+            // The crop filter needs even offsets and sizes, so the edges are rounded in to even pixels.
+            let applied = PixelBounds {
+                top: bounds.top & !1,
+                right: bounds.right & !1,
+                bottom: bounds.bottom & !1,
+                left: bounds.left & !1,
+            };
+            if applied.right - applied.left < 2 || applied.bottom - applied.top < 2 {
+                return Err(invalid("the bounds are too small once rounded in to even pixels".to_owned()));
+            }
+            let rect = CropRect { width: applied.right - applied.left, height: applied.bottom - applied.top, left: applied.left, top: applied.top };
+            if !window.viewer_set_crop_bounds(rect) {
+                return Err(Error::new("no_video", "the viewer is not showing a video"));
+            }
+            Ok(json!({"bounds": applied.json(), "source_width": width, "source_height": height}))
         }
         "upscaled.path" => {
             let original = match optional_text(params, "path")? {
@@ -1670,6 +1721,61 @@ fn set_setting(settings: &Settings, key: &str, value: &Value) -> Result<Value, E
 
 fn no_setting(key: &str) -> Error {
     Error::new("no_such_setting", format!("no setting named {key}"))
+}
+
+/// A viewer screenshot encoded as `options` ask, with the size of the picture it was made from.
+fn screenshot_result(texture: &gtk::gdk::Texture, options: &Options) -> Result<Value, Error> {
+    let png = texture.save_to_png_bytes();
+    let picture = image_encode::transcode(&png, options)?;
+    Ok(json!({
+        "format": picture.format.name(),
+        "mime_type": picture.format.mime_type(),
+        "width": picture.width,
+        "height": picture.height,
+        "source_width": texture.width(),
+        "source_height": texture.height(),
+        "data": glib::base64_encode(&picture.bytes).as_str(),
+    }))
+}
+
+/// A whole number in `value`, or `None` for anything else. A number written with a fraction that is
+/// whole (3.0) counts.
+fn int_value(value: &Value) -> Option<i32> {
+    if value.is_boolean() {
+        return None;
+    }
+    if let Some(number) = value.as_i64() {
+        return i32::try_from(number).ok();
+    }
+    let number = value.as_f64()?;
+    (number.fract() == 0.0 && number >= f64::from(i32::MIN) && number <= f64::from(i32::MAX)).then_some(number as i32)
+}
+
+/// The crop bounds in `params`, as the edges of a rectangle in pixels: `bounds` as [top, right, bottom,
+/// left] or as {"top", "right", "bottom", "left"}, or those four fields at the top level.
+fn bounds_param(params: &Value) -> Result<PixelBounds, Error> {
+    let shape = || Error::new("invalid_params", "the bounds must be given as top, right, bottom and left in pixels, or as a bounds list [top, right, bottom, left]");
+    let from_object = |source: &Value| -> Result<PixelBounds, Error> {
+        let edge = |key: &str| {
+            source
+                .get(key)
+                .and_then(int_value)
+                .ok_or_else(|| Error::new("invalid_params", format!("the bounds need a whole number for {key}")))
+        };
+        Ok(PixelBounds { top: edge("top")?, right: edge("right")?, bottom: edge("bottom")?, left: edge("left")? })
+    };
+    match params.get("bounds").filter(|bounds| !bounds.is_null()) {
+        Some(Value::Array(items)) => {
+            if items.len() != 4 {
+                return Err(shape());
+            }
+            let edge = |index: usize| items[index].clone();
+            let whole = |index: usize| int_value(&edge(index)).ok_or_else(shape);
+            Ok(PixelBounds { top: whole(0)?, right: whole(1)?, bottom: whole(2)?, left: whole(3)? })
+        }
+        Some(source) => from_object(source),
+        None => from_object(params),
+    }
 }
 
 fn text_param<'a>(params: &'a Value, key: &str) -> Result<&'a str, Error> {

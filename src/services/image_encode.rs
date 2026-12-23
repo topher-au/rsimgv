@@ -6,6 +6,8 @@
 //!   max_size   the longest side in pixels, from 1 to 8192; a picture already smaller is not enlarged
 //!   crop       {"x", "y", "width", "height"}, each a fraction from 0 to 1 of the picture's full size, measured from
 //!              its top left; the crop is made before the picture is shrunk
+//!   pixel_bounds  A `PixelBounds` set by the caller, not a parameter: the picture is cropped to those edge
+//!              positions in pixels, before the fraction crop and the shrink
 
 use gtk::gdk_pixbuf::{Colorspace, InterpType, Pixbuf};
 use gtk::{gio, glib};
@@ -47,12 +49,42 @@ pub struct Crop {
     height: f64,
 }
 
+/// The part of a picture to keep, by the positions of its four edges in pixels from the top left: `top`
+/// and `bottom` are measured down the picture, `left` and `right` across it, so the part kept runs from
+/// (`left`, `top`) to (`right`, `bottom`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PixelBounds {
+    pub top: i32,
+    pub right: i32,
+    pub bottom: i32,
+    pub left: i32,
+}
+
+impl PixelBounds {
+    /// The bounds in pixels of a `width` by `height` picture, lying inside it.
+    fn pixels(&self, width: i32, height: i32) -> Result<(i32, i32, i32, i32), Error> {
+        if self.top < 0 || self.left < 0 || self.right <= self.left || self.bottom <= self.top || self.right > width || self.bottom > height {
+            return Err(invalid(format!(
+                "the bounds (top {}, right {}, bottom {}, left {}) must lie inside the {width} by {height} picture",
+                self.top, self.right, self.bottom, self.left
+            )));
+        }
+        Ok((self.left, self.top, self.right - self.left, self.bottom - self.top))
+    }
+
+    /// The bounds as JSON: {"top", "right", "bottom", "left"}.
+    pub fn json(&self) -> Value {
+        serde_json::json!({"top": self.top, "right": self.right, "bottom": self.bottom, "left": self.left})
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct Options {
     pub format: Format,
     pub quality: u8,
     pub max_size: Option<i32>,
     pub crop: Option<Crop>,
+    pub pixel_bounds: Option<PixelBounds>,
 }
 
 /// A finished picture.
@@ -68,9 +100,15 @@ fn invalid(message: impl Into<String>) -> Error {
 }
 
 impl Options {
+    /// The options `params` ask for, with png when no format is given.
     pub fn from_params(params: &Value) -> Result<Self, Error> {
+        Self::from_params_with_default_format(params, Format::Png)
+    }
+
+    /// The options `params` ask for, with `default_format` when no format is given.
+    pub fn from_params_with_default_format(params: &Value, default_format: Format) -> Result<Self, Error> {
         let format = match params.get("format").filter(|value| !value.is_null()) {
-            None => Format::Png,
+            None => default_format,
             Some(value) => match value.as_str() {
                 Some("png") => Format::Png,
                 Some("jpeg" | "jpg") => Format::Jpeg,
@@ -98,7 +136,14 @@ impl Options {
             None => None,
             Some(value) => Some(Crop::from_value(value)?),
         };
-        Ok(Self { format, quality, max_size, crop })
+        Ok(Self { format, quality, max_size, crop, pixel_bounds: None })
+    }
+
+    /// These options with the part of the picture to keep set to `bounds`, in place of any fraction crop.
+    pub fn with_pixel_bounds(mut self, bounds: PixelBounds) -> Self {
+        self.pixel_bounds = Some(bounds);
+        self.crop = None;
+        self
     }
 }
 
@@ -143,6 +188,13 @@ pub fn transcode(png: &[u8], options: &Options) -> Result<Encoded, Error> {
     let mut pixbuf = decode(png)?;
     let mut changed = false;
 
+    if let Some(bounds) = options.pixel_bounds {
+        let (x, y, width, height) = bounds.pixels(pixbuf.width(), pixbuf.height())?;
+        if (width, height) != (pixbuf.width(), pixbuf.height()) {
+            pixbuf = pixbuf.new_subpixbuf(x, y, width, height);
+            changed = true;
+        }
+    }
     if let Some(crop) = options.crop {
         let (x, y, width, height) = crop.pixels(pixbuf.width(), pixbuf.height());
         if (width, height) != (pixbuf.width(), pixbuf.height()) {
