@@ -124,6 +124,9 @@ print(call("view.info"))</code></pre>
 <dl>
   <dt><code>view.info</code></dt><dd>Describes the item the viewer shows: <code>directory</code>, <code>filename</code>, <code>mime_type</code>, <code>width</code> and <code>height</code> in pixels, and for videos <code>position</code> and <code>duration</code> in seconds, <code>fps</code> and <code>speed</code>. The playback values are null for a picture, and duration, fps and speed are null when a video does not report them yet.</dd>
   <dt><code>view.screenshot</code></dt><dd>Returns the picture or video frame the viewer shows, at its own size, as base64-encoded PNG in <code>data</code>, with its <code>format</code>, <code>width</code> and <code>height</code>.</dd>
+  <dt><code>view.screenshot_full</code> <code>{"format"?, "quality"?, "max_size"?}</code></dt><dd>Returns the picture or video frame whole, with none of the viewer's filters applied (no crop, scale, pan, turn, zoom or interpolation): for a video, the frame as decoded and turned upright. As <code>view.screenshot</code>, but jpeg by default.</dd>
+  <dt><code>view.screenshot_cropped</code> <code>{"bounds", "format"?, "quality"?, "max_size"?}</code></dt><dd>Returns the whole picture cropped to <code>bounds</code>, <code>[top, right, bottom, left]</code> as edge positions in pixels of the whole picture, made before <code>max_size</code>. The answer also gives the <code>bounds</code> kept.</dd>
+  <dt><code>view.set_crop_bounds</code> <code>{"top", "right", "bottom", "left"}</code></dt><dd>Crops the video shown to exactly those bounds, in pixels of the whole frame, and keeps the crop with the file. Edges are rounded in to even pixels. Fails when the viewer shows a picture.</dd>
 </dl>
 <pre><code>import base64
 shot = call("view.screenshot")

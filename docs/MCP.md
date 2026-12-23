@@ -54,17 +54,17 @@ the same port, and the second to start would fail to listen.
 
 ## Tools
 
-58 tools by default (59 with `call_method`), each with MCP annotations (`readOnlyHint`,
+62 tools by default (63 with `call_method`), each with MCP annotations (`readOnlyHint`,
 `destructiveHint`, ...); the catalogue below lists them with their arguments, and what is deliberately
 left out. Two positioning tools are worth knowing apart: `seek` goes to an **absolute** position in seconds from the start of the video (94 is 1:34), while `seek_relative` moves by seconds from wherever playback is now; `video_playback`'s `seek` and `seek_relative` commands do the same.
 
-- **Look:** `get_status` (start here), `view_info`, `view_screenshot` and `get_thumbnails` (images; `format`
-  png or jpeg, `quality`, `max_size`, and for screenshots a fractional `crop` and `info` to include `view_info`'s result), `get_file_info`, `get_file_state`, `list_favourites`, `get_favourites`, `get_playlist`, `get_marked_files`, `get_history` and `list_history` (what rsimgv keeps of how files were watched: rating, views, watched time, plays, and a video's heat). `view_info` reports
+- **Look:** `get_status` (start here), `view_info`, `view_screenshot` (png by default, with a fractional `crop` and `info` to include `view_info`'s result), `get_screenshot` (the viewer as shown, jpeg by default), `get_screenshot_full` (the whole frame with none of the viewer's filters applied) and `get_screenshot_cropped` (the whole frame cropped to `[top, right, bottom, left]` pixel bounds), and `get_thumbnails` (images; `format`
+  png or jpeg, `quality`, `max_size`), `get_file_info`, `get_file_state`, `list_favourites`, `get_favourites`, `get_playlist`, `get_marked_files`, `get_history` and `list_history` (what rsimgv keeps of how files were watched: rating, views, watched time, plays, and a video's heat). `view_info` reports
   state too: playing, volume, mute, repeat, slideshow, rotation, zoom, fit and whether the item is a favourite.
 - **Browse:** `list_files` (paged, filterable), `search_files` (the search bar's query language), `open_folder`, `navigate`, `step_folder`, `select_file`,
   `open_item`, `close_viewer`, tabs, bookmarks and favourites (`set_favourite`). The browse view's marks are
   `select_all`, `select_none` and `select_range` (by position, replacing or adding), read with `get_marked_files`.
-- **Viewer:** `viewer_navigate`, `image_view`, `transform_view`, `video_playback` (play, pause, seek, chapters, speed), `seek` (absolute position from the start), `seek_relative` (move from the current position), `video_view` (aspect, crop, timed settings), `slideshow` (start, stop, toggle), `rate_item` (1 to 5 stars for a file by path, or for the viewed item; 0 or unset clears it),
+- **Viewer:** `viewer_navigate`, `image_view`, `transform_view`, `video_playback` (play, pause, seek, chapters, speed), `seek` (absolute position from the start), `seek_relative` (move from the current position), `video_view` (aspect, crop, timed settings), `set_crop_bounds` (a video's exact crop, in whole-frame pixels), `slideshow` (start, stop, toggle), `rate_item` (1 to 5 stars for a file by path, or for the viewed item; 0 or unset clears it),
   `playlist_control`, `playlist_toggle_item`, and the playlist by paths and position: `add_to_playlist`, `remove_from_playlist`, `remove_from_playlist_by_position`, `clear_playlist`, `save_playlist`, `load_playlist`.
   `toggle_sidebar` shows, hides or toggles the sidebar, the viewer's thumbnail bar, the playlist panel and the sidebar's folder tree.
 - **Messages:** `show_message` (optionally persistent, with a close button or not), `update_message` and
@@ -82,9 +82,9 @@ What the built-in MCP server exposes and what it leaves out, and why.
 
 ## Implementation status
 
-Everything below is implemented in `src/services/mcp.rs` (58 tools by default, 59 with `call_method`,
-20 of them read-only), on top of the host methods in `src/services/remote.rs`. Changes from the
-Python plugin it replaced: `seek` (absolute position, over the `view.seek_to` host method) sits beside `seek_relative` (a move from the current position), and `video_playback`'s `seek`/`seek_relative` commands mirror them, descriptions saying so; `image_view`'s `steps`
+Everything below is implemented in `src/services/mcp.rs` (62 tools by default, 63 with `call_method`,
+23 of them read-only), on top of the host methods in `src/services/remote.rs`. Changes from the
+Python plugin it replaced: `seek` (absolute position, over the `view.seek_to` host method) sits beside `seek_relative` (a move from the current position), and `video_playback`'s `seek`/`seek_relative` commands mirror them, descriptions saying so; `get_screenshot`, `get_screenshot_full` and `get_screenshot_cropped` capture the viewer as shown, whole, and whole cropped to pixel bounds respectively (jpeg by default), over the `view.screenshot`, `view.screenshot_full` and `view.screenshot_cropped` host methods, and `set_crop_bounds` sets a video's exact crop over `view.set_crop_bounds`; `image_view`'s `steps`
 repeats only the zoom and pan commands it always described; and the settings tools hide `remote.*`
 as well as `plugins.*`, because the server's own settings (token included) live there now. Differences from the first draft of this list:
 
@@ -172,6 +172,9 @@ R = read-only, W = changes state, D = destructive.
 | `get_status` | none | `{folder, selected_file, selected_index, viewer_open, tab:{id,index}, sidebar, item?:{filename, mime_type, width, height, position, duration, fps, speed}}` | One call that orients the model. Replaces `window_info`, `selected_file`, most `view_info` use. Built from `window.info`, `files.selected`, `tabs.current`, `view.info`. | R |
 | `view_info` | none | the `view.info` object | Detail on the viewed item. Kept for when `get_status` is more than needed. | R |
 | `view_screenshot` | `format?: png\|jpeg` (default png), `quality?: 1-100` (default 85), `max_size?: int` (longest side, never enlarges), `crop?: {x,y,width,height}` (fractions 0-1 of the full picture, applied before `max_size`), `info?: bool` | image block + `{format,width,height,source_width,source_height,info?}` text, where `info` is the `view_info` result when `info` is true | See what the viewer shows, or zoom on a region. **Implemented** (host does the work). | R |
+| `get_screenshot` | `format?: png\|jpeg` (default jpeg), `quality?: 1-100` (default 85), `max_size?: int` (longest side, never enlarges) | image block + `{format,width,height,source_width,source_height}` text | The picture or video frame as the viewer shows it, with its crop, scale, pan and other filters applied. The jpeg-default form of `view_screenshot` without its crop and info options. **Implemented.** | R |
+| `get_screenshot_full` | `format?: png\|jpeg` (default jpeg), `quality?: 1-100` (default 85), `max_size?: int` (longest side, never enlarges) | image block + `{format,width,height,source_width,source_height}` text | The picture or video frame whole, with none of the viewer's filters applied: for a video, the frame as decoded and turned upright, so `source_width`/`source_height` are the pixels crop bounds are measured in. **Implemented.** | R |
+| `get_screenshot_cropped` | `bounds: [top, right, bottom, left]` (pixel edge positions in the whole picture), `format?: png\|jpeg` (default jpeg), `quality?: 1-100` (default 85), `max_size?: int` (longest side, never enlarges; applied after the crop) | image block + `{format,width,height,source_width,source_height,bounds}` text | The whole frame (as `get_screenshot_full` captures it) cropped to `bounds`. **Implemented.** | R |
 | `get_thumbnails` | `paths: string[]` (max 12), `max_size?: int` (default 256, max 2048), `format?`, `quality?` | text `{images:[{path,size,width,height,format}], missing:[path]}` followed by one image block per found file, in that order | Let a model look at a folder without opening each file. Size is the largest cached thumbnail not above `max_size`. **Implemented.** | R |
 | `get_file_info` (was `file_metadata`) | `paths: string[]` (max 50) | `{files:[{path,name,is_dir,size,modified,mime_type,media,media_pending,favourite}]}` | Size, type, dimensions, codec. `media_pending` means "ask again shortly". | R |
 | `get_file_state` | `path` | `{path, hash, values}` | Saved per-file state such as the resume position. | R |
@@ -228,6 +231,7 @@ and validates `value` against the action's range before calling `actions.run`.
 | `video_playback` | `command: play\|pause\|play_pause\|seek\|seek_relative\|frame_step\|chapter\|set_speed\|adjust_speed\|repeat\|mute\|volume`, `value?: number`, `target?: video\|application`, `direction?: next\|previous` | `{ran}`, `{playing, changed}` or `{position}` | `seek` is **absolute**: value is the position in seconds from the start (94 is 1:34, 0 is the start), returning `{position}`; `seek_relative` moves by value seconds from the current position (negative back, clamped to the video). `frame_step` is likewise relative, in frames. A multiple for `set_speed`, a percent change for `adjust_speed` and `volume`. `play`/`pause` read `playing` first; `chapter` needs `direction`. | W |
 | `seek` | `seconds` | `{position}` | Go to an **absolute** position in the video, in seconds from its start: 94 is 1:34, 150 is 2:30, 0 is the start, wherever playback is now (clamped to the end). Position is where playback lands. | W |
 | `seek_relative` | `seconds` | `{ran}` | Move **relative** to the current position by that many seconds (30 forwards, -10 back; clamped to the video): from 1:04, 30 lands at 1:34. For a position from the start, use `seek`. | W |
+| `set_crop_bounds` | `top`, `right`, `bottom`, `left` (ints, pixel edge positions in the whole frame; `bounds: [top, right, bottom, left]` also accepted) | `{bounds:{top,right,bottom,left}, source_width, source_height}` (the bounds kept) | Set a video's exact crop, held and kept with the file. Edges are rounded in to even pixels. Fails for a picture. **Implemented.** | W |
 | `video_view` | `command: zoom_in\|zoom_out\|zoom_reset\|pan_*\|set_aspect\|cycle_aspect\|toggle_crop\|cycle_crop\|lock_crop\|toggle_backdrop\|toggle_svp\|timeline_set\|timeline_remove\|timeline_clear\|timeline_step\|set_thumbnail_frame`, `aspect?: auto\|4:3\|16:9\|...`, `direction?: forward\|backward\|reset\|next\|previous` | `{ran}` | Framing of a video, in the video context; `cycle_crop` steps the crop shape, `timeline_*` manage settings that apply from a position on. | W |
 | `slideshow` | `command: start\|stop\|toggle\|toggle_shuffle` | `{ran}` or `{slideshow, changed}` | `start`/`stop` read `view.info`'s slideshow state first; the shuffle order has no readback. | W |
 | `rate_item` | `path?`, `stars?: 0-5` (unset clears) | `{path?, stars, rating, history?}` or `{ran, filename, stars, rating}` | Rate a file by path, or the viewed item with no path, 1 to 5 stars; 0 or unset clears. | W |
@@ -323,7 +327,9 @@ These were missing from `src/services/remote.rs`; each is now there:
    only for files whose metadata rsimgv has already read; the rest are queued and counted in
    `metadata_pending`. It scans at most 20,000 items, on the window's thread.
 5. **Screenshot and thumbnail encoding**: `view.screenshot` and `thumbnails.get` take format, quality and
-   size, and `view.screenshot` takes a crop. WebP is deliberately not supported.
+   size, and `view.screenshot` takes a crop. WebP is deliberately not supported. `view.screenshot_full`
+   and `view.screenshot_cropped` (pixel bounds) capture the whole frame with none of the viewer's filters
+   applied, and `view.set_crop_bounds` sets a video's exact crop.
 6. **Action metadata**: `actions.list` reports each action's `value` (unit, range, default), `target`
    (choices) and `contexts`, and `actions.run` takes a `context`. `list_actions` shows them, `run_action`
    checks against them, and the zoom and pan wrappers name their context (image or video) instead of
