@@ -350,9 +350,10 @@ and it runs both ways with the same shape:
 
 - `params.media` is the locator above: sender fills in every identifier it knows, the receiver
   resolves by the precedence there (kind/id, then oshash, then absolute path).
-- `params.timestamp` is a position in seconds from the start of the media (a float, 0 or more),
-  or `null`/absent for "wherever it opens". A negative or non-numeric timestamp is
-  `invalid_params`.
+- `params.timestamp` is a position in seconds from the start of the media, or `null`/absent
+  for "wherever it opens". rsimgv sends it as an **integer** (its viewer's position, truncated
+  to whole seconds); receivers should accept any non-negative number. A negative or
+  non-numeric timestamp is `invalid_params`.
 - `params.playlist` is an optional queue to open the media with:
   `{items: [<media locator>, ...], current: <index>}`. `items` is the queue in order (1 to 1000
   locators, each validated as `params.media` is -- a malformed item is `invalid_params` for the
@@ -404,8 +405,8 @@ file is in the viewer (or selected while browsing). rsimgv fills the locator as 
   is Stash's choice;
 - a file on this computer carries its absolute `path`, `size`, and `oshash`, for Stash to match
   against its library (oshash first, narrowing by path/size, MD5 where hashes collide);
-- `timestamp` is the viewer's current position for a video, `null` for a picture, so Stash can
-  open the same moment the user is watching.
+- `timestamp` is the viewer's current position for a video as integer seconds, `null` for a
+  picture, so Stash can open the same moment the user is watching.
 - when the media is a playlist item, the whole playlist goes with it as `params.playlist` with
   `current` at that item; when at least two items are marked in the browse view, the marked
   items go as the queue instead (in tab order, `current` at the opened media where it is among

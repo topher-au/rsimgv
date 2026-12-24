@@ -1223,7 +1223,8 @@ class Plugin:
             return None
         if isinstance(position, bool) or not isinstance(position, (int, float)):
             return None
-        return float(position) if position >= 0 else None
+        # Whole seconds: Stash is sent an integer timestamp.
+        return int(position) if position >= 0 else None
     def current_media(self, context):
         """The media to send to Stash: what the viewer shows, else the item selected while browsing, else what
         view.info names, else what the viewer last showed (which the events keep)."""
