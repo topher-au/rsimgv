@@ -36,6 +36,9 @@
       <file alias="hicolor/scalable/actions/rsimgv-sort-size-ascending-symbolic.svg">icons/hicolor/scalable/actions/rsimgv-sort-size-ascending-symbolic.svg</file>
       <file alias="hicolor/scalable/actions/rsimgv-sort-size-descending-symbolic.svg">icons/hicolor/scalable/actions/rsimgv-sort-size-descending-symbolic.svg</file>
       <file alias="hicolor/scalable/actions/rsimgv-sort-type-ascending-symbolic.svg">icons/hicolor/scalable/actions/rsimgv-sort-type-ascending-symbolic.svg</file>
+      <file alias="hicolor/scalable/actions/rsimgv-edit-symbolic.svg">icons/hicolor/scalable/actions/rsimgv-edit-symbolic.svg</file>
+      <file alias="hicolor/scalable/actions/rsimgv-crop-symbolic.svg">icons/hicolor/scalable/actions/rsimgv-crop-symbolic.svg</file>
+      <file alias="hicolor/scalable/actions/rsimgv-resize-symbolic.svg">icons/hicolor/scalable/actions/rsimgv-resize-symbolic.svg</file>
       <file alias="hicolor/scalable/actions/rsimgv-sort-type-descending-symbolic.svg">icons/hicolor/scalable/actions/rsimgv-sort-type-descending-symbolic.svg</file>
     </gresource>
 </gresources>

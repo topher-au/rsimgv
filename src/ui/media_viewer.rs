@@ -16,12 +16,15 @@ use gtk::{gdk, gio, glib};
 
 use super::drag;
 use super::image_canvas::{Fit, ImageCanvas, OriginalFocus, Placement, Scaling};
+use super::image_edit;
+use crate::media::edit::{self, Raster};
 use crate::storage::favourites::{is_favourite, Favourites};
 use crate::storage::file_settings::FileSettings;
 use crate::storage::video_crops::VideoCrops;
 use crate::storage::watch_history::{format_duration, rating_text, WatchHistory};
 use crate::fs::thumbnail::Thumbnails;
 use crate::media::orientation::Orientation;
+use crate::media::resample::ResizeFilter;
 use crate::fs::metadata::MediaInfo;
 use crate::fs::thumbnail::Pixels;
 use super::media_controls::{scaled_time, MediaControls};
@@ -359,6 +362,28 @@ struct CropEdit {
     zoom: crate::media::zoom::Zoom,
 }
 
+/// The picture being edited: its pixels, and whether they differ from the file.
+struct EditState {
+    raster: Raster,
+    dirty: bool,
+}
+
+/// How the picture looked before edit mode was entered, to put back if the edit is cancelled.
+struct EditOriginal {
+    texture: gdk::Texture,
+    orientation: Orientation,
+    placement: Placement,
+}
+
+/// A field of the crop toolbar.
+#[derive(Clone, Copy)]
+enum CropField {
+    X,
+    Y,
+    Width,
+    Height,
+}
+
 /// The settings changes that save how `orientation` turns and mirrors what is shown.
 fn orientation_settings(orientation: Orientation) -> Vec<(&'static str, Option<serde_yaml_ng::Value>)> {
     vec![
@@ -513,6 +538,44 @@ mod imp {
         #[template_child]
         pub pin_button: TemplateChild<gtk::ToggleButton>,
         #[template_child]
+        pub fullscreen_button: TemplateChild<gtk::Button>,
+        #[template_child]
+        pub edit_button: TemplateChild<gtk::Button>,
+        #[template_child]
+        pub edit_box: TemplateChild<gtk::Box>,
+        #[template_child]
+        pub edit_rotate_ccw_button: TemplateChild<gtk::Button>,
+        #[template_child]
+        pub edit_rotate_cw_button: TemplateChild<gtk::Button>,
+        #[template_child]
+        pub edit_flip_h_button: TemplateChild<gtk::Button>,
+        #[template_child]
+        pub edit_flip_v_button: TemplateChild<gtk::Button>,
+        #[template_child]
+        pub edit_crop_button: TemplateChild<gtk::Button>,
+        #[template_child]
+        pub edit_resize_button: TemplateChild<gtk::Button>,
+        #[template_child]
+        pub edit_cancel_button: TemplateChild<gtk::Button>,
+        #[template_child]
+        pub edit_save_button: TemplateChild<gtk::Button>,
+        #[template_child]
+        pub crop_toolbar: TemplateChild<gtk::Box>,
+        #[template_child]
+        pub crop_x: TemplateChild<gtk::SpinButton>,
+        #[template_child]
+        pub crop_y: TemplateChild<gtk::SpinButton>,
+        #[template_child]
+        pub crop_w: TemplateChild<gtk::SpinButton>,
+        #[template_child]
+        pub crop_h: TemplateChild<gtk::SpinButton>,
+        #[template_child]
+        pub crop_aspect: TemplateChild<gtk::DropDown>,
+        #[template_child]
+        pub crop_cancel_button: TemplateChild<gtk::Button>,
+        #[template_child]
+        pub crop_apply_button: TemplateChild<gtk::Button>,
+        #[template_child]
         pub zoom_box: TemplateChild<gtk::Box>,
         #[template_child]
         pub zoom_label: TemplateChild<gtk::Label>,
@@ -595,6 +658,26 @@ mod imp {
         /// The settings kept for the item shown: a picture's zoom and pan, a video's position and speed. They are
         /// saved when it is left.
         pub(super) file_settings: RefCell<Option<FileSettings>>,
+        /// The picture's blurred background setting, kept while edit mode hides it.
+        pub(super) blurred_background: Cell<bool>,
+        /// Whether the picture viewer is in edit mode.
+        pub(super) edit_mode: Cell<bool>,
+        /// The picture being edited, while edit mode is on.
+        pub(super) edit_state: RefCell<Option<EditState>>,
+        /// How the picture looked before edit mode, for cancelling.
+        pub(super) edit_original: RefCell<Option<EditOriginal>>,
+        /// Counts edit sessions and operations, so an answer for an older one is dropped.
+        pub(super) edit_generation: Cell<u64>,
+        /// Whether an edit operation or save is running.
+        pub(super) edit_busy: Cell<bool>,
+        /// Set while the viewer changes edit widgets itself, so their signals are not mistaken for the user's.
+        pub(super) edit_syncing: Cell<bool>,
+        /// Set while the crop toolbar updates its fields, so their signals are not taken for edits.
+        pub(super) edit_crop_syncing: Cell<bool>,
+        /// Whether the playlist sidebar was open when edit mode began.
+        pub(super) edit_playlist_was_shown: Cell<bool>,
+        /// Where the thumbnail bar was and whether it was shown when edit mode began.
+        pub(super) edit_bar_state: Cell<Option<(gtk::PositionType, bool, bool, bool)>>,
         /// The draggable crop editor, while one is up.
         pub(super) crop_editor: RefCell<Option<CropEditor>>,
         /// What the framing was before the crop editor changed it, to put it back.
@@ -979,6 +1062,154 @@ mod imp {
                 move |_, index| {
                     if let Some(viewer) = weak.upgrade() {
                         viewer.load(index);
+                    }
+                }
+            });
+            // Image edit mode: the crop toolbar, its fields, and the header's editing buttons.
+            self.crop_aspect.set_model(Some(&gtk::StringList::new(edit::ASPECT_LABELS)));
+            self.crop_aspect.set_selected(0);
+            let crop_spins = [
+                ((*self.crop_x).clone(), CropField::X),
+                ((*self.crop_y).clone(), CropField::Y),
+                ((*self.crop_w).clone(), CropField::Width),
+                ((*self.crop_h).clone(), CropField::Height),
+            ];
+            for (spin, field) in crop_spins {
+                spin.connect_value_changed({
+                    let weak = weak.clone();
+                    move |_| {
+                        if let Some(viewer) = weak.upgrade() {
+                            viewer.crop_field_changed(field);
+                        }
+                    }
+                });
+            }
+            self.crop_aspect.connect_selected_notify({
+                let weak = weak.clone();
+                move |_| {
+                    if let Some(viewer) = weak.upgrade() {
+                        viewer.crop_aspect_changed();
+                    }
+                }
+            });
+            self.canvas.connect_crop_changed({
+                let weak = weak.clone();
+                move |_| {
+                    if let Some(viewer) = weak.upgrade() {
+                        viewer.sync_crop_fields();
+                    }
+                }
+            });
+            self.crop_apply_button.connect_clicked({
+                let weak = weak.clone();
+                move |_| {
+                    if let Some(viewer) = weak.upgrade() {
+                        viewer.apply_edit_crop();
+                    }
+                }
+            });
+            self.crop_cancel_button.connect_clicked({
+                let weak = weak.clone();
+                move |_| {
+                    if let Some(viewer) = weak.upgrade() {
+                        viewer.cancel_edit_crop();
+                    }
+                }
+            });
+            let crop_keys = gtk::EventControllerKey::new();
+            crop_keys.set_propagation_phase(gtk::PropagationPhase::Capture);
+            crop_keys.connect_key_pressed({
+                let weak = weak.clone();
+                move |_, key, _, _| match key {
+                    gdk::Key::Escape => {
+                        if let Some(viewer) = weak.upgrade() {
+                            viewer.cancel_edit_crop();
+                        }
+                        glib::Propagation::Stop
+                    }
+                    gdk::Key::Return | gdk::Key::KP_Enter => {
+                        if let Some(viewer) = weak.upgrade() {
+                            viewer.apply_edit_crop();
+                        }
+                        glib::Propagation::Stop
+                    }
+                    _ => glib::Propagation::Proceed,
+                }
+            });
+            self.crop_toolbar.add_controller(crop_keys);
+            self.edit_button.connect_clicked({
+                let weak = weak.clone();
+                move |_| {
+                    if let Some(viewer) = weak.upgrade() {
+                        viewer.begin_image_edit();
+                    }
+                }
+            });
+            self.edit_rotate_ccw_button.connect_clicked({
+                let weak = weak.clone();
+                move |_| {
+                    if let Some(viewer) = weak.upgrade() {
+                        viewer.edit_rotate(false);
+                    }
+                }
+            });
+            self.edit_rotate_cw_button.connect_clicked({
+                let weak = weak.clone();
+                move |_| {
+                    if let Some(viewer) = weak.upgrade() {
+                        viewer.edit_rotate(true);
+                    }
+                }
+            });
+            self.edit_flip_h_button.connect_clicked({
+                let weak = weak.clone();
+                move |_| {
+                    if let Some(viewer) = weak.upgrade() {
+                        viewer.edit_flip(true);
+                    }
+                }
+            });
+            self.edit_flip_v_button.connect_clicked({
+                let weak = weak.clone();
+                move |_| {
+                    if let Some(viewer) = weak.upgrade() {
+                        viewer.edit_flip(false);
+                    }
+                }
+            });
+            self.edit_crop_button.connect_clicked({
+                let weak = weak.clone();
+                move |_| {
+                    if let Some(viewer) = weak.upgrade() {
+                        if viewer.imp().canvas.is_cropping() {
+                            viewer.cancel_edit_crop();
+                        } else {
+                            viewer.start_edit_crop();
+                        }
+                    }
+                }
+            });
+            self.edit_resize_button.connect_clicked({
+                let weak = weak.clone();
+                move |_| {
+                    if let Some(viewer) = weak.upgrade() {
+                        viewer.open_resize_dialog();
+                    }
+                }
+            });
+            self.edit_cancel_button.connect_clicked({
+                let weak = weak.clone();
+                move |_| {
+                    if let Some(viewer) = weak.upgrade() {
+                        viewer.cancel_image_edit();
+                    }
+                }
+            });
+            self.edit_save_button.connect_clicked({
+                let weak = weak.clone();
+                move |_| {
+                    if let Some(viewer) = weak.upgrade() {
+                        viewer.save_image_edit();
                     }
                 }
             });
@@ -1758,7 +1989,7 @@ impl MediaViewer {
             ZoomIndicator::Off => false,
             ZoomIndicator::Auto => imp.canvas.is_zoomed(),
         };
-        imp.zoom_box.set_visible(shown && imp.media.borrow().is_none());
+        imp.zoom_box.set_visible(shown && imp.media.borrow().is_none() && !imp.edit_mode.get());
     }
 
     /// Hides the pointer over the viewer once it has been still for a while, when `on`. Otherwise it is always shown.
@@ -1799,7 +2030,7 @@ impl MediaViewer {
     fn place_header(&self) {
         let imp = self.imp();
         let header = &*imp.header;
-        let floating = imp.fullscreen.get() && !imp.pinned.get();
+        let floating = imp.fullscreen.get() && !imp.pinned.get() && !imp.edit_mode.get();
         let overlay = imp.overlay.upcast_ref::<gtk::Widget>();
         let in_overlay = header.parent().as_ref() == Some(overlay);
         if let Some(source) = imp.header_hide.take() {
@@ -1958,12 +2189,478 @@ impl MediaViewer {
     /// and a video gets a filter.
     pub fn reorient(&self, change: impl FnOnce(Orientation) -> Orientation) {
         let imp = self.imp();
+        if imp.edit_mode.get() {
+            return;
+        }
         let stream = imp.media.borrow().as_ref().and_then(|media| media.downcast_ref::<crate::mpv::MpvStream>().cloned());
         match stream {
             Some(stream) => stream.set_orientation(change(stream.orientation())),
             None if imp.media.borrow().is_none() => imp.canvas.set_orientation(change(imp.canvas.orientation())),
             None => {}
         }
+    }
+
+    /// Whether the image viewer is in edit mode.
+    pub fn is_editing_image(&self) -> bool {
+        self.imp().edit_mode.get()
+    }
+
+    /// Whether a crop selection is being shown in edit mode.
+    pub fn is_cropping_image(&self) -> bool {
+        self.imp().edit_mode.get() && self.imp().canvas.is_cropping()
+    }
+
+    /// Whether the picture shown can be edited in place: a local picture in a format the editor writes.
+    fn can_edit_image(&self) -> bool {
+        let imp = self.imp();
+        imp.media.borrow().is_none()
+            && imp.canvas.texture().is_some()
+            && self
+                .shown_path()
+                .and_then(|path| path.as_local_path().and_then(|path| edit::save_format(path).map(|_| ())))
+                .is_some()
+    }
+
+    /// Enters edit mode for the picture shown, decoding it from its file. Only pictures can be edited.
+    pub fn begin_image_edit(&self) {
+        let imp = self.imp();
+        if imp.edit_mode.get() || imp.edit_busy.get() {
+            return;
+        }
+        if imp.media.borrow().is_some() {
+            self.announce("Only pictures can be edited", true);
+            return;
+        }
+        let Some(path) = self.shown_path() else { return };
+        let Some(local) = path.as_local_path().map(std::path::Path::to_path_buf) else {
+            self.announce("Only local pictures can be edited", true);
+            return;
+        };
+        if edit::save_format(&local).is_none() {
+            self.announce("This picture's format cannot be edited in place", true);
+            return;
+        }
+        let Some(original_texture) = imp.canvas.texture() else { return };
+        let orientation = imp.canvas.orientation();
+        let placement = imp.canvas.full_placement();
+        let generation = imp.edit_generation.get() + 1;
+        imp.edit_generation.set(generation);
+        imp.edit_busy.set(true);
+        imp.edit_button.set_sensitive(false);
+        imp.edit_box.set_visible(false);
+        let weak = self.downgrade();
+        let expected_path = path.clone();
+        glib::spawn_future_local(async move {
+            let decoded = gio::spawn_blocking(move || Raster::from_file(&local).map(|raster| raster.oriented(orientation))).await;
+            let decoded = match decoded {
+                Ok(result) => result,
+                Err(_) => Err("the picture could not be decoded".to_owned()),
+            };
+            let Some(viewer) = weak.upgrade() else { return };
+            let imp = viewer.imp();
+            imp.edit_busy.set(false);
+            imp.edit_button.set_sensitive(true);
+            if imp.edit_generation.get() != generation || viewer.shown_path().as_ref() != Some(&expected_path) || imp.media.borrow().is_some() {
+                viewer.update_edit_controls();
+                return;
+            }
+            match decoded {
+                Ok(raster) => viewer.enter_edit_mode(raster, original_texture, orientation, placement),
+                Err(err) => {
+                    viewer.update_edit_controls();
+                    viewer.announce(&format!("Could not open the picture for editing: {err}"), true);
+                }
+            }
+        });
+    }
+
+    fn enter_edit_mode(&self, raster: Raster, original_texture: gdk::Texture, orientation: Orientation, placement: Placement) {
+        let imp = self.imp();
+        imp.edit_mode.set(true);
+        imp.edit_syncing.set(true);
+        let split = &imp.playlist_split;
+        imp.edit_playlist_was_shown.set(split.show_sidebar());
+        if split.show_sidebar() {
+            split.set_show_sidebar(false);
+        }
+        let bar_state = (
+            imp.bar_side.get().unwrap_or(gtk::PositionType::Bottom),
+            imp.bar_shown.get(),
+            imp.bar_overlay.get(),
+            imp.bar_pinned.get(),
+        );
+        imp.edit_bar_state.set(Some(bar_state));
+        self.set_thumbnail_bar(bar_state.0, false, bar_state.2, bar_state.3);
+        imp.canvas.set_underlay(false);
+        imp.canvas.set_compare(None);
+        imp.comparing.set(false);
+        imp.canvas.set_texture(Some(raster.texture()));
+        imp.canvas.set_orientation(Orientation::default());
+        imp.canvas.set_fit(Fit::Window);
+        imp.edit_state.replace(Some(EditState { raster, dirty: false }));
+        imp.edit_original.replace(Some(EditOriginal { texture: original_texture, orientation, placement }));
+        imp.crop_toolbar.set_visible(false);
+        imp.edit_crop_syncing.set(true);
+        imp.crop_aspect.set_selected(0);
+        imp.edit_crop_syncing.set(false);
+        imp.edit_syncing.set(false);
+        self.place_header();
+        self.update_edit_controls();
+        self.update_zoom_indicator();
+    }
+
+    /// Leaves edit mode's temporary UI: brings back the sidebars, thumbnail bar and blurred background.
+    fn leave_edit_chrome(&self) {
+        let imp = self.imp();
+        if imp.canvas.is_cropping() {
+            imp.canvas.end_crop();
+        }
+        imp.crop_toolbar.set_visible(false);
+        imp.edit_mode.set(false);
+        imp.edit_busy.set(false);
+        imp.edit_generation.set(imp.edit_generation.get() + 1);
+        let playlist_shown = imp.edit_playlist_was_shown.replace(false);
+        imp.playlist_split.set_show_sidebar(playlist_shown);
+        if let Some((side, shown, overlay, pinned)) = imp.edit_bar_state.replace(None) {
+            self.set_thumbnail_bar(side, shown, overlay, pinned);
+        }
+        imp.canvas.set_underlay(imp.blurred_background.get());
+        self.place_header();
+        self.update_edit_controls();
+        self.update_zoom_indicator();
+    }
+
+    /// Leaves edit mode, throwing away the changes. Returns whether the viewer was editing.
+    pub fn cancel_image_edit(&self) -> bool {
+        self.cancel_image_edit_inner(true)
+    }
+
+    fn cancel_image_edit_inner(&self, announce: bool) -> bool {
+        let imp = self.imp();
+        if !imp.edit_mode.get() {
+            return false;
+        }
+        let dirty = imp.edit_state.borrow().as_ref().is_some_and(|state| state.dirty);
+        let original = imp.edit_original.borrow_mut().take();
+        imp.edit_state.take();
+        self.leave_edit_chrome();
+        if let Some(original) = original {
+            imp.canvas.set_texture(Some(original.texture));
+            imp.canvas.set_orientation(original.orientation);
+            imp.canvas.restore(original.placement);
+            imp.canvas.set_underlay(imp.blurred_background.get());
+        }
+        if dirty && announce {
+            self.announce("Image changes discarded", false);
+        }
+        true
+    }
+
+    /// Brings the header's edit controls, and their sensitivity, in line with edit mode and the canvas.
+    fn update_edit_controls(&self) {
+        let imp = self.imp();
+        let editing = imp.edit_mode.get();
+        let cropping = imp.canvas.is_cropping();
+        let busy = imp.edit_busy.get();
+        imp.edit_box.set_visible(editing);
+        imp.edit_button.set_visible(!editing && self.can_edit_image());
+        imp.edit_button.set_sensitive(!busy);
+        imp.pin_button.set_visible(!editing);
+        imp.fullscreen_button.set_visible(!editing);
+        let enabled = !busy && !cropping;
+        for button in [
+            &imp.edit_rotate_ccw_button,
+            &imp.edit_rotate_cw_button,
+            &imp.edit_flip_h_button,
+            &imp.edit_flip_v_button,
+            &imp.edit_resize_button,
+        ] {
+            button.set_sensitive(enabled);
+        }
+        imp.edit_crop_button.set_sensitive(!busy);
+        imp.edit_cancel_button.set_sensitive(!busy);
+        imp.edit_save_button.set_sensitive(
+            !busy && !cropping && imp.edit_state.borrow().as_ref().is_some_and(|state| state.dirty),
+        );
+        imp.crop_toolbar.set_sensitive(!busy);
+        imp.crop_apply_button.set_sensitive(!busy);
+        imp.crop_cancel_button.set_sensitive(!busy);
+        if editing {
+            imp.edit_crop_button.set_tooltip_text(Some(if cropping { "Cancel crop selection" } else { "Crop picture" }));
+        }
+    }
+
+    /// Runs `operation` on the picture being edited on a worker thread, then shows the result on the canvas.
+    fn run_edit_operation<F>(&self, operation: F)
+    where
+        F: FnOnce(Raster) -> Result<Raster, String> + Send + 'static,
+    {
+        let imp = self.imp();
+        if !imp.edit_mode.get() || imp.edit_busy.get() || imp.canvas.is_cropping() {
+            return;
+        }
+        let Some(raster) = imp.edit_state.borrow().as_ref().map(|state| state.raster.clone()) else { return };
+        imp.edit_busy.set(true);
+        self.update_edit_controls();
+        let generation = imp.edit_generation.get();
+        let weak = self.downgrade();
+        glib::spawn_future_local(async move {
+            let result = gio::spawn_blocking(move || operation(raster))
+                .await
+                .unwrap_or_else(|_| Err("the edit did not finish".to_owned()));
+            let Some(viewer) = weak.upgrade() else { return };
+            let imp = viewer.imp();
+            if imp.edit_generation.get() != generation || !imp.edit_mode.get() {
+                return;
+            }
+            imp.edit_busy.set(false);
+            match result {
+                Ok(raster) => viewer.finish_edit_operation(raster),
+                Err(err) => {
+                    viewer.announce(&format!("Could not edit the picture: {err}"), true);
+                    viewer.update_edit_controls();
+                }
+            }
+        });
+    }
+
+    fn finish_edit_operation(&self, raster: Raster) {
+        let imp = self.imp();
+        if let Some(state) = imp.edit_state.borrow_mut().as_mut() {
+            state.raster = raster.clone();
+            state.dirty = true;
+        }
+        imp.canvas.set_texture(Some(raster.texture()));
+        imp.canvas.set_orientation(Orientation::default());
+        imp.canvas.set_fit(Fit::Window);
+        imp.canvas.set_underlay(false);
+        self.update_edit_controls();
+        self.update_zoom_indicator();
+    }
+
+    /// Turns the picture being edited a quarter turn.
+    pub fn edit_rotate(&self, clockwise: bool) {
+        self.edit_rotate_by(if clockwise { 1 } else { -1 });
+    }
+
+    /// Turns the picture being edited by a number of quarter turns clockwise, or counter-clockwise for a negative number.
+    pub fn edit_rotate_by(&self, quarters: i32) {
+        if !self.imp().edit_mode.get() || self.imp().canvas.is_cropping() {
+            return;
+        }
+        let steps = quarters.rem_euclid(4);
+        if steps == 0 {
+            return;
+        }
+        self.run_edit_operation(move |raster| {
+            Ok(match steps {
+                1 => raster.rotate_clockwise(),
+                2 => raster.oriented(Orientation::default().rotated_clockwise().rotated_clockwise()),
+                3 => raster.rotate_counter_clockwise(),
+                _ => raster,
+            })
+        });
+    }
+
+    /// Mirrors the picture being edited, left to right or top to bottom.
+    pub fn edit_flip(&self, horizontal: bool) {
+        if !self.imp().edit_mode.get() || self.imp().canvas.is_cropping() {
+            return;
+        }
+        self.run_edit_operation(move |raster| Ok(if horizontal { raster.flip_horizontal() } else { raster.flip_vertical() }));
+    }
+
+    /// Starts selecting the crop of the picture being edited, showing the crop toolbar.
+    pub fn start_edit_crop(&self) {
+        let imp = self.imp();
+        if !imp.edit_mode.get() || imp.edit_busy.get() || imp.canvas.is_cropping() {
+            return;
+        }
+        if imp.canvas.begin_crop().is_none() {
+            return;
+        }
+        imp.edit_crop_syncing.set(true);
+        imp.crop_aspect.set_selected(0);
+        imp.edit_crop_syncing.set(false);
+        imp.crop_toolbar.set_visible(true);
+        self.sync_crop_fields();
+        self.update_edit_controls();
+    }
+
+    /// Stops selecting the crop without cropping, hiding the crop toolbar.
+    pub fn cancel_edit_crop(&self) -> bool {
+        if !self.imp().canvas.is_cropping() {
+            return false;
+        }
+        self.cancel_edit_crop_ui();
+        true
+    }
+
+    fn cancel_edit_crop_ui(&self) {
+        let imp = self.imp();
+        imp.canvas.end_crop();
+        imp.crop_toolbar.set_visible(false);
+        imp.edit_crop_syncing.set(true);
+        imp.crop_aspect.set_selected(0);
+        imp.edit_crop_syncing.set(false);
+        self.update_edit_controls();
+    }
+
+    /// Crops the picture being edited to the selection, if it is not already the whole picture.
+    pub fn apply_edit_crop(&self) {
+        let imp = self.imp();
+        if !imp.edit_mode.get() || imp.edit_busy.get() {
+            return;
+        }
+        let Some(crop) = imp.canvas.crop_box() else { return };
+        let Some(source) = imp.edit_state.borrow().as_ref().map(|state| (state.raster.width, state.raster.height)) else { return };
+        let crop = crop.clamped(source);
+        self.cancel_edit_crop_ui();
+        if crop.is_full(source) {
+            self.update_edit_controls();
+            return;
+        }
+        self.run_edit_operation(move |raster| Ok(raster.crop(crop)));
+    }
+
+    /// Updates the crop toolbar's fields from the canvas selection.
+    fn sync_crop_fields(&self) {
+        let imp = self.imp();
+        if imp.edit_crop_syncing.get() {
+            return;
+        }
+        let Some(crop) = imp.canvas.crop_box() else { return };
+        let Some((source_width, source_height)) = imp.edit_state.borrow().as_ref().map(|state| (state.raster.width, state.raster.height)) else {
+            return;
+        };
+        imp.edit_crop_syncing.set(true);
+        imp.crop_x.set_range(0.0, f64::from((source_width - 1).max(0)));
+        imp.crop_y.set_range(0.0, f64::from((source_height - 1).max(0)));
+        imp.crop_w.set_range(1.0, f64::from(source_width.max(1)));
+        imp.crop_h.set_range(1.0, f64::from(source_height.max(1)));
+        imp.crop_x.set_value(f64::from(crop.x));
+        imp.crop_y.set_value(f64::from(crop.y));
+        imp.crop_w.set_value(f64::from(crop.width));
+        imp.crop_h.set_value(f64::from(crop.height));
+        imp.edit_crop_syncing.set(false);
+        imp.crop_apply_button.set_sensitive(!crop.is_full((source_width, source_height)));
+    }
+
+    fn crop_field_changed(&self, field: CropField) {
+        let imp = self.imp();
+        if imp.edit_crop_syncing.get() {
+            return;
+        }
+        let Some(crop) = imp.canvas.crop_box() else { return };
+        let Some((source_width, source_height)) = imp.edit_state.borrow().as_ref().map(|state| (state.raster.width, state.raster.height)) else {
+            return;
+        };
+        let source = (source_width, source_height);
+        let value = match field {
+            CropField::X => imp.crop_x.value(),
+            CropField::Y => imp.crop_y.value(),
+            CropField::Width => imp.crop_w.value(),
+            CropField::Height => imp.crop_h.value(),
+        };
+        let value = value.round() as i32;
+        let ratio = imp.canvas.crop_aspect();
+        let updated = match field {
+            CropField::X => crop.with_x(value, source),
+            CropField::Y => crop.with_y(value, source),
+            CropField::Width => crop.with_width(value, ratio, source),
+            CropField::Height => crop.with_height(value, ratio, source),
+        };
+        imp.canvas.set_crop_box(updated);
+        self.sync_crop_fields();
+    }
+
+    fn crop_aspect_changed(&self) {
+        let imp = self.imp();
+        if imp.edit_crop_syncing.get() {
+            return;
+        }
+        let Some((source_width, source_height)) = imp.edit_state.borrow().as_ref().map(|state| (state.raster.width, state.raster.height)) else {
+            return;
+        };
+        let index = imp.crop_aspect.selected() as usize;
+        let ratio = edit::aspect_ratio(index, (source_width, source_height));
+        imp.canvas.set_crop_aspect(ratio);
+        self.sync_crop_fields();
+    }
+
+    /// Opens the resize dialog for the picture being edited.
+    pub fn open_resize_dialog(&self) {
+        let imp = self.imp();
+        if !imp.edit_mode.get() || imp.edit_busy.get() || imp.canvas.is_cropping() {
+            return;
+        }
+        let Some(source) = imp.edit_state.borrow().as_ref().map(|state| (state.raster.width, state.raster.height)) else { return };
+        let weak = self.downgrade();
+        image_edit::present_resize_dialog(self, source, move |width, height, filter: ResizeFilter| {
+            if let Some(viewer) = weak.upgrade() {
+                viewer.edit_resize(width, height, filter);
+            }
+        });
+    }
+
+    fn edit_resize(&self, width: i32, height: i32, filter: ResizeFilter) {
+        self.run_edit_operation(move |raster| raster.resize(width, height, filter));
+    }
+
+    /// Saves the edited picture over its file and leaves edit mode.
+    pub fn save_image_edit(&self) {
+        let imp = self.imp();
+        if !imp.edit_mode.get() || imp.edit_busy.get() || imp.canvas.is_cropping() {
+            return;
+        }
+        let Some((raster, dirty)) = imp.edit_state.borrow().as_ref().map(|state| (state.raster.clone(), state.dirty)) else { return };
+        if !dirty {
+            return;
+        }
+        let Some(path) = self.shown_path() else { return };
+        let Some(local) = path.as_local_path().map(std::path::Path::to_path_buf) else {
+            self.announce("Only local pictures can be saved", true);
+            return;
+        };
+        if edit::save_format(&local).is_none() {
+            self.announce("This picture's format cannot be saved", true);
+            return;
+        }
+        imp.edit_busy.set(true);
+        self.update_edit_controls();
+        let generation = imp.edit_generation.get();
+        let weak = self.downgrade();
+        glib::spawn_future_local(async move {
+            let result = gio::spawn_blocking(move || raster.save(&local))
+                .await
+                .unwrap_or_else(|_| Err("the picture could not be saved".to_owned()));
+            let Some(viewer) = weak.upgrade() else { return };
+            let imp = viewer.imp();
+            if imp.edit_generation.get() != generation || !imp.edit_mode.get() {
+                return;
+            }
+            imp.edit_busy.set(false);
+            match result {
+                Ok(()) => {
+                    let raster = imp.edit_state.borrow().as_ref().map(|state| state.raster.clone());
+                    imp.edit_state.take();
+                    imp.edit_original.take();
+                    viewer.leave_edit_chrome();
+                    if let Some(raster) = raster {
+                        imp.canvas.set_texture(Some(raster.texture()));
+                        imp.canvas.set_orientation(Orientation::default());
+                        imp.canvas.set_fit(Fit::Window);
+                    }
+                    imp.prefetched.borrow_mut().clear();
+                    viewer.reload();
+                    viewer.announce("Saved changes to the picture", false);
+                }
+                Err(err) => {
+                    viewer.announce(&format!("Could not save the picture: {err}"), true);
+                    viewer.update_edit_controls();
+                }
+            }
+        });
     }
 
     /// Zooms the picture shown in, or out.
@@ -2172,7 +2869,9 @@ impl MediaViewer {
 
     /// Shows a blurred, dimmed copy of the picture behind it, or not.
     pub fn set_blurred_background(&self, on: bool) {
-        self.imp().canvas.set_underlay(on);
+        let imp = self.imp();
+        imp.blurred_background.set(on);
+        imp.canvas.set_underlay(on && !imp.edit_mode.get());
     }
 
     /// Pans the picture shown by `dx` and `dy` pixels.
@@ -2189,6 +2888,9 @@ impl MediaViewer {
     /// loaded for `resume`.
     pub fn suspend(&self) {
         let imp = self.imp();
+        if imp.edit_mode.get() {
+            self.cancel_image_edit_inner(false);
+        }
         imp.suspended.set(true);
         self.cancel_slideshow();
         let media = imp.media.borrow().clone();
@@ -4029,6 +4731,7 @@ impl MediaViewer {
         imp.file_settings.replace(settings);
         imp.controls_revealer.set_visible(video);
         self.sync_overlay_tick();
+        self.update_edit_controls();
         self.update_zoom_indicator();
         self.emit_by_name::<()>("item-changed", &[&path.to_stored()]);
     }
@@ -4079,6 +4782,7 @@ impl MediaViewer {
         if imp.comparing.get() && upscaled {
             self.show_comparison();
         }
+        self.update_edit_controls();
         self.update_zoom_indicator();
         self.begin_watch_session();
         self.arm_slideshow();
@@ -4138,6 +4842,11 @@ impl MediaViewer {
 
     /// Clears the shown item: a video is paused and released, and the picture is emptied.
     fn release(&self) {
+        // Leaving the item ends any edit on it (discarded, its original picture put back so its view settings
+        // are saved as they were) before the item is cleared.
+        if self.imp().edit_mode.get() {
+            self.cancel_image_edit_inner(false);
+        }
         // Leaving the item ends any crop edit on it (cancelled, framing restored) before its stream
         // is stopped below, so an edit can never outlive the video it was started on.
         self.finish_crop_edit(None);
@@ -4217,6 +4926,7 @@ impl MediaViewer {
         imp.picture.set_paintable(None::<&gdk::Paintable>);
         imp.backdrop.set_texture(None);
         imp.canvas.set_texture(None);
+        self.update_edit_controls();
     }
 
     /// Plays the video shown again from where it was left, so it is made with the current mpv config. Does nothing
@@ -4248,7 +4958,7 @@ impl MediaViewer {
     fn reveal_header(&self, pointer: Option<(f64, f64)>) {
         let imp = self.imp();
         let header = &*imp.header;
-        if !imp.fullscreen.get() || imp.pinned.get() {
+        if !imp.fullscreen.get() || imp.pinned.get() || imp.edit_mode.get() {
             header.set_reveal_child(true);
             return;
         }

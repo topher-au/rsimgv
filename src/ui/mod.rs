@@ -10,6 +10,7 @@ mod thumbnail_paint;
 mod video_preview;
 mod thumbnail_bar;
 mod image_canvas;
+mod image_edit;
 mod item_grid;
 mod keybinding_list;
 mod key_handler;
