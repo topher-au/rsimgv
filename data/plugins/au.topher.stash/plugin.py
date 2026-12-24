@@ -1675,7 +1675,8 @@ class Plugin:
             if extra and extra not in candidates:
                 candidates.append(extra)
         state = {"attempts": 0, "navigated": False, "toggled": False, "activated": False,
-                 "seek_tries": 0, "play_tries": 0, "playlist_set": False, "played": False,
+                 "seek_tries": 0, "play_tries": 0, "seek_issued": False, "seek_seen": 0,
+                 "last_position": None, "playlist_set": False, "played": False,
                  "finished": False}
 
         def done(result):
@@ -1722,7 +1723,12 @@ class Plugin:
             done(result(True, applied=applied, playing=playing))
 
         def seek_stage(info):
-            """Seeks to the timestamp, or decides there is nothing to seek to."""
+            """Seeks to the timestamp and verifies the seek landed. Reaching the timestamp only counts once
+            this command has sought there itself -- a position the player resumed from (ahead of the
+            timestamp for a re-watched file) is not the timestamp, however far past it sits -- and only
+            when the position is near it on two checks in a row: a player still loading can drop an early
+            seek or apply the saved position over it after it first reports the target, which shows up as
+            the position jumping away, and then the seek is issued again."""
             if timestamp is None:
                 finish_opened(info)
                 return
@@ -1732,22 +1738,39 @@ class Plugin:
                 return
             duration = info.get("duration")
             if duration is None:
-                # The player has not loaded the video yet: an early seek is dropped.
-                if state["seek_tries"] >= 60:
+                # The player has not loaded the video yet: an early seek is dropped. Wait out the whole
+                # attempt budget (a streamed file can take a while to prepare), not a shorter cap.
+                if state["attempts"] >= 300:
                     finish_opened(info)
-                    return
-                state["seek_tries"] += 1
-                schedule()
+                else:
+                    schedule()
                 return
-            reached = min(timestamp, float(duration))
             position = info.get("position")
-            if position is not None and float(position) >= reached - 0.5:
-                finish_opened(info, applied=True)
+            if position is None:
+                if state["attempts"] >= 300:
+                    finish_opened(info)
+                else:
+                    schedule()
                 return
+            position = float(position)
+            reached = min(timestamp, float(duration))
+            jumped = (state["seek_issued"] and state["last_position"] is not None
+                      and abs(position - state["last_position"]) > 2.0)
+            state["last_position"] = position
+            near = reached - 0.5 <= position <= reached + 2.0
+            if state["seek_issued"] and not jumped and (near or (state["seek_seen"] and position > reached)):
+                state["seek_seen"] += 1
+                if state["seek_seen"] >= 2:
+                    finish_opened(info, applied=True)
+                else:
+                    schedule()
+                return
+            state["seek_seen"] = 0
             if state["seek_tries"] >= 30:
                 finish_opened(info)
                 return
             state["seek_tries"] += 1
+            state["seek_issued"] = True
             try:
                 rsimgv.host.call("view.seek_to", {"seconds": timestamp})
             except Exception:
