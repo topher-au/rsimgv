@@ -1122,6 +1122,10 @@ class Plugin:
             self.sync.export_all()
         elif action == "open-in-stash":
             self.open_in_stash(context)
+        elif action == "refresh-in-stash":
+            self.refresh_in_stash(context)
+        elif action == "focus-stash":
+            self.focus_stash(context)
 
     def deactivate(self):
         if self.ws is not None:
@@ -1307,6 +1311,15 @@ class Plugin:
         if len(marked) >= 2:
             return queue_of(list(marked), None)
         return None
+    def pause_viewer(self):
+        """Pauses the viewer's video when it is playing -- the other side is taking the file from
+        here, so only one side should play it."""
+        try:
+            if rsimgv.host.call("view.info", {}).get("playing"):
+                rsimgv.host.call("actions.run", {"name": "video.play-pause"})
+        except Exception:
+            pass  # A viewer that will not answer has nothing to pause.
+
     def open_in_stash(self, context):
         """Tells every Stash connected over the websocket to open its page for the media in the viewer."""
         token = context.get("action_token") if isinstance(context, dict) else None
@@ -1339,20 +1352,85 @@ class Plugin:
             rsimgv.notify(message, level="warning")
             done({"error": message, "sent": 0, "media": media})
             return
+        self.pause_viewer()
         label = media.get("filename") or media.get("path") or media.get("uri") or "the media"
         rsimgv.notify(f"Stash: told Stash to open {label}")
         done({"sent": sent, "media": media, "timestamp": timestamp,
               "playlist": ({"count": len(playlist["items"]), "current": playlist.get("current")}
                            if playlist else None)})
 
+    def refresh_in_stash(self, context):
+        """Tells the Stash watching the websocket that the media file in the viewer needs refreshing: Stash
+        re-reads its title, thumbnail and file, so its page and player follow what changed on this side."""
+        token = context.get("action_token") if isinstance(context, dict) else None
+
+        def done(result):
+            try:
+                rsimgv.action_done(result, token=token)
+            except Exception:
+                pass
+
+        media = self.current_media(context or {})
+        if media:
+            media = self.fill_locator(media)
+        if not media or not (media.get("uri") or media.get("path")):
+            message = "Stash: no media is open to refresh"
+            rsimgv.notify(message, level="error")
+            done({"error": message})
+            return
+        if self.ws is None or self.ws.listener is None:
+            address = self.ws.address if self.ws is not None else "ws://127.0.0.1:9876/ws"
+            message = f"Stash websocket is not listening on {address}; see the Stash plugin's settings"
+            rsimgv.notify(message, level="warning")
+            done({"error": message, "media": media})
+            return
+        sent = self.ws.send_refresh_media(media)
+        if not sent:
+            message = f"Stash: no Stash server is connected to {self.ws.address}"
+            rsimgv.notify(message, level="warning")
+            done({"error": message, "sent": 0, "media": media})
+            return
+        label = media.get("filename") or media.get("path") or media.get("uri") or "the media"
+        rsimgv.notify(f"Stash: told Stash to refresh {label}")
+        done({"sent": sent, "media": media})
+
+    def focus_stash(self, context):
+        """Asks the Stash Focus extension in the browser to bring the window and tab that last received
+        open_media to the front. The command goes to one connected Stash tab, whose page hook passes it
+        to the extension; the extension remembers the target tab and window itself."""
+        token = context.get("action_token") if isinstance(context, dict) else None
+
+        def done(result):
+            try:
+                rsimgv.action_done(result, token=token)
+            except Exception:
+                pass
+
+        if self.ws is None or self.ws.listener is None:
+            address = self.ws.address if self.ws is not None else "ws://127.0.0.1:9876/ws"
+            message = f"Stash websocket is not listening on {address}; see the Stash plugin's settings"
+            rsimgv.notify(message, level="warning")
+            done({"error": message})
+            return
+        sent = self.ws.send_focus_tab()
+        if not sent:
+            message = f"Stash: no Stash server is connected to {self.ws.address}"
+            rsimgv.notify(message, level="warning")
+            done({"error": message, "sent": 0})
+            return
+        rsimgv.notify("Stash: asked the browser to focus the open_media tab")
+        done({"sent": sent})
+
     # ---- Commands from Stash over the websocket
 
     def handle_ws_command(self, command, params):
         """Runs a command Stash sent over the websocket, on a connection thread, and answers it. open_media
         is the only one: open the media it names in the viewer, at its timestamp when one is given."""
-        if command != "open_media":
-            raise stash_ws.CommandError("unsupported_command", f"no command named {command}")
-        return self.open_media_from_stash(params)
+        if command == "open_media":
+            return self.open_media_from_stash(params)
+        if command == "refresh_media":
+            return self.refresh_media_from_stash(params)
+        raise stash_ws.CommandError("unsupported_command", f"no command named {command}")
 
     def open_media_from_stash(self, params):
         """Opens the media params name -- by kind/id, else oshash, else absolute path -- in rsimgv's viewer,
@@ -1731,6 +1809,13 @@ class Plugin:
         def result(opened, applied=False, playing=None, reason=None):
             return {"opened": opened, "timestamp_applied": applied, "playing": playing,
                     "reason": reason or target.get("fail_reason") or "no-match"}
+
+        # Stash told rsimgv to open this file: take focus, so the file opens where the user is
+        # taken.
+        try:
+            rsimgv.host.call("actions.run", {"name": "win.present"})
+        except Exception:
+            pass
 
         def view_info():
             try:

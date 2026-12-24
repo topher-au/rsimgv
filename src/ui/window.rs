@@ -1519,6 +1519,7 @@ impl Window {
             "win.toggle-playlist" => self.toggle_playlist_panel(),
             "win.playlist-detach" => self.toggle_detached_playlist(),
             "win.toggle-viewer" => self.toggle_viewer(),
+            "win.present" => self.present(),
             "win.focus" => match target {
                 "previous" => self.cycle_focus(true),
                 "tree" => self.focus_pane(FocusPane::Tree),

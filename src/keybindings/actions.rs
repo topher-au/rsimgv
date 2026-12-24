@@ -723,6 +723,12 @@ pub const ACTIONS: &[ActionInfo] = &[
     .choosing(targets("Preference", "general/General/Startup/Start location", SETTINGS_PREFERENCES)),
     action("win.toggle-fullscreen", "Fullscreen", "view-fullscreen-symbolic", "Switch the window between fullscreen and windowed.")
         .keys(keys!["f11"]),
+    action(
+        "win.present",
+        "Bring Window Forward",
+        "window-restore-symbolic",
+        "Show the window and take focus, bringing it in front of the other windows. Stash and the Stash plugin use it when a file is handed over, so it opens where the user is taken.",
+    ),
     action("win.toggle-sidebar", "Toggle Sidebar", "sidebar-show-symbolic", "Show or hide the sidebar.").keys(keys!["f9"]),
     action("win.toggle-bookmarks", "Toggle Bookmarks", "user-bookmarks-symbolic", "Expand or collapse the bookmarks list in the sidebar."),
     action("win.toggle-filesystem", "Toggle Filesystem", "drive-harddisk-symbolic", "Expand or collapse the folder tree in the sidebar."),
