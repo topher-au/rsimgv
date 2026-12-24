@@ -343,15 +343,26 @@ and it runs both ways with the same shape:
                           "kind": "scene", "id": "12", "oshash": "0123abcd4567ef89",
                           "size": 1234567, "filename": "Some Title [s12].mp4",
                           "suggested_path": "/scenes/12" },
-              "timestamp": 94.5 } }
+              "timestamp": 94.5,
+              "playlist": { "items": [ { "...": "media locators, in queue order" } ],
+                            "current": 0 } } }
 ```
 
 - `params.media` is the locator above: sender fills in every identifier it knows, the receiver
   resolves by the precedence there (kind/id, then oshash, then absolute path).
 - `params.timestamp` is a position in seconds from the start of the media (a float, 0 or more),
   or `null`/absent for "wherever it opens". A negative or non-numeric timestamp is
-  `invalid_params`. `params` may grow further fields later; receivers ignore ones they do not
-  know. Today `timestamp` is the only defined playback parameter.
+  `invalid_params`.
+- `params.playlist` is an optional queue to open the media with:
+  `{items: [<media locator>, ...], current: <index>}`. `items` is the queue in order (1 to 1000
+  locators, each validated as `params.media` is -- a malformed item is `invalid_params` for the
+  whole command). `current` is an index into `items` and may be absent/`null`; the media being
+  opened is always the item that starts playing, at its place in the queue (see the reply's
+  `playlist.current`). The receiver resolves each item as it resolves `params.media`, drops
+  ones that resolve nowhere (counted as `skipped` in the reply), and puts the opened item into
+  the queue at `current`'s place if the list does not already hold it. `params` may grow
+  further fields later; receivers ignore ones they do not know. Today `timestamp` and
+  `playlist` are the defined parameters.
 - The command's `id` correlates the answer exactly as a request's does. rsimgv names its own
   command ids `cmd-1`, `cmd-2`, ...; a sender's ids are echoed verbatim either way. Opening can
   take a while -- a folder may still be listing (a large Stash category especially), and the
@@ -373,6 +384,8 @@ decline -- an unanswered command is invisible to the user:
 | `kind`, `id` | What was opened, when the receiver identified it as a scene/image. Echo the sender's when they named it; report the matched item's when they matched by oshash/path. |
 | `path`, `uri` | Where the receiver opened it from, when it knows: its local `path` and/or its own `uri` for the item. Either may be absent/`null`. |
 | `timestamp_applied` | Whether a requested `timestamp` was actually sought to. `false` when none was requested, the media is a picture, or the seek failed/was clamped away -- `opened` stays `true` regardless. A timestamp past the end is the receiver's player to clamp; report what happened. |
+| `playing` | Whether the opened media is playing when the receiver answers: `true`/`false` for a video (the receiver begins playing a video it opens, unpausing one that was paused), `null` for a picture. |
+| `playlist` | Present when a `playlist` was sent: `{count, current, skipped}` -- the queue as the receiver set it: how many items it holds, the index playing started from, and how many sent items resolved nowhere and were dropped. |
 | `reason` | Present when `opened` is `false`: `"no-match"` (no item answers to the locator), `"ambiguous"` (several do and narrowing by path/size did not settle it), or `"not-found"` (a kind/id was named that the receiver does not have -- a stale id). **Do not guess** between candidates; `opened: false` is a normal outcome, answered as a result, not an error. |
 
 An `error` response is for a command that could not be carried out at all or was malformed:
@@ -393,6 +406,11 @@ file is in the viewer (or selected while browsing). rsimgv fills the locator as 
   against its library (oshash first, narrowing by path/size, MD5 where hashes collide);
 - `timestamp` is the viewer's current position for a video, `null` for a picture, so Stash can
   open the same moment the user is watching.
+- when the media is a playlist item, the whole playlist goes with it as `params.playlist` with
+  `current` at that item; when at least two items are marked in the browse view, the marked
+  items go as the queue instead (in tab order, `current` at the opened media where it is among
+  them). A single item with neither sends no `playlist`. Stash should set its queue from it as
+  the inbound section below describes for rsimgv, and start playing from the opened item.
 
 These commands are broadcast: if two Stash instances are connected, both receive `open_media`.
 Only the Stash whose address the plugin names (compare `server.stash_url` from the hello) should
@@ -413,6 +431,12 @@ broadcast. rsimgv resolves the locator in the same precedence:
   by path (and `size`) and opens a match as above. Neither: `{opened: false, reason: "no-match"}`.
 - **`timestamp`:** after opening, rsimgv seeks the viewer to it and reports
   `timestamp_applied` honestly (a picture never applies).
+- **`playlist`:** rsimgv's playlist is **replaced** by the resolved queue (its previous
+  contents are gone), playing begins from the opened item at its place in the queue, and the
+  reply's `playlist` reports `{count, current, skipped}`. With no `playlist`, the playlist is
+  left as it is.
+- **playing:** opening a video in rsimgv begins playing it (unpausing it if it was paused);
+  the reply's `playing` says whether it is playing when rsimgv answers.
 
 This grants Stash nothing RPC does not: over `kind: "rpc"` it could already navigate, select,
 toggle the viewer and seek step by step. The command is the single-call form of that, and the
