@@ -25,6 +25,11 @@ there: the **Edit Tags** action offers every tag on the server. Its title is sho
 the server also has, where rsimgv is asked to show remote titles, and its other properties — code, details, date and
 so on — can be changed through the **Edit Properties** action. A scene's cover image is shown as its thumbnail where
 no frame was chosen for it locally, and a frame chosen locally is sent to the server as its cover.
+
+The plugin also listens for a WebSocket connection from Stash itself (``stash_ws.py``; WEBSOCKET.md in this
+directory describes the protocol for whoever implements the Stash side): Stash can monitor its connection to rsimgv,
+run host methods and MCP calls over it, and rsimgv tells it what the viewer shows and can send it commands -- the
+**Open in Stash** action sends ``open_media``, telling Stash to open its page for the file in the viewer.
 """
 
 import base64
@@ -44,10 +49,12 @@ from datetime import datetime
 import rsimgv
 import stash_details
 import stash_sync
+import stash_ws
 
 # rsimgv reloads only this file's module, so a changed helper is read again here.
 importlib.reload(stash_details)
 importlib.reload(stash_sync)
+importlib.reload(stash_ws)
 
 SCHEME_ROOT = "stash:///"
 # Items asked for at a time while listing.
@@ -1095,6 +1102,9 @@ class Plugin:
     def __init__(self):
         self.filesystem = None
         self.sync = None
+        self.ws = None
+        # What the viewer shows now, as describe_media builds it, or None when it shows nothing.
+        self.current = None
 
     def activate(self, host):
         config = read_config()
@@ -1102,12 +1112,22 @@ class Plugin:
         self.sync = stash_sync.StashSync(self.filesystem.server, config, scene_of)
         self.filesystem.sync = self.sync
         self.sync.start()
+        self.ws = stash_ws.StashWebSocketServer(config, self.filesystem.server.base)
+        self.ws.set_current(self.current)
+        if not self.ws.start() and self.ws.error:
+            rsimgv.notify(f"Stash websocket: {self.ws.error}", level="warning")
 
     def invoke_action(self, action, context):
         if action == "export-all" and self.sync is not None:
             self.sync.export_all()
+        elif action == "open-in-stash":
+            self.open_in_stash(context)
 
     def deactivate(self):
+        if self.ws is not None:
+            self.ws.stop()
+        self.ws = None
+        self.current = None
         if self.sync is not None:
             self.sync.stop()
         self.sync = None
@@ -1116,6 +1136,106 @@ class Plugin:
     def on_event(self, name, data):
         if self.sync is not None:
             self.sync.on_event(name, data)
+        if name in ("viewer.opened", "viewer.item_changed"):
+            self.current = self.describe_media(data.get("uri") or data.get("path"), data)
+        elif name == "viewer.closed":
+            self.current = None
+        if self.ws is not None:
+            self.ws.set_current(self.current)
+            self.ws.notify_event(name, data)
+
+    @staticmethod
+    def describe_media(where, data=None):
+        """What Stash needs to open its page for a file: its local path and its address, and -- for a file opened
+        from Stash -- which scene or image it is, with the path of that item's page in Stash's web interface as a
+        suggestion. ``None`` when there is no file to describe."""
+        if not where:
+            return None
+        data = data or {}
+        path = data.get("path")
+        if path is None and where.startswith("/"):
+            path = where
+        uri = data.get("uri") or where
+        named = scene_of(uri)
+        kind, number, suggested = None, None, None
+        if named is not None:
+            kind = "scene" if named[0] == "s" else "image"
+            number = str(named[1])
+            suggested = f"/scenes/{number}" if kind == "scene" else f"/images/{number}"
+        filename = ""
+        if path:
+            filename = os.path.basename(path)
+        if not filename and uri:
+            filename = urllib.parse.unquote(uri.rstrip("/").rsplit("/", 1)[-1])
+        return {
+            "path": path,
+            "uri": uri,
+            "kind": kind,
+            "id": number,
+            "filename": filename,
+            "suggested_path": suggested,
+        }
+
+    def current_media(self, context):
+        """The media to send to Stash: what the viewer shows, else the item selected while browsing, else what
+        view.info names, else what the viewer last showed (which the events keep)."""
+        viewer = context.get("viewer") if isinstance(context, dict) else None
+        if isinstance(viewer, dict) and (viewer.get("uri") or viewer.get("path")):
+            return self.describe_media(viewer.get("uri") or viewer.get("path"), viewer)
+        selected = context.get("selected") if isinstance(context, dict) else None
+        if selected:
+            folder, folder_uri = context.get("path"), context.get("uri")
+            data = {}
+            if folder:
+                data["path"] = os.path.join(folder, selected)
+            if folder_uri:
+                data["uri"] = folder_uri.rstrip("/") + "/" + urllib.parse.quote(selected)
+            return self.describe_media(data.get("uri") or data.get("path"), data)
+        try:
+            info = rsimgv.host.call("view.info")
+        except Exception:
+            info = {}
+        name = info.get("filename") if isinstance(info, dict) else None
+        directory = info.get("directory") if isinstance(info, dict) else None
+        if name and directory:
+            if str(directory).startswith("/"):
+                where = os.path.join(str(directory), name)
+                return self.describe_media(where, {"path": where})
+            where = str(directory).rstrip("/") + "/" + str(name)
+            return self.describe_media(where, {"uri": where})
+        return self.current
+
+    def open_in_stash(self, context):
+        """Tells every Stash connected over the websocket to open its page for the media in the viewer."""
+        token = context.get("action_token") if isinstance(context, dict) else None
+
+        def done(result):
+            try:
+                rsimgv.action_done(result, token=token)
+            except Exception:
+                pass
+
+        media = self.current_media(context or {})
+        if not media or not (media.get("uri") or media.get("path")):
+            message = "Stash: no media is open to send to Stash"
+            rsimgv.notify(message, level="error")
+            done({"error": message})
+            return
+        if self.ws is None or self.ws.listener is None:
+            address = self.ws.address if self.ws is not None else "ws://127.0.0.1:9876/ws"
+            message = f"Stash websocket is not listening on {address}; see the Stash plugin's settings"
+            rsimgv.notify(message, level="warning")
+            done({"error": message, "media": media})
+            return
+        sent = self.ws.send_open_media(media)
+        if not sent:
+            message = f"Stash: no Stash server is connected to {self.ws.address}"
+            rsimgv.notify(message, level="warning")
+            done({"error": message, "sent": 0, "media": media})
+            return
+        label = media.get("filename") or media.get("path") or media.get("uri") or "the media"
+        rsimgv.notify(f"Stash: told Stash to open {label}")
+        done({"sent": sent, "media": media})
 
     def create_filesystem(self, scheme):
         return self.filesystem
