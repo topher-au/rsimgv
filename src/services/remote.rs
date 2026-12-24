@@ -51,6 +51,10 @@
 //!                   The search stops after 20000 items and says so in truncated.
 //!   playlist.get    {}                       -> {"total", "current", "shuffled", "items": [{"path", "title", "played", "duration"}, ...]}
 //!                   The playlist in the order it plays in. current is the position of the item it is on, or null.
+//!   playlist.replace {"paths", "current"?}    -> {"total", "current", "changed"}
+//!                   Makes the playlist the paths given, in one change, with current (an index into paths)
+//!                   as the item it is on. Where it already holds those items, in that order, they are left
+//!                   as they are and only current is aligned. changed says whether the items changed.
 //!   view.screenshot {"format"?, "quality"?, "max_size"?, "crop"?}
 //!                                            -> {"format", "mime_type", "width", "height", "source_width", "source_height", "data"}
 //!                   The picture or video frame the viewer shows, as base64-encoded PNG at its own size unless asked
@@ -805,6 +809,19 @@ pub fn handle(window: &Window, method: &str, params: &Value) -> Result<Value, Er
             let paths: Vec<Location> = path_list_param(params)?.into_iter().map(location).collect();
             let removed = window.playlist_remove(&paths);
             Ok(json!({"removed": removed, "total": crate::playlist::with(|list| list.len())}))
+        }
+        "playlist.replace" => {
+            let paths: Vec<Location> = path_list_param(params)?.into_iter().map(location).collect();
+            let current = match params.get("current") {
+                None | Some(Value::Null) => None,
+                Some(value) => {
+                    let index = value.as_i64().ok_or_else(|| Error::new("invalid_params", "the parameter current must be a whole number"))?;
+                    let index = usize::try_from(index).map_err(|_| Error::new("invalid_params", "the parameter current must be 0 or more"))?;
+                    Some(index).filter(|index| *index < paths.len())
+                }
+            };
+            let (total, current, changed) = window.playlist_replace(paths, current);
+            Ok(json!({"total": total, "current": current, "changed": changed}))
         }
         "playlist.set_current" => {
             let index = params

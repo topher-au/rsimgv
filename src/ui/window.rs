@@ -2445,8 +2445,13 @@ impl Window {
             let items = playlist::with(|list| list.order().to_vec());
             if items.is_empty() {
                 self.close_viewer();
-            } else {
+            } else if imp.viewer.resident_path().is_some_and(|shown| items.contains(&shown)) {
+                // The item shown is still there: keep it loaded, at its new place.
                 imp.viewer.update_paths(items);
+            } else if let Some(index) = playlist::with(|list| list.resume_index()) {
+                // What was shown is gone from the playlist: show the item the playlist is on,
+                // not whatever happens to sit at the viewer's old place in the new list.
+                self.play_playlist_at(index);
             }
         }
     }
@@ -2454,16 +2459,28 @@ impl Window {
     /// Shows the playlist in the viewer, from the item it was left on. If it is showing already, it stays on its item.
     fn play_playlist(&self) {
         let imp = self.imp();
-        // When the viewer already shows the playlist's current item there is nothing to start. When it
-        // does not -- it shows the folder's items, or a playlist the list has since moved on from, as
-        // when the Stash plugin clears and re-adds one -- the playlist takes the viewer over again.
-        let showing_current = imp.playlist_playing.get()
-            && imp.viewer.shown_item().is_some_and(|shown| {
-                playlist::with(|list| {
-                    list.current().is_some_and(|index| list.order().get(index).is_some_and(|path| *path == shown.path))
-                })
-            });
+        // When the viewer already shows the playlist's current item there is nothing to load: it
+        // stays loaded and playing, and only the viewer's steps change hands -- from the folder's
+        // items to the playlist's (or the reverse link, when it was showing the folder). When it
+        // does not, the playlist takes the viewer over and its current item is loaded.
+        let showing_current = imp.viewer.resident_path().is_some_and(|shown| {
+            playlist::with(|list| list.current_path().is_some_and(|path| path == &shown))
+        });
         if showing_current {
+            if imp.playlist_playing.get() && imp.viewer_open.get() {
+                return;
+            }
+            let shown = imp.viewer.resident_path().expect("the viewer shows the playlist's current item");
+            imp.last_playback.set(PlaybackSource::Playlist);
+            imp.playlist_playing.set(true);
+            self.apply_folder_end();
+            imp.viewer.update_paths(playlist::with(|list| list.order().to_vec()));
+            if imp.viewer_open.get() {
+                self.playlist_item_shown(&shown);
+            } else {
+                self.show_viewer_page();
+                imp.viewer.resume();
+            }
             return;
         }
         match playlist::with(|list| list.resume_index()) {
@@ -4701,6 +4718,59 @@ impl Window {
             self.playlist_changed();
         }
         removed
+    }
+
+    /// Makes the playlist `targets` (the pictures and videos among them, each once, in order), in one
+    /// change, with the item at `current` in `targets` as the item to start from. Where the playlist
+    /// already is what `targets` gives, its items are left alone -- titles, lengths and played marks
+    /// kept, and the viewer undisturbed -- and only its current item is aligned. Returns the total, the
+    /// item it is on afterwards, and whether the items changed.
+    pub fn playlist_replace(&self, targets: Vec<Location>, current: Option<usize>) -> (usize, Option<usize>, bool) {
+        let wanted = current.and_then(|index| targets.get(index).cloned());
+        let mut files: Vec<Location> = Vec::new();
+        for file in media_among(&targets, self.show_hidden()) {
+            if !files.contains(&file) {
+                files.push(file);
+            }
+        }
+        let changed = playlist::with(|list| {
+            if list.order() == files.as_slice() {
+                if let Some(wanted) = &wanted {
+                    list.set_current_path(wanted);
+                }
+                return false;
+            }
+            // What an item that survives the replacement already knows follows it to its new place.
+            let kept: Vec<(Location, Option<String>, Option<f64>, bool)> = files
+                .iter()
+                .filter(|path| list.contains(path))
+                .map(|path| (path.clone(), list.custom_title(path), list.duration(path), list.is_played(path)))
+                .collect();
+            list.clear();
+            list.add(files.iter().cloned());
+            for (path, title, duration, played) in kept {
+                if let Some(title) = title {
+                    list.set_title(&path, &title);
+                }
+                if let Some(duration) = duration {
+                    list.set_duration(&path, duration);
+                }
+                if played {
+                    list.mark_played(&path);
+                }
+            }
+            if let Some(wanted) = &wanted {
+                list.set_current_path(wanted);
+            }
+            true
+        });
+        if changed {
+            self.playlist_changed();
+        } else {
+            self.playlist_position_changed();
+        }
+        let (total, current) = playlist::with(|list| (list.len(), list.current()));
+        (total, current, changed)
     }
 
     /// Reads the playlist file `path` and makes the playlist what it holds (`replace`), or adds it to the
