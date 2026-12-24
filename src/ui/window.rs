@@ -1552,6 +1552,8 @@ impl Window {
             "view.toggle-thumbnail-bar-overlay" => self.toggle_setting("viewer.thumbnail-bar.overlay"),
             "view.toggle-status-bar" => self.toggle_setting("viewer.status-bar.shown"),
             "view.save-screenshot" => self.save_screenshot(),
+            "view.copy-screenshot" => self.copy_screenshot(),
+            "view.open-screenshot" => self.open_screenshot_in_new_tab(),
             "view.toggle-slideshow" => viewer.toggle_auto_advance(),
             "view.toggle-slideshow-shuffle" => self.toggle_slideshow_shuffle(),
             "view.rotate" => {
@@ -4024,29 +4026,52 @@ impl Window {
         self.imp().viewer.screenshots_at(timestamps)
     }
 
-    /// Saves the viewer's picture or video frame as a PNG in the screenshot folder, and says where it went.
-    fn save_screenshot(&self) {
+    /// Writes the viewer's picture or video frame as a new PNG in the screenshot folder, with the name the
+    /// screenshot template makes, and returns the path it was written to.
+    fn write_screenshot(&self) -> Result<std::path::PathBuf, String> {
         use crate::services::screenshot;
         let (Some(texture), Some(item)) = (self.viewer_screenshot(), self.viewer_item()) else {
-            self.notify_error("There is no picture or video frame to save");
-            return;
+            return Err("There is no picture or video frame to save".to_owned());
         };
         let settings = crate::settings::app_settings();
         let name = item.path.file_name().map(|name| std::path::Path::new(&name).file_stem().unwrap_or(&name).to_string_lossy().into_owned()).unwrap_or_default();
-        let now = match glib::DateTime::now_local() {
-            Ok(now) => now,
-            Err(_) => {
-                self.notify_error("Cannot save the screenshot: the local time is unavailable");
-                return;
-            }
-        };
+        let now = glib::DateTime::now_local().map_err(|_| "Cannot save the screenshot: the local time is unavailable".to_owned())?;
         let stem = screenshot::file_stem(&settings.string("screenshot.filename"), &name, &now);
         let folder = screenshot::folder(&settings.string("screenshot.directory"));
         let path = screenshot::free_path(&folder, &stem);
-        let saved = std::fs::create_dir_all(&folder).and_then(|()| std::fs::write(&path, texture.save_to_png_bytes()));
-        match saved {
-            Ok(()) => self.notify(&format!("Saved screenshot {}", path.display())),
-            Err(err) => self.notify_error(&format!("Cannot save the screenshot to {}: {err}", path.display())),
+        std::fs::create_dir_all(&folder)
+            .and_then(|()| std::fs::write(&path, texture.save_to_png_bytes()))
+            .map_err(|err| format!("Cannot save the screenshot to {}: {err}", path.display()))?;
+        Ok(path)
+    }
+
+    /// Saves the viewer's picture or video frame as a PNG in the screenshot folder, and says where it went.
+    fn save_screenshot(&self) {
+        match self.write_screenshot() {
+            Ok(path) => self.notify(&format!("Saved screenshot {}", path.display())),
+            Err(err) => self.notify_error(&err),
+        }
+    }
+
+    /// Copies the viewer's picture or video frame to the clipboard as an image.
+    fn copy_screenshot(&self) {
+        let Some(texture) = self.viewer_screenshot() else {
+            self.notify_error("There is no picture or video frame to copy");
+            return;
+        };
+        self.clipboard().set_texture(&texture);
+        self.notify("Copied screenshot to the clipboard");
+    }
+
+    /// Saves the viewer's picture or video frame as a PNG in the screenshot folder and opens it in a new tab.
+    fn open_screenshot_in_new_tab(&self) {
+        match self.write_screenshot() {
+            Ok(path) => {
+                if !self.open_path(&Location::local(&path), Destination::NewTab { activate: true }, false) {
+                    self.notify_error(&format!("Cannot open the screenshot {}", path.display()));
+                }
+            }
+            Err(err) => self.notify_error(&err),
         }
     }
 
