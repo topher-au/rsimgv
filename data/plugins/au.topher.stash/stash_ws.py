@@ -377,6 +377,16 @@ class StashWebSocketServer:
             return 0
         return 1 if target.send({"type": "command", "id": ident, "command": command, "params": params}) else 0
 
+    def send_refresh_media(self, media):
+        """Tells Stash a media file needs refreshing -- Stash re-reads its title, thumbnail and file --
+        when something about it changed on this side. Returns whether a client was reached."""
+        return self.send_command("refresh_media", {"media": media})
+
+    def send_focus_tab(self):
+        """Asks the Stash Focus browser extension, through whichever Stash tab receives this, to bring
+        the window and tab that last received open_media to the front. Returns whether a client was reached."""
+        return self.send_command("focus_tab", {})
+
     def send_open_media(self, media, timestamp=None, playlist=None):
         """Tells Stash to open its page for media, the description the plugin built of the file in the viewer,
         at timestamp seconds into it when the viewer is showing a video part-way through. ``playlist`` is

@@ -1688,6 +1688,7 @@ impl Window {
             "image.edit-save-as" => viewer.save_image_edit_as(),
             "image.edit-cancel" => self.request_leave_image_edit(),
             "video.play-pause" => viewer.toggle_playback(),
+            "video.reload" => viewer.reload_video(),
             "video.seek" => viewer.seek((value * 1_000_000.0) as i64),
             "video.chapter" => viewer.seek_chapter(target == "next"),
             "video.frame-seek" => viewer.frame_seek(value.round() as i64),

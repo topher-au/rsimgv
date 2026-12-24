@@ -1385,6 +1385,49 @@ class Plugin:
             result["reason"] = outcome.get("reason") or target.get("fail_reason") or "no-match"
         return result
 
+    def refresh_media_from_stash(self, params):
+        """Reloads the file the viewer shows when params name it -- Stash changed something about it (a title,
+        a thumbnail, the file itself) and what the viewer holds should not stay stale. Runs on a websocket
+        connection thread: resolving locators may ask the Stash server, and reloading hops to the main
+        thread. The returned dict is the command answer's result."""
+        locator, _timestamp, _playlist = self._locator_from(params)
+        target, reason = self._resolve_locator(locator)
+        if target is None:
+            return {"refreshed": False, "reason": reason,
+                    "kind": locator.get("kind"), "id": locator.get("id")}
+
+        if not self._same_file(self.current, target):
+            return {"refreshed": False, "reason": "not-shown", "kind": target.get("kind"),
+                    "id": target.get("id"), "path": target.get("path")}
+
+        outcome = self.ws.run_on_main_async(self._reload_viewer, timeout=30)
+        outcome["kind"] = target.get("kind")
+        outcome["id"] = target.get("id")
+        outcome["path"] = target.get("path")
+        return outcome
+
+    @staticmethod
+    def _same_file(current, target):
+        """Whether the viewer's current media is the file a resolved target names: by absolute path, by
+        oshash, or by the same scene or image -- a file renamed or moved is still the file being shown."""
+        if current is None:
+            return False
+        if current.get("path") and current.get("path") == target.get("path"):
+            return True
+        if current.get("oshash") and current.get("oshash") == target.get("oshash"):
+            return True
+        return (current.get("kind") is not None
+                and current.get("kind") == target.get("kind")
+                and current.get("id") == target.get("id"))
+
+    def _reload_viewer(self, finish):
+        """Reloads the viewer's video on the main thread, finishing with the outcome."""
+        try:
+            rsimgv.host.call("actions.run", {"name": "video.reload"})
+            finish({"refreshed": True})
+        except Exception as exc:
+            finish({"refreshed": False, "reason": str(exc)})
+
     def _playlist_plan(self, locator, target, playlist):
         """The playlist a command asks for, resolved: the paths to queue, in order, and which of them is
         current (the opened item). Items are the command's locators resolved as the opened item was;

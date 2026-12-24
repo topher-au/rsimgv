@@ -108,7 +108,7 @@ Standard RFC 6455, with these expectations on Stash:
 | `hello_ack` | rsimgv -> Stash | Answers the client's `hello`. |
 | `ping` / `pong` | both | Application-level liveness, with an echoed `id`. |
 | `request` | Stash -> rsimgv | An RPC or MCP call Stash wants run. Answered by `response`. |
-| `command` | both | Something the sender wants the other side to do (`open_media` today). Answered by `response`. |
+| `command` | both | Something the sender wants the other side to do (`open_media` and `refresh_media` today). Answered by `response`. |
 | `response` | both | Correlates by `id` to a `request` or a `command`. |
 | `notification` | both | Fire-and-forget. rsimgv -> Stash carries viewer events; Stash -> rsimgv carries `visibility` (command routing), the rest is logged. |
 
@@ -336,8 +336,9 @@ the current item from `hello`, then follows the notifications. Stash may also se
 
 ## Commands: opening media in both directions
 
-Commands are how either side asks the other to act. `open_media` is the only command today,
-and it runs both ways with the same shape:
+Commands are how either side asks the other to act. `open_media` opens media in the receiver's
+viewer and `refresh_media` reloads a file the receiver shows after the sender changed something
+about it; both run both ways:
 
 ```json
 { "type": "command", "id": "cmd-3", "command": "open_media",
@@ -414,11 +415,12 @@ file is in the viewer (or selected while browsing). rsimgv fills the locator as 
   items go as the queue instead (in tab order, `current` at the opened media where it is among
   them). A single item with neither sends no `playlist`. Stash should set its queue from it as
   the inbound section below describes for rsimgv, and start playing from the opened item.
+- **taking over:** once a Stash is reached, rsimgv pauses its viewer, and Stash focuses its tab
+  as it opens the page -- the file plays on one side only, where the user is taken.
 
-These commands are broadcast: if two Stash instances are connected, both receive `open_media`.
-Only the Stash whose address the plugin names (compare `server.stash_url` from the hello) should
-act on it; the other should still answer, with `{opened: false, reason: "no-match"}` being the
-honest answer for an item it does not hold.
+These commands go to one Stash -- the one whose tab is on screen (the most recently seen visible
+one), else the most recently connected -- and that Stash answers; when it does not hold the
+item, `{opened: false, reason: "no-match"}` is the honest answer for it.
 
 ### `open_media` from Stash to rsimgv
 
@@ -438,14 +440,43 @@ broadcast. rsimgv resolves the locator in the same precedence:
   contents are gone), playing begins from the opened item at its place in the queue, and the
   reply's `playlist` reports `{count, current, skipped}`. With no `playlist`, the playlist is
   left as it is.
-- **playing:** opening a video in rsimgv begins playing it (unpausing it if it was paused);
-  the reply's `playing` says whether it is playing when rsimgv answers.
+- **playing and focus:** opening a video in rsimgv begins playing it (unpausing it if it was
+  paused); the reply's `playing` says whether it is playing when rsimgv answers. rsimgv also
+  presents its window as it opens, taking focus from Stash -- and Stash's player pauses as its
+  button sends the file, so it plays on one side only, where the user is taken.
 
 This grants Stash nothing RPC does not: over `kind: "rpc"` it could already navigate, select,
 toggle the viewer and seek step by step. The command is the single-call form of that, and the
 form to prefer. It is under the same authentication as everything else on this socket: whoever
 can connect (loopback, token when set) can ask rsimgv to open files -- see the security notes
 at the top.
+
+### `refresh_media` -- reloading a file the other side changed
+
+Sent when something about a media file changed on the sender's side -- Stash's scene editor
+saving a new title, thumbnail or file; rsimgv's viewer holding a file Stash has since changed --
+so the receiver reloads rather than holding what is now stale. Both directions use the same
+shape:
+
+```json
+{ "type": "command", "id": "stash-cmd-1", "command": "refresh_media",
+  "params": { "media": { "kind": "scene", "id": "12", "path": "/media/clip.mp4" } } }
+```
+
+- `params.media` is the locator above; this command carries no `timestamp` or `playlist`.
+- The receiver resolves the locator as it resolves `open_media`'s, and reloads when what it
+  shows is that file -- matched by absolute `path`, `oshash`, or the same `kind`/`id`, so a
+  file renamed or moved is still recognised as the file being shown.
+- rsimgv reloads its video (`video.reload` through `actions.run`), re-reading the file from
+  where playback was left; Stash refetches the scene's page and reloads its player when the
+  refreshed scene is the one on screen.
+- The answer: `{refreshed: true, kind, id, path}` when the file was reloaded, or
+  `{refreshed: false, reason}` -- `"no-match"` (nothing answers to the locator),
+  `"not-shown"` (the receiver is not showing that file -- nothing stale to reload), or the
+  reload's own failure.
+- Stash sends `refresh_media` after its scene editor saves; rsimgv sends it from its **Refresh
+  in Stash** action (`plugin.au.topher.stash.refresh-in-stash`) for the file in the viewer.
+  Like `open_media`, these commands go to the visible Stash client, not to every one.
 
 ## Heartbeats and reconnecting
 

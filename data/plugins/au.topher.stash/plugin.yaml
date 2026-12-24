@@ -19,6 +19,14 @@ contributes:
       label: Open in Stash
       description: Tell the Stash server, over the websocket, to open its page for the media file in the viewer (or the selected item). Needs Stash connected to the plugin's websocket.
       scope: view
+    - id: refresh-in-stash
+      label: Refresh in Stash
+      description: Tell the Stash server, over the websocket, to re-read the media file in the viewer -- its page refetches its title, thumbnail and file, and its player reloads. Needs Stash connected to the plugin's websocket.
+      scope: view
+    - id: focus-stash
+      label: Focus Stash
+      description: Ask the Stash Focus Firefox extension, through the connected Stash tab, to bring the window and tab that last received open_media back to the front. Needs the extension installed and Stash connected to the plugin's websocket.
+      scope: global
   filesystems:
     - scheme: stash
       label: Stash
