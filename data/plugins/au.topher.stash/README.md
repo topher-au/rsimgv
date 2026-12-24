@@ -20,6 +20,12 @@ rsimgv.
 | Send ratings, play history and favourites to Stash | on | See below. |
 | Re-send the item in the viewer every (seconds) | 30 | How often what rsimgv holds of the item in the viewer is sent again. 0 turns it off. |
 | Export all data to Stash | button | Sends everything rsimgv holds, as below. |
+| Listen for Stash on a websocket | on | Listens for a websocket from Stash; see below. |
+| Websocket listen address | `127.0.0.1` | Interface to listen on. A non-loopback address needs a token. |
+| Websocket port | 9876 | Port to listen on. |
+| Websocket token | empty | Sent by Stash to connect, when set. Saved as plain text. |
+| MCP server address for websocket calls | `http://127.0.0.1:8765/mcp` | Where MCP calls from Stash are handed to rsimgv's MCP server. |
+| MCP token for websocket calls | empty | Sent to that MCP server when it asks for one. Saved as plain text. |
 
 ## What is listed
 
@@ -122,6 +128,19 @@ was chosen for the video locally with **Set Current Frame as Thumbnail**; a fram
 as before. Choosing a frame locally also sends it to the server as the scene's cover image, replacing the one it had,
 so the two stay in step. Where the scene has no cover, the thumbnail is made from the video as before.
 
+## Talking to Stash over a websocket
+
+The plugin listens for a websocket connection **from** Stash (`ws://127.0.0.1:9876/ws` by default). While
+connected, Stash can monitor the connection, run rsimgv's host methods and MCP calls over it (MCP calls go to
+rsimgv's built-in MCP server, so they need that server enabled), and is told what the viewer shows. The wire
+protocol -- messages, authentication, heartbeats, and the commands rsimgv sends -- is described in
+[WEBSOCKET.md](WEBSOCKET.md) in this directory, for whoever implements the Stash side.
+
+The **Open in Stash** action (in the viewer, no default key) sends Stash a command over that connection telling
+it to open its page for the media in the viewer: for a scene or image opened from Stash it names that item, and
+for a file on this computer Stash matches it itself. If Stash is not connected, the action says so instead of
+pretending.
+
 ## Properties
 
 The properties window of a scene or an image shows everything the server knows of it: its details, ratings and play
@@ -142,4 +161,7 @@ removed from the addresses shown. This needs the server to allow GraphQL introsp
   address is passed to your scripts as the file's path, and goes with a video dragged to another application.
 - The window can pause while a long folder is still listing, if you hover over a video to preview it.
 - A very large folder, such as **Scenes** in a big library, takes a while to list.
+- **Anyone on this computer can connect to the websocket when no token is set**, as with rsimgv's other local
+  control surfaces, and then run host methods: set a websocket token if other users share the machine. The
+  websocket is plaintext; for a Stash on another machine, tunnel it rather than exposing the port.
 - Images are copied to `~/.cache/rsimgv/vfs` when their details are read.
