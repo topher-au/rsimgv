@@ -1253,6 +1253,59 @@ class Plugin:
             return self.describe_media(where, {"uri": where})
         return self.current
 
+    def outbound_playlist(self, media):
+        """The queue an open_media command to Stash carries, when there is one to carry: the whole playlist
+        when the media in the viewer is its current item, else the browse view's marked items when several
+        are marked, else None. The opened media is the current index where it is among them. Runs on the
+        main thread, as the host calls it makes do; locators are descriptions only (oshash/size filled for
+        a short queue, left null beyond that rather than reading the ends of hundreds of files)."""
+        def matches(where):
+            return bool(where) and where in (media.get("path"), media.get("uri"))
+
+        def queue_of(paths, current):
+            if not paths or len(paths) > 1000:
+                return None
+            if current is not None and not (0 <= current < len(paths)):
+                current = None
+            items = []
+            for index, where in enumerate(paths):
+                if where in (media.get("path"), media.get("uri")):
+                    items.append(media)
+                    continue
+                data = {}
+                if where.startswith("/"):
+                    data["path"] = where
+                data["uri"] = where if "://" in where else "file://" + urllib.parse.quote(where)
+                described = self.describe_media(where, data)
+                if described is not None:
+                    if len(paths) <= 100:
+                        described = self.fill_locator(described)
+                    items.append(described)
+            if current is None:
+                current = next((index for index, where in enumerate(paths) if matches(where)), None)
+            payload = {"items": items}
+            if current is not None:
+                payload["current"] = current
+            return payload
+
+        try:
+            playlist = rsimgv.host.call("playlist.get") or {}
+        except Exception:
+            playlist = {}
+        items = [item.get("path") for item in playlist.get("items") or [] if item.get("path")]
+        current = playlist.get("current")
+        if isinstance(current, int) and 0 <= current < len(items) and matches(items[current]):
+            return queue_of(items, current)
+        found = next((index for index, where in enumerate(items) if matches(where)), None)
+        if found is not None:
+            return queue_of(items, found)
+        try:
+            marked = (rsimgv.host.call("files.marked") or {}).get("paths") or []
+        except Exception:
+            marked = []
+        if len(marked) >= 2:
+            return queue_of(list(marked), None)
+        return None
     def open_in_stash(self, context):
         """Tells every Stash connected over the websocket to open its page for the media in the viewer."""
         token = context.get("action_token") if isinstance(context, dict) else None
@@ -1278,7 +1331,8 @@ class Plugin:
             rsimgv.notify(message, level="warning")
             done({"error": message, "media": media})
             return
-        sent = self.ws.send_open_media(media, timestamp)
+        playlist = self.outbound_playlist(media)
+        sent = self.ws.send_open_media(media, timestamp, playlist)
         if not sent:
             message = f"Stash: no Stash server is connected to {self.ws.address}"
             rsimgv.notify(message, level="warning")
@@ -1286,7 +1340,9 @@ class Plugin:
             return
         label = media.get("filename") or media.get("path") or media.get("uri") or "the media"
         rsimgv.notify(f"Stash: told Stash to open {label}")
-        done({"sent": sent, "media": media, "timestamp": timestamp})
+        done({"sent": sent, "media": media, "timestamp": timestamp,
+              "playlist": ({"count": len(playlist["items"]), "current": playlist.get("current")}
+                           if playlist else None)})
 
     # ---- Commands from Stash over the websocket
 
@@ -1299,44 +1355,131 @@ class Plugin:
 
     def open_media_from_stash(self, params):
         """Opens the media params name -- by kind/id, else oshash, else absolute path -- in rsimgv's viewer,
-        seeking to params' timestamp when there is one. Runs on a websocket connection thread: resolving a
-        locator may ask the Stash server, and opening hops to the main thread. The returned dict is the
-        command answer's result."""
-        locator, timestamp = self._locator_from(params)
+        seeking to params' timestamp when there is one, and beginning to play it. When params carry a
+        playlist, rsimgv's playlist becomes that queue (items that resolve here, in order, with the opened
+        item among them) and playing starts from the opened item. Runs on a websocket connection thread:
+        resolving locators may ask the Stash server, and opening hops to the main thread. The returned dict
+        is the command answer's result."""
+        locator, timestamp, playlist = self._locator_from(params)
         target, reason = self._resolve_locator(locator)
         if target is None:
             return {"opened": False, "reason": reason, "timestamp_applied": False,
                     "kind": locator.get("kind"), "id": locator.get("id")}
+        plan = self._playlist_plan(locator, target, playlist) if playlist else None
         outcome = self.ws.run_on_main_async(
-            lambda finish: self._open_attempts(target, timestamp, finish), timeout=75)
+            lambda finish: self._open_attempts(target, timestamp, finish, plan), timeout=75)
         result = {
             "opened": bool(outcome.get("opened")),
             "timestamp_applied": bool(outcome.get("timestamp_applied")),
+            "playing": outcome.get("playing"),
             "kind": target.get("kind"),
             "id": target.get("id"),
             "path": target.get("path"),
             "uri": target.get("uri"),
         }
+        if plan is not None:
+            result["playlist"] = {"count": len(plan["paths"]), "current": plan["current"],
+                                  "skipped": plan["skipped"]}
         if not result["opened"]:
             result["reason"] = outcome.get("reason") or target.get("fail_reason") or "no-match"
         return result
 
-    @staticmethod
-    def _locator_from(params):
-        """The identifying fields of an open_media command's media, and its timestamp, as a locator dict and
-        a float or None. Raises CommandError(invalid_params) for anything malformed: a media that names
-        nothing, a kind without its id, a non-hex oshash, a relative path, a bad timestamp."""
-        def bad(text):
-            raise stash_ws.CommandError("invalid_params", text)
+    def _playlist_plan(self, locator, target, playlist):
+        """The playlist a command asks for, resolved: the paths to queue, in order, and which of them is
+        current (the opened item). Items are the command's locators resolved as the opened item was;
+        one that resolves nowhere is skipped and counted. The opened item is always in the queue: where
+        the command's list does not hold it, it is put in at the command's current index (or the front).
+        Runs on a connection thread, resolving as _resolve_locator does."""
+        entries = []  # (sent index, target)
+        skipped = 0
+        for index, item_locator in enumerate(playlist["locators"]):
+            resolved, _reason = self._resolve_locator(item_locator)
+            if resolved is None:
+                skipped += 1
+            else:
+                entries.append((index, resolved))
 
+        def where_of(one):
+            return one.get("path") or one.get("uri")
+
+        # One entry per place: the same file named twice is one playlist item.
+        unique, seen = [], set()
+        for index, resolved in entries:
+            where = where_of(resolved)
+            if where not in seen:
+                seen.add(where)
+                unique.append((index, resolved))
+        entries = unique
+        wanted = where_of(target)
+        positions = [position for position, (_index, resolved) in enumerate(entries)
+                     if where_of(resolved) == wanted]
+        if positions:
+            current = positions[0]
+        else:
+            # Put the opened item where the command's current index falls among the resolved items.
+            asked = playlist.get("current")
+            current = 0
+            if asked is not None:
+                current = sum(1 for index, _resolved in entries if index < asked)
+            current = max(0, min(current, len(entries)))
+            entries.insert(current, (-1, target))
+        return {"paths": [where_of(resolved) for _index, resolved in entries],
+                "current": current, "skipped": skipped}
+
+    def _locator_from(self, params):
+        """The identifying fields of an open_media command's media, its timestamp, and its queue: a locator
+        dict, a float or None, and a playlist spec ({"locators": [...], "current": int or None}) or None.
+        Raises CommandError(invalid_params) for anything malformed: a media that names nothing, a kind
+        without its id, a non-hex oshash, a relative path, a bad timestamp, a malformed playlist."""
         media = params.get("media") if isinstance(params, dict) else None
         if not isinstance(media, dict):
-            bad("open_media params hold a media object")
+            raise stash_ws.CommandError("invalid_params", "open_media params hold a media object")
+        locator = self._media_locator(media)
         timestamp = params.get("timestamp")
         if timestamp is not None:
             if isinstance(timestamp, bool) or not isinstance(timestamp, (int, float)) or not timestamp >= 0:
-                bad("timestamp is a number of seconds, 0 or more")
+                raise stash_ws.CommandError("invalid_params", "timestamp is a number of seconds, 0 or more")
             timestamp = float(timestamp)
+        return locator, timestamp, self._playlist_from(params.get("playlist"))
+
+    @staticmethod
+    def _playlist_from(raw):
+        """Validates a command's playlist: a queue of media locators with an optional current index into
+        them. None when the command carries no playlist."""
+        if raw is None:
+            return None
+
+        def bad(text):
+            raise stash_ws.CommandError("invalid_params", text)
+
+        if not isinstance(raw, dict):
+            bad("playlist is an object with items")
+        items = raw.get("items")
+        if not isinstance(items, list) or not items:
+            bad("playlist items is a non-empty list of media objects")
+        if len(items) > 1000:
+            bad("playlist items has at most 1000 entries")
+        locators = []
+        for index, item in enumerate(items):
+            if not isinstance(item, dict):
+                bad(f"playlist item {index} is a media object")
+            try:
+                locators.append(Plugin._media_locator(item))
+            except stash_ws.CommandError as exc:
+                bad(f"playlist item {index}: {exc.message}")
+        current = raw.get("current")
+        if current is not None:
+            if isinstance(current, bool) or not isinstance(current, int) or not 0 <= current < len(items):
+                bad("playlist current is an index into items")
+        return {"locators": locators, "current": current}
+
+    @staticmethod
+    def _media_locator(media):
+        """One media object's identifying fields, validated: kind/id together, a 16-hex oshash, an absolute
+        path, at least one of the three. Raises CommandError(invalid_params)."""
+        def bad(text):
+            raise stash_ws.CommandError("invalid_params", text)
+
         kind, ident = media.get("kind"), media.get("id")
         if (kind is None) != (ident is None):
             bad("kind and id come together")
@@ -1362,7 +1505,7 @@ class Plugin:
             bad("size is a number of bytes, 0 or more")
         if kind is None and oshash is None and path is None:
             bad("media names no kind/id, oshash or path")
-        return {"kind": kind, "id": ident, "oshash": oshash, "path": path, "size": size}, timestamp
+        return {"kind": kind, "id": ident, "oshash": oshash, "path": path, "size": size}
 
     def _resolve_locator(self, locator):
         """Where a locator's media is opened from -- a target dict with folder, name, kind, id, path and uri
@@ -1513,15 +1656,18 @@ class Plugin:
         entry = file_entry(letter, item)
         return self._target(kind, ident, None, entry or {"name": f"[{letter}{ident}]"})
 
-    def _open_attempts(self, target, timestamp, finish):
-        """Opens ``target`` in the viewer and seeks to ``timestamp``, on the main thread, finishing with
-        the outcome. A folder still listing is retried for a while -- selecting an item the browse view has
-        not loaded yet fails with "no item ... in the selected tab", and a large folder (a Stash category
-        above all) can take a minute to list. The viewer is shown the selected item with win.toggle-viewer
-        while it is closed and with cursor.activate while it is showing something else (toggle-viewer would
-        only hide it). The seek is verified: a player still loading can drop an early seek and start from
-        the beginning (or a saved position) instead, so seeking waits until the duration is known and is
-        reissued until the position actually reaches the timestamp."""
+    def _open_attempts(self, target, timestamp, finish, playlist=None):
+        """Opens ``target`` in the viewer, begins playing it, and seeks to ``timestamp``, on the main
+        thread, finishing with the outcome. A folder still listing is retried for a while -- selecting an
+        item the browse view has not loaded yet fails with "no item ... in the selected tab", and a large
+        folder (a Stash category above all) can take a minute to list. Without a playlist the viewer is
+        shown the selected item with win.toggle-viewer while it is closed and with cursor.activate while
+        it is showing something else (toggle-viewer would only hide it); with one, rsimgv's playlist is
+        replaced by the command's queue and playing starts from the opened item (playlist.play, then
+        stepping to it). A video that is paused is set playing. The seek is verified: a player still
+        loading can drop an early seek and start from the beginning (or a saved position) instead, so
+        seeking waits until the duration is known and is reissued until the position actually reaches
+        the timestamp."""
         folder, name = target["folder"], target["name"]
         # Selecting by name is the route; the item's own address or path may be how the tab knows it.
         candidates = [name]
@@ -1529,15 +1675,16 @@ class Plugin:
             if extra and extra not in candidates:
                 candidates.append(extra)
         state = {"attempts": 0, "navigated": False, "toggled": False, "activated": False,
-                 "seek_tries": 0, "finished": False}
+                 "seek_tries": 0, "play_tries": 0, "playlist_set": False, "played": False,
+                 "finished": False}
 
         def done(result):
             if not state["finished"]:
                 state["finished"] = True
                 finish(result)
 
-        def result(opened, applied=False, reason=None):
-            return {"opened": opened, "timestamp_applied": applied,
+        def result(opened, applied=False, playing=None, reason=None):
+            return {"opened": opened, "timestamp_applied": applied, "playing": playing,
                     "reason": reason or target.get("fail_reason") or "no-match"}
 
         def view_info():
@@ -1559,39 +1706,77 @@ class Plugin:
             else:
                 schedule()
 
+        def finish_opened(info, applied=False):
+            """The item is open: begin playing it when it is a paused video, then finish. ``playing`` in
+            the result says whether it is playing (None for a picture)."""
+            mime = str(info.get("mime_type") or "")
+            playing = info.get("playing") if mime.startswith("video/") else None
+            if mime.startswith("video/") and info.get("playing") is False and state["play_tries"] < 5:
+                state["play_tries"] += 1
+                try:
+                    rsimgv.host.call("actions.run", {"name": "video.play-pause"})
+                except Exception:
+                    pass
+                schedule()
+                return
+            done(result(True, applied=applied, playing=playing))
+
         def seek_stage(info):
-            """Seeks to the timestamp, or decides there is nothing to seek to. True when finished."""
+            """Seeks to the timestamp, or decides there is nothing to seek to."""
             if timestamp is None:
-                done(result(True))
-                return True
+                finish_opened(info)
+                return
             mime = str(info.get("mime_type") or "")
             if mime.startswith("image/"):
-                done(result(True))
-                return True
+                finish_opened(info)
+                return
             duration = info.get("duration")
             if duration is None:
                 # The player has not loaded the video yet: an early seek is dropped.
                 if state["seek_tries"] >= 60:
-                    done(result(True))
-                    return True
+                    finish_opened(info)
+                    return
                 state["seek_tries"] += 1
                 schedule()
-                return True
+                return
             reached = min(timestamp, float(duration))
             position = info.get("position")
             if position is not None and float(position) >= reached - 0.5:
-                done(result(True, applied=True))
-                return True
+                finish_opened(info, applied=True)
+                return
             if state["seek_tries"] >= 30:
-                done(result(True))
-                return True
+                finish_opened(info)
+                return
             state["seek_tries"] += 1
             try:
                 rsimgv.host.call("view.seek_to", {"seconds": timestamp})
             except Exception:
                 pass
             schedule()
-            return True
+
+        def playlist_stage():
+            """Starts the command's queue playing from the opened item: playlist.play once, then step to
+            its place while the viewer is not showing it yet."""
+            if not state["played"]:
+                state["played"] = True
+                try:
+                    rsimgv.host.call("actions.run", {"name": "playlist.play"})
+                except Exception:
+                    pass
+                schedule()
+                return
+            try:
+                current = rsimgv.host.call("playlist.get").get("current")
+            except Exception:
+                current = None
+            wanted = playlist["current"]
+            if isinstance(current, int) and current != wanted:
+                step = "next" if current < wanted else "previous"
+                try:
+                    rsimgv.host.call("actions.run", {"name": "playlist.step", "target": step})
+                except Exception:
+                    pass
+            schedule()
 
         def attempt():
             if self.ws is None or self.ws.stopped:
@@ -1599,9 +1784,22 @@ class Plugin:
                 return False
             state["attempts"] += 1
             try:
+                if playlist and not state["playlist_set"]:
+                    try:
+                        rsimgv.host.call("playlist.clear", {})
+                        rsimgv.host.call("playlist.add", {"paths": playlist["paths"]})
+                        state["playlist_set"] = True
+                    except Exception:
+                        retry()
+                        return False
+                    schedule()
+                    return False
                 info = view_info()
                 if info.get("filename") == name:
                     seek_stage(info)
+                    return False
+                if playlist:
+                    playlist_stage()
                     return False
                 if not state["navigated"]:
                     rsimgv.host.call("navigate.to", {"path": folder})

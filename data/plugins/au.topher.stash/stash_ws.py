@@ -352,10 +352,14 @@ class StashWebSocketServer:
             ident = "cmd-" + str(self.command_count)
         return self.broadcast({"type": "command", "id": ident, "command": command, "params": params})
 
-    def send_open_media(self, media, timestamp=None):
+    def send_open_media(self, media, timestamp=None, playlist=None):
         """Tells Stash to open its page for media, the description the plugin built of the file in the viewer,
-        at timestamp seconds into it when the viewer is showing a video part-way through."""
+        at timestamp seconds into it when the viewer is showing a video part-way through. ``playlist`` is
+        the queue to send with it (the viewer's playlist, or the browse view's marked items) when the user
+        is playing from one or has several marked: {"items": [media, ...], "current": index or None}."""
         params = {"media": media, "suggested_path": media.get("suggested_path"), "timestamp": timestamp}
+        if playlist is not None:
+            params["playlist"] = playlist
         return self.send_command("open_media", params)
 
     def broadcast(self, message):
