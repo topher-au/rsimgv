@@ -1308,7 +1308,7 @@ class Plugin:
             return {"opened": False, "reason": reason, "timestamp_applied": False,
                     "kind": locator.get("kind"), "id": locator.get("id")}
         outcome = self.ws.run_on_main_async(
-            lambda finish: self._open_attempts(target, timestamp, finish), timeout=30)
+            lambda finish: self._open_attempts(target, timestamp, finish), timeout=75)
         result = {
             "opened": bool(outcome.get("opened")),
             "timestamp_applied": bool(outcome.get("timestamp_applied")),
@@ -1515,10 +1515,19 @@ class Plugin:
 
     def _open_attempts(self, target, timestamp, finish):
         """Opens ``target`` in the viewer and seeks to ``timestamp``, on the main thread, finishing with
-        the outcome. A folder still listing is retried for a while; the viewer is shown the selected item
-        with win.toggle-viewer while it is closed and with cursor.activate while it is showing something
-        else (toggle-viewer would only hide it)."""
+        the outcome. A folder still listing is retried for a while -- selecting an item the browse view has
+        not loaded yet fails with "no item ... in the selected tab", and a large folder (a Stash category
+        above all) can take a minute to list. The viewer is shown the selected item with win.toggle-viewer
+        while it is closed and with cursor.activate while it is showing something else (toggle-viewer would
+        only hide it). The seek is verified: a player still loading can drop an early seek and start from
+        the beginning (or a saved position) instead, so seeking waits until the duration is known and is
+        reissued until the position actually reaches the timestamp."""
         folder, name = target["folder"], target["name"]
+        # Selecting by name is the route; the item's own address or path may be how the tab knows it.
+        candidates = [name]
+        for extra in (target.get("uri"), target.get("path")):
+            if extra and extra not in candidates:
+                candidates.append(extra)
         state = {"attempts": 0, "navigated": False, "toggled": False, "activated": False,
                  "seek_tries": 0, "finished": False}
 
@@ -1545,10 +1554,44 @@ class Plugin:
                 rsimgv.ui.idle_add(attempt)
 
         def retry():
-            if state["attempts"] >= 75:
+            if state["attempts"] >= 300:
                 done(result(False))
             else:
                 schedule()
+
+        def seek_stage(info):
+            """Seeks to the timestamp, or decides there is nothing to seek to. True when finished."""
+            if timestamp is None:
+                done(result(True))
+                return True
+            mime = str(info.get("mime_type") or "")
+            if mime.startswith("image/"):
+                done(result(True))
+                return True
+            duration = info.get("duration")
+            if duration is None:
+                # The player has not loaded the video yet: an early seek is dropped.
+                if state["seek_tries"] >= 60:
+                    done(result(True))
+                    return True
+                state["seek_tries"] += 1
+                schedule()
+                return True
+            reached = min(timestamp, float(duration))
+            position = info.get("position")
+            if position is not None and float(position) >= reached - 0.5:
+                done(result(True, applied=True))
+                return True
+            if state["seek_tries"] >= 30:
+                done(result(True))
+                return True
+            state["seek_tries"] += 1
+            try:
+                rsimgv.host.call("view.seek_to", {"seconds": timestamp})
+            except Exception:
+                pass
+            schedule()
+            return True
 
         def attempt():
             if self.ws is None or self.ws.stopped:
@@ -1558,25 +1601,20 @@ class Plugin:
             try:
                 info = view_info()
                 if info.get("filename") == name:
-                    if timestamp is None:
-                        done(result(True))
-                        return False
-                    state["seek_tries"] += 1
-                    try:
-                        rsimgv.host.call("view.seek_to", {"seconds": timestamp})
-                        done(result(True, applied=True))
-                    except Exception:
-                        if state["seek_tries"] < 15:
-                            schedule()
-                        else:
-                            done(result(True))
+                    seek_stage(info)
                     return False
                 if not state["navigated"]:
                     rsimgv.host.call("navigate.to", {"path": folder})
                     state["navigated"] = True
-                try:
-                    rsimgv.host.call("files.select", {"file": name})
-                except Exception:
+                selected = False
+                for candidate in candidates:
+                    try:
+                        rsimgv.host.call("files.select", {"file": candidate})
+                        selected = True
+                        break
+                    except Exception:
+                        continue
+                if not selected:
                     retry()
                     return False
                 info = view_info()
