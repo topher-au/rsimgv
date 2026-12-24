@@ -682,6 +682,10 @@ mod imp {
         pub(super) blurred_background: Cell<bool>,
         /// Whether the picture viewer is in edit mode.
         pub(super) edit_mode: Cell<bool>,
+        /// The file drag source on the pages, removed while a crop selection is being dragged.
+        pub(super) file_drag: RefCell<Option<gtk::DragSource>>,
+        /// Whether the file drag source is attached to the pages.
+        pub(super) file_drag_attached: Cell<bool>,
         /// The picture being edited, while edit mode is on.
         pub(super) edit_state: RefCell<Option<EditState>>,
         /// How the picture looked before edit mode, for cancelling.
@@ -907,7 +911,7 @@ mod imp {
             self.body.append(&self.picture_column);
 
             // Dragging the shown file carries it to other applications. A zoomed picture is panned by dragging
-            // instead, so there is no file drag then.
+            // instead, and a crop selection is dragged to resize it, so there is no file drag then.
             let drag = gtk::DragSource::new();
             drag.set_actions(gtk::gdk::DragAction::COPY);
             drag.connect_prepare({
@@ -916,13 +920,15 @@ mod imp {
                     let viewer = weak.upgrade()?;
                     let imp = viewer.imp();
                     let shows_canvas = imp.pages.visible_child().as_ref() == Some(imp.canvas.upcast_ref::<gtk::Widget>());
-                    if shows_canvas && imp.canvas.is_zoomed() {
+                    if shows_canvas && (imp.canvas.is_zoomed() || imp.canvas.is_cropping()) {
                         return None;
                     }
                     Some(drag::file_list(&[viewer.shown_path()?]))
                 }
             });
-            self.pages.add_controller(drag);
+            self.pages.add_controller(drag.clone());
+            self.file_drag.replace(Some(drag));
+            self.file_drag_attached.set(true);
 
             // A file dropped on the viewer is shown, wherever it is.
             let drop = gtk::DropTarget::new(gtk::gdk::FileList::static_type(), gtk::gdk::DragAction::COPY);
@@ -930,6 +936,9 @@ mod imp {
                 let weak = weak.clone();
                 move |_, value, _, _| {
                     let Some(viewer) = weak.upgrade() else { return false };
+                    if viewer.is_cropping_image() {
+                        return false;
+                    }
                     let Some(path) = drag::dropped_paths(value).into_iter().find(|path| crate::fs::known_dir(path) != Some(true)) else { return false };
                     viewer.emit_by_name::<()>("file-dropped", &[&path.to_stored()]);
                     true
@@ -2409,6 +2418,16 @@ impl MediaViewer {
         imp.crop_toolbar.set_sensitive(!busy);
         imp.crop_apply_button.set_sensitive(!busy);
         imp.crop_cancel_button.set_sensitive(!busy);
+        if let Some(drag) = imp.file_drag.borrow().as_ref() {
+            let attached = imp.file_drag_attached.get();
+            if cropping && attached {
+                imp.pages.remove_controller(drag);
+                imp.file_drag_attached.set(false);
+            } else if !cropping && !attached {
+                imp.pages.add_controller(drag.clone());
+                imp.file_drag_attached.set(true);
+            }
+        }
         if editing {
             imp.edit_crop_button.set_tooltip_text(Some(if cropping { "Cancel crop selection" } else { "Crop picture" }));
         }
