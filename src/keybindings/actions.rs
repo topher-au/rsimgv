@@ -452,6 +452,12 @@ pub const CYCLE_DIRECTIONS: &[(&str, &str)] = &[("forward", "Forward"), ("backwa
 /// The two ways a step can go, for actions with no first or last.
 pub const NEXT_PREVIOUS: &[(&str, &str)] = &[("next", "Next"), ("previous", "Previous")];
 
+/// The directions an image being edited can be turned.
+pub const EDIT_ROTATE_DIRECTIONS: &[(&str, &str)] = &[("clockwise", "Clockwise"), ("counterclockwise", "Counter-clockwise")];
+
+/// The ways an image being edited can be mirrored.
+pub const EDIT_FLIP_DIRECTIONS: &[(&str, &str)] = &[("horizontal", "Left-Right"), ("vertical", "Top-Bottom")];
+
 /// The fit modes of `image.fit`.
 pub const FIT_MODES: &[(&str, &str)] =
     &[("window", "Fit Window"), ("width", "Fit Width"), ("height", "Fit Height"), ("fill", "Fill Window"), ("original", "Original Size")];
@@ -961,6 +967,22 @@ pub const ACTIONS: &[ActionInfo] = &[
     action("image.compare-upscaled", "Compare Upscaled", "view-dual-symbolic", "Show the upscaled picture beside its original, with a divider to drag between them.")
         .within(PICTURE, Scope::Image)
         .keys(keys!["shift+u"]),
+    action("image.edit", "Edit Picture", "rsimgv-edit-symbolic", "Enter edit mode for the picture shown, hiding the sidebars and background blur, or leave it discarding changes.")
+        .within(PICTURE, Scope::Image),
+    action("image.edit-rotate", "Rotate Edited Picture", "object-rotate-right-symbolic", "Turn the picture being edited by a quarter turn, clockwise or counter-clockwise.")
+        .within(PICTURE, Scope::Image)
+        .choosing(targets("Direction", "clockwise", EDIT_ROTATE_DIRECTIONS)),
+    action("image.edit-flip", "Flip Edited Picture", "object-flip-horizontal-symbolic", "Mirror the picture being edited from left to right, or from top to bottom.")
+        .within(PICTURE, Scope::Image)
+        .choosing(targets("Mirror", "horizontal", EDIT_FLIP_DIRECTIONS)),
+    action("image.edit-crop", "Crop Picture", "rsimgv-crop-symbolic", "Select the part of the picture being edited to keep, or stop selecting.")
+        .within(PICTURE, Scope::Image),
+    action("image.edit-resize", "Resize Picture", "rsimgv-resize-symbolic", "Change the size of the picture being edited.")
+        .within(PICTURE, Scope::Image),
+    action("image.edit-save", "Save Edited Picture", "document-save-symbolic", "Write the changes to the picture being edited over its file and leave edit mode.")
+        .within(PICTURE, Scope::Image),
+    action("image.edit-cancel", "Cancel Editing", "edit-clear-symbolic", "Leave edit mode and discard the changes to the picture.")
+        .within(PICTURE, Scope::Image),
     // Videos.
     action("video.play-pause", "Play / Pause", "media-playback-start-symbolic", "Play the video, or pause it while it plays.")
         .within(VIDEO, Scope::Video)

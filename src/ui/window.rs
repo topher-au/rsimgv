@@ -1165,9 +1165,17 @@ impl Window {
         });
     }
 
-    /// Returns from the viewer to the browse view, releasing what the viewer held.
+    /// Returns from the viewer to the browse view, releasing what the viewer held. While a picture is being
+    /// edited, the first Back leaves edit mode (stopping a crop selection first) instead of closing the viewer.
     fn close_viewer(&self) {
         let imp = self.imp();
+        if imp.viewer.cancel_edit_crop() {
+            return;
+        }
+        if imp.viewer.is_editing_image() {
+            imp.viewer.cancel_image_edit();
+            return;
+        }
         imp.viewer.close();
         self.hide_viewer_page();
         crate::plugins::queue_event("viewer.closed", serde_json::json!({}));
@@ -1558,11 +1566,33 @@ impl Window {
             "view.toggle-slideshow-shuffle" => self.toggle_slideshow_shuffle(),
             "view.rotate" => {
                 let quarters = (value / 90.0).round() as i32;
-                viewer.reorient(move |orientation| (0..quarters.rem_euclid(4)).fold(orientation, |turned, _| turned.rotated_clockwise()));
+                if viewer.is_editing_image() {
+                    viewer.edit_rotate_by(quarters);
+                } else {
+                    viewer.reorient(move |orientation| (0..quarters.rem_euclid(4)).fold(orientation, |turned, _| turned.rotated_clockwise()));
+                }
             }
-            "view.set-rotation" => viewer.reorient(|orientation| orientation.with_rotation(value)),
-            "view.flip" if target == "vertical" => viewer.reorient(Orientation::flipped_vertically),
-            "view.flip" => viewer.reorient(Orientation::flipped_horizontally),
+            "view.set-rotation" => {
+                if viewer.is_editing_image() {
+                    viewer.edit_rotate_by((value / 90.0).round() as i32);
+                } else {
+                    viewer.reorient(|orientation| orientation.with_rotation(value));
+                }
+            }
+            "view.flip" if target == "vertical" => {
+                if viewer.is_editing_image() {
+                    viewer.edit_flip(false);
+                } else {
+                    viewer.reorient(Orientation::flipped_vertically);
+                }
+            }
+            "view.flip" => {
+                if viewer.is_editing_image() {
+                    viewer.edit_flip(true);
+                } else {
+                    viewer.reorient(Orientation::flipped_horizontally);
+                }
+            }
             "view.pan" => {
                 let (dx, dy) = match target {
                     "down" => (0.0, 1.0),
@@ -1585,6 +1615,27 @@ impl Window {
             "image.fit-cycle" => viewer.cycle_fit(),
             "image.toggle-upscaled" => self.toggle_upscaled(),
             "image.compare-upscaled" => self.compare_upscaled(),
+            "image.edit" => {
+                if viewer.is_editing_image() {
+                    viewer.cancel_image_edit();
+                } else {
+                    viewer.begin_image_edit();
+                }
+            }
+            "image.edit-rotate" => viewer.edit_rotate(target != "counterclockwise"),
+            "image.edit-flip" => viewer.edit_flip(target != "vertical"),
+            "image.edit-crop" => {
+                if viewer.is_cropping_image() {
+                    viewer.cancel_edit_crop();
+                } else {
+                    viewer.start_edit_crop();
+                }
+            }
+            "image.edit-resize" => viewer.open_resize_dialog(),
+            "image.edit-save" => viewer.save_image_edit(),
+            "image.edit-cancel" => {
+                viewer.cancel_image_edit();
+            }
             "video.play-pause" => viewer.toggle_playback(),
             "video.seek" => viewer.seek((value * 1_000_000.0) as i64),
             "video.chapter" => viewer.seek_chapter(target == "next"),
@@ -2446,6 +2497,9 @@ impl Window {
     /// of its own, that window is brought forward instead.
     fn toggle_playlist_panel(&self) {
         let imp = self.imp();
+        if imp.viewer.is_editing_image() {
+            return;
+        }
         if let Some(detached) = imp.playlist_window.borrow().as_ref() {
             gtk::prelude::GtkWindowExt::present(detached);
             return;
@@ -2486,6 +2540,10 @@ impl Window {
                         return;
                     }
                     if let Some(window) = weak.upgrade() {
+                        // Edit mode hides the playlist sidebar temporarily; that is not the user closing it.
+                        if window.imp().viewer.is_editing_image() {
+                            return;
+                        }
                         window.imp().playlist_shown.set(shown);
                     }
                 }
