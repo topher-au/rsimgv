@@ -1112,7 +1112,7 @@ class Plugin:
         self.sync = stash_sync.StashSync(self.filesystem.server, config, scene_of)
         self.filesystem.sync = self.sync
         self.sync.start()
-        self.ws = stash_ws.StashWebSocketServer(config, self.filesystem.server.base)
+        self.ws = stash_ws.StashWebSocketServer(config, self.filesystem.server.base, on_command=self.handle_ws_command)
         self.ws.set_current(self.current)
         if not self.ws.start() and self.ws.error:
             rsimgv.notify(f"Stash websocket: {self.ws.error}", level="warning")
@@ -1172,10 +1172,58 @@ class Plugin:
             "uri": uri,
             "kind": kind,
             "id": number,
+            # Filled in when the media is actually sent somewhere (see fill_locator): knowing them costs file
+            # IO or a server answer, and the viewer changes item far more often than anyone sends it.
+            "oshash": None,
+            "size": None,
             "filename": filename,
             "suggested_path": suggested,
         }
 
+    def fill_locator(self, media):
+        """Fills in what else identifies ``media`` -- its size and oshash, and the server's path for a Stash
+        item when the same file is on this computer -- for an open_media command. Best effort: anything that
+        cannot be read or is not known stays ``null``, and nothing here may fail the command."""
+        try:
+            path = media.get("path")
+            if path and os.path.isfile(path):
+                found = os.stat(path)
+                media["size"] = found.st_size
+                with open(path, "rb") as held:
+                    oshash = stash_sync.oshash_of(held, found.st_size)
+                if oshash is not None:
+                    media["oshash"] = f"{oshash:016x}"
+                return media
+            if media.get("kind") and media.get("id") and self.filesystem is not None:
+                letter = "s" if media["kind"] == "scene" else "i"
+                with self.filesystem.lock:
+                    known = self.filesystem.files.get((letter, str(media["id"])))
+                entry = known[1] if known else None
+                if entry:
+                    if entry.get("oshash"):
+                        media["oshash"] = str(entry["oshash"]).lower()
+                    if entry.get("size"):
+                        media["size"] = entry["size"]
+                    server_path = entry.get("path")
+                    if server_path and os.path.isfile(server_path):
+                        media["path"] = server_path
+        except Exception:
+            pass
+        return media
+
+    def viewer_timestamp(self, context):
+        """Where the viewer has got to in what it shows, for a video: the timestamp an open_media command
+        carries so Stash opens at the same moment. ``None`` for a picture, for a merely selected item while
+        browsing, and when the viewer is closed."""
+        if context.get("selected") and not context.get("viewer"):
+            return None
+        try:
+            position = rsimgv.host.call("view.info").get("position")
+        except Exception:
+            return None
+        if isinstance(position, bool) or not isinstance(position, (int, float)):
+            return None
+        return float(position) if position >= 0 else None
     def current_media(self, context):
         """The media to send to Stash: what the viewer shows, else the item selected while browsing, else what
         view.info names, else what the viewer last showed (which the events keep)."""
@@ -1216,6 +1264,9 @@ class Plugin:
                 pass
 
         media = self.current_media(context or {})
+        if media:
+            media = self.fill_locator(media)
+        timestamp = self.viewer_timestamp(context or {})
         if not media or not (media.get("uri") or media.get("path")):
             message = "Stash: no media is open to send to Stash"
             rsimgv.notify(message, level="error")
@@ -1227,7 +1278,7 @@ class Plugin:
             rsimgv.notify(message, level="warning")
             done({"error": message, "media": media})
             return
-        sent = self.ws.send_open_media(media)
+        sent = self.ws.send_open_media(media, timestamp)
         if not sent:
             message = f"Stash: no Stash server is connected to {self.ws.address}"
             rsimgv.notify(message, level="warning")
@@ -1235,7 +1286,7 @@ class Plugin:
             return
         label = media.get("filename") or media.get("path") or media.get("uri") or "the media"
         rsimgv.notify(f"Stash: told Stash to open {label}")
-        done({"sent": sent, "media": media})
+        done({"sent": sent, "media": media, "timestamp": timestamp})
 
     def create_filesystem(self, scheme):
         return self.filesystem

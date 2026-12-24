@@ -83,6 +83,15 @@ class McpUnavailable(Exception):
     """The built-in MCP server could not be reached."""
 
 
+class CommandError(Exception):
+    """A command from Stash that cannot be carried out, answered with this error code and message."""
+
+    def __init__(self, code, message):
+        super().__init__(message)
+        self.code = code
+        self.message = message
+
+
 class Buffered:
     """A socket with the bytes read past what was asked for kept for the next read: the handshake and the first
     frames can arrive together, and a frame read must never swallow the start of the next one."""
@@ -250,7 +259,10 @@ class StashWebSocketServer:
     plugin last passed to set_current; it is told to Stash in the hello and in the open_media command.
     """
 
-    def __init__(self, config, stash_url=""):
+    def __init__(self, config, stash_url="", on_command=None):
+        # Handles commands Stash sends (open_media today): called on a connection thread with (command, params),
+        # and its returned dict is the answer's result. None refuses every command as unsupported.
+        self.on_command = on_command
         self.enabled = bool(config.get("websocket_enabled", True))
         self.bind = str(config.get("websocket_bind") or "127.0.0.1").strip()
         try:
@@ -340,9 +352,11 @@ class StashWebSocketServer:
             ident = "cmd-" + str(self.command_count)
         return self.broadcast({"type": "command", "id": ident, "command": command, "params": params})
 
-    def send_open_media(self, media):
-        """Tells Stash to open its page for media, the description the plugin built of the file in the viewer."""
-        return self.send_command("open_media", {"media": media, "suggested_path": media.get("suggested_path")})
+    def send_open_media(self, media, timestamp=None):
+        """Tells Stash to open its page for media, the description the plugin built of the file in the viewer,
+        at timestamp seconds into it when the viewer is showing a video part-way through."""
+        params = {"media": media, "suggested_path": media.get("suggested_path"), "timestamp": timestamp}
+        return self.send_command("open_media", params)
 
     def broadcast(self, message):
         with self.lock:
@@ -541,9 +555,7 @@ class StashWebSocketServer:
         elif kind == "notification":
             rsimgv.host.log("info", "Stash websocket: " + str(message.get("event")) + ": " + str(message.get("data")))
         elif kind == "command":
-            ident = message.get("id")
-            if ident is not None:
-                connection.send(self.failure(ident, "command", "invalid_request", "commands go from rsimgv to Stash; use a request"))
+            threading.Thread(target=self.inbound_command, args=(connection, message), daemon=True).start()
         elif "method" in message and "id" in message:
             threading.Thread(target=self.bare_rpc, args=(connection, message), daemon=True).start()
         else:
@@ -578,6 +590,37 @@ class StashWebSocketServer:
 
     def failure(self, ident, kind, code, text):
         return {"type": "response", "id": ident, "kind": kind, "error": {"code": code, "message": text}}
+
+    def inbound_command(self, connection, message):
+        """Runs a command Stash sent -- open_media today -- through the plugin's handler, and answers it on this
+        connection only. The handler runs here, on a connection thread, so it may ask the server (GraphQL) but
+        must hop to the main thread for anything of rsimgv's, as run_on_main and run_on_main_async do."""
+        ident = message.get("id")
+        command = message.get("command")
+        params = message.get("params")
+        if ident is None:
+            connection.send(self.failure(None, "command", "invalid_request", "a command has an id, a command and params"))
+            return
+        if self.on_command is None or not isinstance(command, str) or not command:
+            connection.send(self.failure(ident, "command", "unsupported_command", "rsimgv does not take commands"))
+            return
+        if params is None:
+            params = {}
+        if not isinstance(params, dict):
+            connection.send(self.failure(ident, "command", "invalid_params", "params is an object"))
+            return
+        try:
+            result = self.on_command(command, params)
+        except CommandError as exc:
+            connection.send(self.failure(ident, "command", exc.code, exc.message))
+            return
+        except TimeoutError:
+            connection.send(self.failure(ident, "command", "timeout", str(command) + " took too long"))
+            return
+        except Exception as exc:
+            connection.send(self.failure(ident, "command", "host_error", str(exc)))
+            return
+        connection.send({"type": "response", "id": ident, "kind": "command", "result": result})
 
     def request(self, connection, message):
         ident = message.get("id")
@@ -658,34 +701,57 @@ class StashWebSocketServer:
             connection.send(answer)
 
     def call_on_main(self, method, params):
-        """Runs a host method on the GTK main thread, as host.call insists, and waits for its answer.
+        """Runs a host method on the GTK main thread, as host.call insists, and waits for its answer."""
+        return self.run_on_main(lambda: rsimgv.host.call(method, params))
 
-        The idle callback queued from this thread runs without a plugin context, which is enough: the host call
-        needs the main thread and the window, not a context. The answer is held in a slot only this call fills, so
-        a second Stash, or the plugin being reloaded, cannot lose it.
+    def run_on_main(self, fn, timeout=CALL_TIMEOUT):
+        """Runs ``fn`` on the GTK main thread and waits for what it returns (or the exception it raises).
+
+        The idle callback queued from this thread runs without a plugin context, which is enough for host
+        calls: they need the main thread and the window, not a context. The answer is held in a slot only
+        this call fills, so a second Stash, or the plugin being reloaded, cannot lose it.
         """
+        return self._wait_on_main(lambda finish: finish(fn()), timeout)
+
+    def run_on_main_async(self, starter, timeout=CALL_TIMEOUT):
+        """Runs ``starter(finish)`` on the GTK main thread, for work that completes over several main-loop
+        turns (retrying an open while a folder lists, say): starter calls ``finish(result)`` when done, from
+        whatever later turn that happens on, and this waits for it here. A starter that raises before
+        finishing answers with its exception."""
+        return self._wait_on_main(starter, timeout)
+
+    def _wait_on_main(self, starter, timeout):
         if self.stopped:
             raise RuntimeError("the Stash plugin is stopped")
         done = threading.Event()
         answer = {}
-        self.waiters[id(done)] = (done, answer)
+
+        def finish(result):
+            if not done.is_set():
+                answer["result"] = result
+                done.set()
+
         def run():
             if self.stopped:
                 answer.setdefault("error", "the Stash plugin stopped")
-            else:
-                try:
-                    answer["result"] = rsimgv.host.call(method, params)
-                except Exception as exc:
+                done.set()
+                return
+            try:
+                starter(finish)
+            except Exception as exc:
+                if not done.is_set():
                     answer["error"] = str(exc)
-            done.set()
+                    done.set()
+
+        self.waiters[id(done)] = (done, answer)
         try:
             rsimgv.ui.idle_add(run)
         except Exception:
             self.waiters.pop(id(done), None)
             raise
         try:
-            if not done.wait(CALL_TIMEOUT):
-                raise TimeoutError(method)
+            if not done.wait(timeout):
+                raise TimeoutError("the main thread did not answer")
         finally:
             self.waiters.pop(id(done), None)
         if "error" in answer:
