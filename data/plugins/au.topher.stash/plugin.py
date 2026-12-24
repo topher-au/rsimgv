@@ -2088,10 +2088,19 @@ class Plugin:
                 for candidate in candidates:
                     try:
                         rsimgv.host.call("files.select", {"file": candidate})
-                        selected = True
-                        break
                     except Exception:
                         continue
+                    # A select answered while the folder is still listing is arranged for when it
+                    # lists; only proceed once it has actually landed, or activating would open
+                    # whatever the browse view happens to have selected.
+                    try:
+                        chosen = (rsimgv.host.call("files.selected") or {}).get("name")
+                    except Exception:
+                        chosen = None
+                    wanted = name if candidate == name else urllib.parse.unquote(
+                        candidate.rstrip("/").rsplit("/", 1)[-1])
+                    selected = chosen is not None and chosen in (candidate, wanted)
+                    break
                 if not selected:
                     retry()
                     return False

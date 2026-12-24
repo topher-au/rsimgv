@@ -3366,6 +3366,35 @@ impl BrowseView {
         model.item(model.selected()).and_downcast::<FileEntry>().map(|entry| entry.location().clone())
     }
 
+    /// Whether this folder is still listing: its grid holds no model, so nothing can be selected in it yet.
+    pub fn is_loading(&self) -> bool {
+        self.imp().loading.get()
+    }
+
+    /// Arranges for the item whose name or path is `file` to be selected once this folder has listed, and
+    /// gives its name where an item arriving so far already names it, else `file` itself. For a caller that
+    /// cannot wait for the listing (a host call selecting an item in a folder just navigated to): where the
+    /// item never arrives the arrangement simply selects nothing, as a selection arranged for a folder that
+    /// lists without it does. Nothing is arranged where the folder is not loading.
+    pub fn defer_select(&self, file: &str) -> Option<String> {
+        let imp = self.imp();
+        if !imp.loading.get() {
+            return None;
+        }
+        let folder = imp.path.borrow().clone()?;
+        let arrived = imp.store.get().and_then(|store| {
+            (0..store.n_items()).find_map(|position| {
+                let entry = store.item(position).and_downcast::<FileEntry>()?;
+                (entry.name() == file || entry.location().to_stored() == file).then(|| entry.name())
+            })
+        });
+        let wanted = file.to_owned();
+        self.set_pending(&folder, move |view| {
+            let _ = view.select_named(&wanted);
+        });
+        Some(arrived.unwrap_or_else(|| file.to_owned()))
+    }
+
     /// Selects the item whose name or path is `file`, and returns the name of the item selected.
     pub fn select_named(&self, file: &str) -> Option<String> {
         let model = self.imp().grid.model()?;
@@ -3546,6 +3575,15 @@ impl BrowseView {
         imp.loading.set(false);
         self.set_sorting(true);
         self.attach_selection();
+        // An arrangement waiting for the folder runs on what has arrived, as it would on a finished listing.
+        let pending = imp
+            .pending
+            .take()
+            .filter(|(folder, _)| self.path().as_ref() == Some(folder))
+            .map(|(_, run)| run);
+        if let Some(run) = pending {
+            run(self);
+        }
         self.update_status();
     }
 

@@ -4918,11 +4918,14 @@ impl Window {
     }
 
     /// Selects the item named or pathed `file` in the tab with `id`. Returns the name selected, or `None` if
-    /// the tab or the item does not exist.
+    /// the tab or the item does not exist. Where the tab's folder is still listing -- no model to select in
+    /// yet -- the selection is arranged for when it lists, and its name is returned: a caller that has just
+    /// navigated there (Stash asking rsimgv to open a file, say) need not fail on the listing still being
+    /// out, and can confirm with `selected_file` once it lands.
     pub fn select_in_tab(&self, id: u64, file: &str) -> Option<String> {
         let page = self.page_for_tab(id)?;
         let browse = page.child().downcast::<BrowseView>().ok()?;
-        browse.select_named(file)
+        browse.select_named(file).or_else(|| browse.defer_select(file))
     }
 
     /// Opens a new tab at `path` and switches to it.
@@ -6335,6 +6338,34 @@ pub(crate) mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
+    /// Selecting an item in a folder that is still listing -- as a host call opening a file in a folder it
+    /// has just navigated to does -- does not fail for want of a model: the selection is arranged for when
+    /// the folder lists, and lands then. An item listing brings no such luck to is still no item at all.
+    fn select_while_listing_selects_once_listed(app: &adw::Application, settings: &Settings) {
+        let root = std::env::temp_dir().join(format!("rsimgv-select-listing-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let alpha = root.join("alpha");
+        fs::create_dir_all(&alpha).unwrap();
+        let pixbuf = gtk::gdk_pixbuf::Pixbuf::new(gtk::gdk_pixbuf::Colorspace::Rgb, false, 8, 8, 8).unwrap();
+        for name in ["one.png", "two.png"] {
+            pixbuf.savev(alpha.join(name), "png", &[]).unwrap();
+        }
+
+        let window = Window::new(app, settings);
+        window.navigate(&crate::vfs::Location::local(&alpha));
+        let browse = window.active_browse().unwrap();
+        let id = window.tab_id_at(window.current_index().unwrap()).unwrap();
+        // Nothing has been pumped since the navigation, so the listing has not landed: there is no model
+        // to select in yet, but the folder is on its way.
+        assert!(browse.is_loading(), "the folder is still listing");
+        assert_eq!(window.select_in_tab(id, "two.png"), Some("two.png".to_owned()));
+        wait_for("the selection to land once listed", || browse.selected_name().as_deref() == Some("two.png"));
+        assert_eq!(window.select_in_tab(id, "nope.png"), None, "an item that is not there is still refused");
+
+        window.destroy();
+        let _ = fs::remove_dir_all(&root);
+    }
+
     /// While folders remember their sorts the sort menu changes only the folder shown, and the others use the default.
     fn folders_remember_their_sorts(app: &adw::Application, settings: &Settings) {
         let root = std::env::temp_dir().join(format!("rsimgv-sorts-{}", std::process::id()));
@@ -6450,6 +6481,7 @@ pub(crate) mod tests {
         viewer_toggle_keeps_the_item(&app, &settings);
         playlist_plays_apart_from_browsing(&app, &settings);
         playlist_replace_links_the_showing_item(&app, &settings);
+        select_while_listing_selects_once_listed(&app, &settings);
         playlist_menu_actions(&app, &settings);
         context_actions_work(&app, &settings);
         properties_open_for_the_selection(&app, &settings);
