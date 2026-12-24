@@ -9,11 +9,15 @@ use gtk::prelude::*;
 use gtk::subclass::prelude::*;
 use gtk::{gdk, gio, glib, graphene, gsk};
 
+use crate::media::edit::{drag_crop, CropBox, CropHandle};
 use crate::media::orientation::Orientation;
 use crate::media::resample::{self, Picture, Quality};
 
 /// How near, in pixels, a drag must start to the comparison's divider to move it.
 const DIVIDER_GRAB: f64 = 16.0;
+/// How near, in pixels, a pointer must be to a crop edge or corner to grab it, and how big its handles are drawn.
+const CROP_GRAB: f64 = 14.0;
+const CROP_HANDLE: f32 = 8.0;
 
 /// How much one zoom step changes the scale.
 const DEFAULT_ZOOM_STEP: f64 = 1.25;
@@ -191,6 +195,14 @@ struct View {
     offset: (f64, f64),
 }
 
+/// A drag moving one part of the crop selection.
+#[derive(Clone, Copy)]
+struct CropDrag {
+    handle: CropHandle,
+    start_box: CropBox,
+    origin: (i32, i32),
+}
+
 mod imp {
     use super::*;
 
@@ -259,6 +271,12 @@ mod imp {
         /// Whether the drag under way moves the divider rather than the picture, and where the divider was when it began.
         pub(super) dragging_split: Cell<bool>,
         pub(super) split_drag_start: Cell<f64>,
+        /// The crop selection, while the picture is being cropped, in the picture's own pixels.
+        pub(super) crop: RefCell<Option<CropBox>>,
+        /// The width-to-height ratio the crop selection is held to, or `None` when it is free.
+        pub(super) crop_aspect: Cell<Option<f64>>,
+        /// The drag under way on the crop selection, if any.
+        pub(super) crop_drag: Cell<Option<CropDrag>>,
     }
 
     #[glib::object_subclass]
@@ -272,7 +290,10 @@ mod imp {
         fn signals() -> &'static [glib::subclass::Signal] {
             use std::sync::LazyLock;
             static SIGNALS: LazyLock<Vec<glib::subclass::Signal>> = LazyLock::new(|| {
-                vec![glib::subclass::Signal::builder("scale-changed").param_types([f64::static_type()]).build()]
+                vec![
+                    glib::subclass::Signal::builder("scale-changed").param_types([f64::static_type()]).build(),
+                    glib::subclass::Signal::builder("crop-changed").build(),
+                ]
             });
             SIGNALS.as_ref()
         }
@@ -292,9 +313,37 @@ mod imp {
             let drag = gtk::GestureDrag::new();
             drag.connect_drag_begin({
                 let weak = obj.downgrade();
-                move |_, start_x, _| {
+                move |_, start_x, start_y| {
                     if let Some(canvas) = weak.upgrade() {
                         let imp = canvas.imp();
+                        // While a crop is selected, a drag moves or reshapes it rather than panning the picture.
+                        if imp.crop.borrow().is_some() {
+                            let source = canvas.texture_size().map(|(w, h)| (w as i32, h as i32)).unwrap_or((1, 1));
+                            let handle = match canvas.crop_hit(start_x, start_y) {
+                                Some(CropHandle::Move) if imp.crop.borrow().as_ref().is_some_and(|box_| box_.is_full(source)) => {
+                                    Some(CropHandle::New)
+                                }
+                                other => other,
+                            };
+                            if let Some(handle) = handle {
+                                let box_ = imp.crop.borrow().as_ref().copied().unwrap_or_else(|| CropBox::full(source));
+                                if handle == CropHandle::New {
+                                    let origin = canvas.crop_pointer(start_x, start_y).unwrap_or((0, 0));
+                                    let new_box = CropBox { x: origin.0, y: origin.1, width: 1, height: 1 };
+                                    imp.crop.replace(Some(new_box));
+                                    imp.crop_drag.set(Some(CropDrag { handle, start_box: new_box, origin }));
+                                    canvas.emit_by_name::<()>("crop-changed", &[]);
+                                } else {
+                                    imp.crop_drag.set(Some(CropDrag { handle, start_box: box_, origin: (0, 0) }));
+                                }
+                            } else {
+                                imp.crop_drag.set(None);
+                            }
+                            imp.dragging.set(false);
+                            imp.dragging_split.set(false);
+                            canvas.queue_draw();
+                            return;
+                        }
                         // A drag that starts on the divider moves it, and any other moves the picture as usual.
                         let divider = imp.split.get() * canvas.view_size().0;
                         if imp.compare.borrow().is_some() && (start_x - divider).abs() <= DIVIDER_GRAB {
@@ -311,6 +360,26 @@ mod imp {
                 let weak = obj.downgrade();
                 move |_, dx, dy| {
                     if let Some(canvas) = weak.upgrade() {
+                        if let Some(drag) = canvas.imp().crop_drag.get() {
+                            let Some((sw, sh)) = canvas.texture_size().map(|(w, h)| (w as i32, h as i32)) else { return };
+                            let (scale_x, scale_y) = canvas
+                                .crop_image_rect()
+                                .map(|(_, _, width, height)| (f64::from(sw) / width.max(1.0), f64::from(sh) / height.max(1.0)))
+                                .unwrap_or((1.0, 1.0));
+                            let updated = drag_crop(
+                                drag.start_box,
+                                drag.handle,
+                                drag.origin,
+                                dx * scale_x,
+                                dy * scale_y,
+                                (sw, sh),
+                                canvas.imp().crop_aspect.get(),
+                            );
+                            canvas.imp().crop.replace(Some(updated));
+                            canvas.emit_by_name::<()>("crop-changed", &[]);
+                            canvas.queue_draw();
+                            return;
+                        }
                         if canvas.imp().dragging_split.get() {
                             let width = canvas.view_size().0.max(1.0);
                             canvas.imp().split.set(((canvas.imp().split_drag_start.get() + dx) / width).clamp(0.0, 1.0));
@@ -330,6 +399,7 @@ mod imp {
                     if let Some(canvas) = weak.upgrade() {
                         canvas.imp().dragging_split.set(false);
                         canvas.imp().dragging.set(false);
+                        canvas.imp().crop_drag.set(None);
                         canvas.queue_draw();
                     }
                 }
@@ -342,6 +412,9 @@ mod imp {
                 move |_, x, y| {
                     if let Some(canvas) = weak.upgrade() {
                         canvas.imp().pointer.set(Some((x, y)));
+                        if canvas.imp().crop.borrow().is_some() {
+                            canvas.set_cursor_from_name(crop_cursor(canvas.crop_hit(x, y)));
+                        }
                     }
                 }
             });
@@ -350,6 +423,9 @@ mod imp {
                 move |_| {
                     if let Some(canvas) = weak.upgrade() {
                         canvas.imp().pointer.set(None);
+                        if canvas.imp().crop.borrow().is_some() {
+                            canvas.set_cursor_from_name(None);
+                        }
                     }
                 }
             });
@@ -397,14 +473,27 @@ mod imp {
             let compare = self.compare.borrow().clone();
             if let Some(compare) = compare {
                 canvas.draw_compared(snapshot, &texture, &compare, (x, y, width, height), view.scale);
-                return;
+            } else if !canvas.draw_resampled(snapshot, view, view == target) {
+                let filter = canvas.scaling_filter(view.scale);
+                snapshot.append_scaled_texture(&texture, filter, &graphene::Rect::new(x as f32, y as f32, width as f32, height as f32));
             }
-            if canvas.draw_resampled(snapshot, view, view == target) {
-                return;
+            if self.crop.borrow().is_some() {
+                canvas.draw_crop_overlay(snapshot, (x, y, width, height));
             }
-            let filter = canvas.scaling_filter(view.scale);
-            snapshot.append_scaled_texture(&texture, filter, &graphene::Rect::new(x as f32, y as f32, width as f32, height as f32));
         }
+    }
+}
+
+/// The cursor shown over the part of the crop selection `handle` names.
+fn crop_cursor(handle: Option<CropHandle>) -> Option<&'static str> {
+    match handle {
+        Some(CropHandle::Move) => Some("move"),
+        Some(CropHandle::Left | CropHandle::Right) => Some("ew-resize"),
+        Some(CropHandle::Top | CropHandle::Bottom) => Some("ns-resize"),
+        Some(CropHandle::TopLeft | CropHandle::BottomRight) => Some("nwse-resize"),
+        Some(CropHandle::TopRight | CropHandle::BottomLeft) => Some("nesw-resize"),
+        Some(CropHandle::New) => Some("crosshair"),
+        None => None,
     }
 }
 
@@ -461,6 +550,9 @@ impl ImageCanvas {
         imp.compare_original.take();
         imp.compare.take();
         imp.orientation.set(Orientation::default());
+        imp.crop.take();
+        imp.crop_drag.set(None);
+        imp.crop_aspect.set(None);
         imp.texture.replace(texture);
         imp.serial.set(imp.serial.get() + 1);
         imp.source.take();
@@ -502,6 +594,81 @@ impl ImageCanvas {
     /// The turn and mirror the picture is shown with.
     pub fn orientation(&self) -> Orientation {
         self.imp().orientation.get()
+    }
+
+    /// Starts selecting a crop of the picture, with the whole picture selected at first. The picture is
+    /// fitted to the view so all of it can be seen while it is cropped.
+    pub fn begin_crop(&self) -> Option<CropBox> {
+        let (width, height) = self.texture_size()?;
+        let source = (width as i32, height as i32);
+        let crop = CropBox::full(source);
+        let imp = self.imp();
+        imp.crop.replace(Some(crop));
+        imp.crop_aspect.set(None);
+        imp.crop_drag.set(None);
+        imp.fit.set(Some(Fit::Window));
+        imp.last_fit.set(Some(Fit::Window));
+        imp.offset.set(self.fit_offset(Fit::Window, None));
+        self.snap();
+        self.emit_by_name::<()>("crop-changed", &[]);
+        Some(crop)
+    }
+
+    /// Stops selecting a crop of the picture, if one was being selected.
+    pub fn end_crop(&self) {
+        let imp = self.imp();
+        if imp.crop.borrow_mut().take().is_some() {
+            imp.crop_aspect.set(None);
+            imp.crop_drag.set(None);
+            self.set_cursor_from_name(None);
+            self.queue_draw();
+            self.emit_by_name::<()>("crop-changed", &[]);
+        }
+    }
+
+    /// Whether the crop selection is being shown.
+    pub fn is_cropping(&self) -> bool {
+        self.imp().crop.borrow().is_some()
+    }
+
+    /// The crop selection, in the picture's own pixels, while it is being selected.
+    pub fn crop_box(&self) -> Option<CropBox> {
+        *self.imp().crop.borrow()
+    }
+
+    /// Moves the crop selection to `crop`, kept inside the picture.
+    pub fn set_crop_box(&self, crop: CropBox) {
+        let Some((width, height)) = self.texture_size() else { return };
+        if self.imp().crop.borrow().is_none() {
+            return;
+        }
+        self.imp().crop.replace(Some(crop.clamped((width as i32, height as i32))));
+        self.queue_draw();
+    }
+
+    /// Holds the crop selection to `aspect`, its width divided by its height, or lets it be free for `None`.
+    /// The selection is reshaped at once to match.
+    pub fn set_crop_aspect(&self, aspect: Option<f64>) {
+        let imp = self.imp();
+        imp.crop_aspect.set(aspect.filter(|ratio| ratio.is_finite() && *ratio > 0.0));
+        let (Some(current), Some((width, height))) = (*imp.crop.borrow(), self.texture_size()) else { return };
+        let reshaped = current.with_aspect(imp.crop_aspect.get(), (width as i32, height as i32));
+        imp.crop.replace(Some(reshaped));
+        self.queue_draw();
+        self.emit_by_name::<()>("crop-changed", &[]);
+    }
+
+    pub fn crop_aspect(&self) -> Option<f64> {
+        self.imp().crop_aspect.get()
+    }
+
+    /// Calls `callback` when the crop selection changes, by a drag or a new aspect ratio.
+    pub fn connect_crop_changed<F: Fn(&Self) + 'static>(&self, callback: F) -> glib::SignalHandlerId {
+        self.connect_local("crop-changed", false, move |values| {
+            let canvas = values[0].get::<ImageCanvas>().expect("canvas argument");
+            callback(&canvas);
+            None
+        })
     }
 
     /// Fits the picture to the view in `fit` mode, placed again: centred, or as the focus says at its own size.
@@ -604,6 +771,12 @@ impl ImageCanvas {
         let offset = self.target_view().map_or(imp.offset.get(), |view| view.offset);
         let moved = offset.0.abs() >= 0.5 || offset.1.abs() >= 0.5;
         (imp.fit.get().is_none() || moved).then(|| Placement { fit: imp.fit.get(), zoom: imp.zoom.get(), offset })
+    }
+
+    /// How the picture is placed now, including its fit mode when it has not been panned or zoomed.
+    pub fn full_placement(&self) -> Placement {
+        let imp = self.imp();
+        Placement { fit: imp.fit.get(), zoom: imp.zoom.get(), offset: imp.offset.get() }
     }
 
     /// Zooms and pans the picture as `placement` says, without easing.
@@ -818,6 +991,104 @@ impl ImageCanvas {
         let (max_x, max_y) = self.pan_limit(scale);
         let (x, y) = self.imp().offset.get();
         Some(View { scale, offset: (x.clamp(-max_x, max_x), y.clamp(-max_y, max_y)) })
+    }
+
+    /// Where the picture is placed in the view now, as x, y, width and height.
+    fn crop_image_rect(&self) -> Option<(f64, f64, f64, f64)> {
+        let view = self.target_view()?;
+        self.placed(view)
+    }
+
+    /// A point of the view, in the picture's own pixels, while the picture is shown.
+    fn crop_pointer(&self, x: f64, y: f64) -> Option<(i32, i32)> {
+        let (ix, iy, width, height) = self.crop_image_rect()?;
+        let (texture_width, texture_height) = self.texture_size()?;
+        if width <= 0.0 || height <= 0.0 {
+            return None;
+        }
+        let px = (((x - ix) / width * texture_width).floor() as i32).clamp(0, texture_width as i32 - 1);
+        let py = (((y - iy) / height * texture_height).floor() as i32).clamp(0, texture_height as i32 - 1);
+        Some((px, py))
+    }
+
+    /// Which part of the crop selection the pointer at `x`, `y` is over, or `New` when it is over the
+    /// picture outside the selection.
+    fn crop_hit(&self, x: f64, y: f64) -> Option<CropHandle> {
+        let (ix, iy, width, height) = self.crop_image_rect()?;
+        let (texture_width, texture_height) = self.texture_size()?;
+        let crop = (*self.imp().crop.borrow())?;
+        let scale_x = width / texture_width.max(1.0);
+        let scale_y = height / texture_height.max(1.0);
+        let left = ix + f64::from(crop.x) * scale_x;
+        let top = iy + f64::from(crop.y) * scale_y;
+        let right = left + f64::from(crop.width) * scale_x;
+        let bottom = top + f64::from(crop.height) * scale_y;
+        let near_left = (x - left).abs() <= CROP_GRAB;
+        let near_right = (x - right).abs() <= CROP_GRAB;
+        let near_top = (y - top).abs() <= CROP_GRAB;
+        let near_bottom = (y - bottom).abs() <= CROP_GRAB;
+        let within_x = x >= left - CROP_GRAB && x <= right + CROP_GRAB;
+        let within_y = y >= top - CROP_GRAB && y <= bottom + CROP_GRAB;
+        match (near_left, near_right, near_top, near_bottom) {
+            (true, _, true, _) if within_x && within_y => return Some(CropHandle::TopLeft),
+            (_, true, true, _) if within_x && within_y => return Some(CropHandle::TopRight),
+            (true, _, _, true) if within_x && within_y => return Some(CropHandle::BottomLeft),
+            (_, true, _, true) if within_x && within_y => return Some(CropHandle::BottomRight),
+            (true, _, _, _) if within_y => return Some(CropHandle::Left),
+            (_, true, _, _) if within_y => return Some(CropHandle::Right),
+            (_, _, true, _) if within_x => return Some(CropHandle::Top),
+            (_, _, _, true) if within_x => return Some(CropHandle::Bottom),
+            _ => {}
+        }
+        if x >= left && x <= right && y >= top && y <= bottom {
+            return Some(CropHandle::Move);
+        }
+        if x >= ix && x <= ix + width && y >= iy && y <= iy + height {
+            return Some(CropHandle::New);
+        }
+        None
+    }
+
+    /// Draws the crop selection over the picture, dimming everything outside it.
+    fn draw_crop_overlay(&self, snapshot: &gtk::Snapshot, area: (f64, f64, f64, f64)) {
+        let Some(crop) = *self.imp().crop.borrow() else { return };
+        let Some((texture_width, texture_height)) = self.texture_size() else { return };
+        let (x, y, width, height) = area;
+        let scale_x = width / texture_width.max(1.0);
+        let scale_y = height / texture_height.max(1.0);
+        let left = x + f64::from(crop.x) * scale_x;
+        let top = y + f64::from(crop.y) * scale_y;
+        let crop_width = f64::from(crop.width) * scale_x;
+        let crop_height = f64::from(crop.height) * scale_y;
+        let right = left + crop_width;
+        let bottom = top + crop_height;
+        let (view_width, view_height) = self.view_size();
+        let shade = gdk::RGBA::new(0.0, 0.0, 0.0, 0.55);
+        for (rx, ry, rw, rh) in [
+            (0.0, 0.0, view_width, top),
+            (0.0, bottom, view_width, view_height - bottom),
+            (0.0, top, left, crop_height),
+            (right, top, view_width - right, crop_height),
+        ] {
+            if rw > 0.0 && rh > 0.0 {
+                snapshot.append_color(&shade, &graphene::Rect::new(rx as f32, ry as f32, rw as f32, rh as f32));
+            }
+        }
+        let light = gdk::RGBA::new(1.0, 1.0, 1.0, 0.92);
+        for (rx, ry, rw, rh) in [
+            (left, top, crop_width, 2.0),
+            (left, bottom - 2.0, crop_width, 2.0),
+            (left, top, 2.0, crop_height),
+            (right - 2.0, top, 2.0, crop_height),
+        ] {
+            if rw > 0.0 && rh > 0.0 {
+                snapshot.append_color(&light, &graphene::Rect::new(rx as f32, ry as f32, rw as f32, rh as f32));
+            }
+        }
+        let handle = f64::from(CROP_HANDLE);
+        for (hx, hy) in [(left, top), (right - handle, top), (left, bottom - handle), (right - handle, bottom - handle)] {
+            snapshot.append_color(&light, &graphene::Rect::new(hx as f32, hy as f32, handle as f32, handle as f32));
+        }
     }
 
     /// Where a picture drawn as `view` is placed in the view, as x, y, width and height.
