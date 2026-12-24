@@ -1947,6 +1947,12 @@ class Plugin:
                     schedule()
                     return False
                 info = view_info()
+                if playlist and not state["played"]:
+                    # The viewer must show the playlist, not the folder the file happens to sit in:
+                    # play the playlist first, even when the viewer already shows this file. Taking
+                    # the seek shortcut here would leave the folder's items under the viewer's step.
+                    playlist_stage()
+                    return False
                 if info.get("filename") == name:
                     seek_stage(info)
                     return False

@@ -806,6 +806,14 @@ pub fn handle(window: &Window, method: &str, params: &Value) -> Result<Value, Er
             let removed = window.playlist_remove(&paths);
             Ok(json!({"removed": removed, "total": crate::playlist::with(|list| list.len())}))
         }
+        "playlist.set_current" => {
+            let index = params
+                .get("index")
+                .and_then(Value::as_i64)
+                .ok_or_else(|| Error::new("invalid_params", "the parameter index must be a whole number"))?;
+            crate::playlist::with(|list| list.set_current(index as usize));
+            Ok(json!({"current": crate::playlist::with(|list| list.current())}))
+        }
         "playlist.remove_at" => {
             let index = params
                 .get("index")

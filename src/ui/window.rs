@@ -2453,7 +2453,17 @@ impl Window {
 
     /// Shows the playlist in the viewer, from the item it was left on. If it is showing already, it stays on its item.
     fn play_playlist(&self) {
-        if self.imp().playlist_playing.get() {
+        let imp = self.imp();
+        // When the viewer already shows the playlist's current item there is nothing to start. When it
+        // does not -- it shows the folder's items, or a playlist the list has since moved on from, as
+        // when the Stash plugin clears and re-adds one -- the playlist takes the viewer over again.
+        let showing_current = imp.playlist_playing.get()
+            && imp.viewer.shown_item().is_some_and(|shown| {
+                playlist::with(|list| {
+                    list.current().is_some_and(|index| list.order().get(index).is_some_and(|path| *path == shown.path))
+                })
+            });
+        if showing_current {
             return;
         }
         match playlist::with(|list| list.resume_index()) {
@@ -2501,19 +2511,14 @@ impl Window {
         let imp = self.imp();
         imp.last_playback.set(PlaybackSource::Playlist);
         crate::debug_log!("playlist-debug: window play_playlist_at index={index} playing={}", imp.playlist_playing.get());
-        let items = if imp.playlist_playing.get() { None } else { Some(playlist::with(|list| list.order().to_vec())) };
-        if index >= playlist::with(|list| list.len()) {
+        let items = playlist::with(|list| list.order().to_vec());
+        if index >= items.len() {
             return;
         }
         playlist::with(|list| list.set_current(index));
-        match items {
-            Some(items) => {
-                let len = items.len();
-                self.show_in_viewer(items, index, true);
-                self.announce_playlist(&format!("Playlist: item {} of {len}", index + 1));
-            }
-            None => imp.viewer.go_to(index),
-        }
+        let len = items.len();
+        self.show_in_viewer(items, index, true);
+        self.announce_playlist(&format!("Playlist: item {} of {len}", index + 1));
         self.playlist_position_changed();
     }
 
