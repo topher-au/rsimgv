@@ -153,6 +153,27 @@
                       </object>
                     </child>
                     <child>
+                      <object class="GtkButton" id="edit_undo_button">
+                        <property name="icon-name">edit-undo-symbolic</property>
+                        <property name="tooltip-text">Undo (Ctrl+Z)</property>
+                        <property name="sensitive">false</property>
+                      </object>
+                    </child>
+                    <child>
+                      <object class="GtkButton" id="edit_redo_button">
+                        <property name="icon-name">edit-redo-symbolic</property>
+                        <property name="tooltip-text">Redo (Ctrl+Shift+Z)</property>
+                        <property name="sensitive">false</property>
+                      </object>
+                    </child>
+                    <child>
+                      <object class="GtkSeparator">
+                        <property name="orientation">vertical</property>
+                        <property name="margin-start">4</property>
+                        <property name="margin-end">4</property>
+                      </object>
+                    </child>
+                    <child>
                       <object class="GtkButton" id="edit_save_as_button">
                         <property name="tooltip-text">Double-click to save changes to a new picture file</property>
                         <property name="sensitive">false</property>

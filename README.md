@@ -76,7 +76,8 @@ The shared picture/video viewer, reached from browsing or the playlist.
   ratios (or free), and resize by percentage or absolute size, with an aspect-ratio lock, common sizes,
   fit-to-desktop, and a resampling filter choice. Changes stay in memory until Save writes them back to
   the picture's file or Save As writes a new file; the editing actions have their own Image Editor
-  binding context.
+  binding context and undo/redo within the current editing session. Leaving the editor with unsaved
+  changes asks whether to discard, save as, or save them, and watch-time counting pauses while editing.
 
 ### Video Viewer
 

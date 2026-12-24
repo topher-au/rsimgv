@@ -1007,13 +1007,19 @@ pub const ACTIONS: &[ActionInfo] = &[
         .within(IMAGE_EDITOR, Scope::ImageEditor),
     action("image.edit-resize", "Resize Picture", "rsimgv-resize-symbolic", "Change the size of the picture being edited.")
         .within(IMAGE_EDITOR, Scope::ImageEditor),
+    action("image.edit-undo", "Undo Edit", "edit-undo-symbolic", "Undo the last change made in this editing session.")
+        .within(IMAGE_EDITOR, Scope::ImageEditor)
+        .keys(keys!["ctrl+z"]),
+    action("image.edit-redo", "Redo Edit", "edit-redo-symbolic", "Redo the last change undone in this editing session.")
+        .within(IMAGE_EDITOR, Scope::ImageEditor)
+        .keys(keys!["ctrl+shift+z"]),
     action("image.edit-save", "Save Edited Picture", "document-save-symbolic", "Write the changes to the picture being edited over its file and leave edit mode. Active only after a change is made.")
         .within(IMAGE_EDITOR, Scope::ImageEditor)
         .keys(keys!["ctrl+s"]),
     action("image.edit-save-as", "Save Edited Picture As", "document-save-as-symbolic", "Ask where to save the picture being edited, write it there and leave edit mode. Active only after a change is made.")
         .within(IMAGE_EDITOR, Scope::ImageEditor)
         .keys(keys!["ctrl+shift+s"]),
-    action("image.edit-cancel", "Cancel Editing", "edit-clear-symbolic", "Leave edit mode and discard the changes to the picture.")
+    action("image.edit-cancel", "Cancel Editing", "edit-clear-symbolic", "Leave edit mode, asking whether to save unsaved changes first.")
         .within(IMAGE_EDITOR, Scope::ImageEditor),
     // Videos.
     action("video.play-pause", "Play / Pause", "media-playback-start-symbolic", "Play the video, or pause it while it plays.")

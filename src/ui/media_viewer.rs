@@ -362,10 +362,61 @@ struct CropEdit {
     zoom: crate::media::zoom::Zoom,
 }
 
-/// The picture being edited: its pixels, and whether they differ from the file.
+/// How many earlier pictures the editor keeps for undo.
+const MAX_UNDO_STEPS: usize = 32;
+
+/// The picture being edited: its pixels and the changes made in this editing session, for undo and redo.
 struct EditState {
     raster: Raster,
-    dirty: bool,
+    undo: Vec<Raster>,
+    redo: Vec<Raster>,
+    /// Set once the oldest undo step has been dropped, so the picture is known to differ from the file even after
+    /// every remaining change has been undone.
+    truncated: bool,
+}
+
+impl EditState {
+    fn new(raster: Raster) -> Self {
+        Self { raster, undo: Vec::new(), redo: Vec::new(), truncated: false }
+    }
+
+    /// Whether the picture now differs from the file it was opened from.
+    fn dirty(&self) -> bool {
+        self.truncated || !self.undo.is_empty()
+    }
+
+    fn can_undo(&self) -> bool {
+        !self.undo.is_empty()
+    }
+
+    fn can_redo(&self) -> bool {
+        !self.redo.is_empty()
+    }
+
+    /// Makes `raster` the current picture, keeping the one before it for undo and dropping any redo steps.
+    fn record(&mut self, raster: Raster) {
+        let previous = std::mem::replace(&mut self.raster, raster);
+        self.undo.push(previous);
+        if self.undo.len() > MAX_UNDO_STEPS {
+            self.undo.remove(0);
+            self.truncated = true;
+        }
+        self.redo.clear();
+    }
+
+    fn undo(&mut self) -> Option<Raster> {
+        let previous = self.undo.pop()?;
+        let current = std::mem::replace(&mut self.raster, previous);
+        self.redo.push(current);
+        Some(self.raster.clone())
+    }
+
+    fn redo(&mut self) -> Option<Raster> {
+        let next = self.redo.pop()?;
+        let current = std::mem::replace(&mut self.raster, next);
+        self.undo.push(current);
+        Some(self.raster.clone())
+    }
 }
 
 /// How the picture looked before edit mode was entered, to put back if the edit is cancelled.
@@ -587,6 +638,10 @@ mod imp {
         pub edit_crop_button: TemplateChild<gtk::Button>,
         #[template_child]
         pub edit_resize_button: TemplateChild<gtk::Button>,
+        #[template_child]
+        pub edit_undo_button: TemplateChild<gtk::Button>,
+        #[template_child]
+        pub edit_redo_button: TemplateChild<gtk::Button>,
         #[template_child]
         pub edit_save_as_button: TemplateChild<gtk::Button>,
         #[template_child]
@@ -1233,6 +1288,22 @@ mod imp {
                 move |_| {
                     if let Some(viewer) = weak.upgrade() {
                         viewer.open_resize_dialog();
+                    }
+                }
+            });
+            self.edit_undo_button.connect_clicked({
+                let weak = weak.clone();
+                move |_| {
+                    if let Some(viewer) = weak.upgrade() {
+                        viewer.edit_undo();
+                    }
+                }
+            });
+            self.edit_redo_button.connect_clicked({
+                let weak = weak.clone();
+                move |_| {
+                    if let Some(viewer) = weak.upgrade() {
+                        viewer.edit_redo();
                     }
                 }
             });
@@ -2343,8 +2414,9 @@ impl MediaViewer {
         imp.canvas.set_texture(Some(raster.texture()));
         imp.canvas.set_orientation(Orientation::default());
         imp.canvas.set_fit(Fit::Window);
-        imp.edit_state.replace(Some(EditState { raster, dirty: false }));
+        imp.edit_state.replace(Some(EditState::new(raster)));
         imp.edit_original.replace(Some(EditOriginal { texture: original_texture, orientation, placement }));
+        self.pause_watch_session();
         imp.crop_toolbar.set_visible(false);
         imp.edit_crop_syncing.set(true);
         imp.crop_aspect.set_selected(0);
@@ -2385,7 +2457,7 @@ impl MediaViewer {
         if !imp.edit_mode.get() {
             return false;
         }
-        let dirty = imp.edit_state.borrow().as_ref().is_some_and(|state| state.dirty);
+        let dirty = imp.edit_state.borrow().as_ref().is_some_and(EditState::dirty);
         let original = imp.edit_original.borrow_mut().take();
         imp.edit_state.take();
         self.leave_edit_chrome();
@@ -2395,10 +2467,19 @@ impl MediaViewer {
             imp.canvas.restore(original.placement);
             imp.canvas.set_underlay(imp.blurred_background.get());
         }
-        if dirty && announce {
-            self.announce("Image changes discarded", false);
+        if announce {
+            if dirty {
+                self.announce("Image changes discarded", false);
+            }
+            self.begin_watch_session();
         }
         true
+    }
+
+    /// Whether edit mode has changes that have not been saved.
+    pub fn has_unsaved_image_changes(&self) -> bool {
+        let imp = self.imp();
+        imp.edit_mode.get() && imp.edit_state.borrow().as_ref().is_some_and(EditState::dirty)
     }
 
     /// Brings the header's edit controls, and their sensitivity, in line with edit mode and the canvas.
@@ -2423,9 +2504,16 @@ impl MediaViewer {
             button.set_sensitive(enabled);
         }
         imp.edit_crop_button.set_sensitive(!busy);
-        let can_save = !busy && !cropping && imp.edit_state.borrow().as_ref().is_some_and(|state| state.dirty);
+        let (dirty, can_undo, can_redo) = imp
+            .edit_state
+            .borrow()
+            .as_ref()
+            .map_or((false, false, false), |state| (state.dirty(), state.can_undo(), state.can_redo()));
+        let can_save = !busy && !cropping && dirty;
         imp.edit_save_button.set_sensitive(can_save);
         imp.edit_save_as_button.set_sensitive(can_save);
+        imp.edit_undo_button.set_sensitive(enabled && can_undo);
+        imp.edit_redo_button.set_sensitive(enabled && can_redo);
         imp.crop_toolbar.set_sensitive(!busy);
         imp.crop_apply_button.set_sensitive(!busy);
         imp.crop_cancel_button.set_sensitive(!busy);
@@ -2481,15 +2569,44 @@ impl MediaViewer {
     fn finish_edit_operation(&self, raster: Raster) {
         let imp = self.imp();
         if let Some(state) = imp.edit_state.borrow_mut().as_mut() {
-            state.raster = raster.clone();
-            state.dirty = true;
+            state.record(raster.clone());
         }
+        self.show_edit_raster(raster);
+    }
+
+    /// Shows `raster` on the canvas while the edit session continues.
+    fn show_edit_raster(&self, raster: Raster) {
+        let imp = self.imp();
         imp.canvas.set_texture(Some(raster.texture()));
         imp.canvas.set_orientation(Orientation::default());
         imp.canvas.set_fit(Fit::Window);
         imp.canvas.set_underlay(false);
         self.update_edit_controls();
         self.update_zoom_indicator();
+    }
+
+    /// Undoes the last change made in this editing session, if there is one.
+    pub fn edit_undo(&self) {
+        let imp = self.imp();
+        if !imp.edit_mode.get() || imp.edit_busy.get() || imp.canvas.is_cropping() {
+            return;
+        }
+        let raster = imp.edit_state.borrow_mut().as_mut().and_then(EditState::undo);
+        if let Some(raster) = raster {
+            self.show_edit_raster(raster);
+        }
+    }
+
+    /// Redoes the last change undone in this editing session, if there is one.
+    pub fn edit_redo(&self) {
+        let imp = self.imp();
+        if !imp.edit_mode.get() || imp.edit_busy.get() || imp.canvas.is_cropping() {
+            return;
+        }
+        let raster = imp.edit_state.borrow_mut().as_mut().and_then(EditState::redo);
+        if let Some(raster) = raster {
+            self.show_edit_raster(raster);
+        }
     }
 
     /// Turns the picture being edited a quarter turn.
@@ -2668,7 +2785,7 @@ impl MediaViewer {
         if !imp.edit_mode.get() || imp.edit_busy.get() || imp.canvas.is_cropping() {
             return;
         }
-        let Some((raster, dirty)) = imp.edit_state.borrow().as_ref().map(|state| (state.raster.clone(), state.dirty)) else { return };
+        let Some((raster, dirty)) = imp.edit_state.borrow().as_ref().map(|state| (state.raster.clone(), state.dirty())) else { return };
         if !dirty {
             return;
         }
@@ -2691,7 +2808,7 @@ impl MediaViewer {
         if !imp.edit_mode.get() || imp.edit_busy.get() || imp.canvas.is_cropping() {
             return;
         }
-        let Some(dirty) = imp.edit_state.borrow().as_ref().map(|state| state.dirty) else { return };
+        let Some(dirty) = imp.edit_state.borrow().as_ref().map(EditState::dirty) else { return };
         if !dirty {
             return;
         }
@@ -2729,7 +2846,7 @@ impl MediaViewer {
         if !imp.edit_mode.get() || imp.edit_busy.get() || imp.canvas.is_cropping() {
             return;
         }
-        let Some((raster, dirty)) = imp.edit_state.borrow().as_ref().map(|state| (state.raster.clone(), state.dirty)) else { return };
+        let Some((raster, dirty)) = imp.edit_state.borrow().as_ref().map(|state| (state.raster.clone(), state.dirty())) else { return };
         if !dirty {
             return;
         }
@@ -4218,12 +4335,20 @@ impl MediaViewer {
         self.refresh_overlay();
     }
 
+    /// Stops the watch timer while edit mode is on, keeping the time watched so far for when it ends.
+    fn pause_watch_session(&self) {
+        if let Some(source) = self.imp().watch_timer.take() {
+            source.remove();
+        }
+        self.imp().watch_last_tick.set(None);
+    }
+
     /// Starts the in-app timer that counts how long the item shown is watched. It counts a picture while it is on
     /// screen, and a video only while it is playing. The time is the application's own, so a video played faster or
     /// slower adds the time actually spent watching it, not the part of it that went by.
     fn begin_watch_session(&self) {
         let imp = self.imp();
-        if imp.suspended.get() {
+        if imp.suspended.get() || imp.edit_mode.get() {
             return;
         }
         let settings = imp.history.get();
@@ -4256,6 +4381,9 @@ impl MediaViewer {
     /// once it has been watched long enough or far enough.
     fn tick_watch(&self) {
         let imp = self.imp();
+        if imp.edit_mode.get() {
+            return;
+        }
         let now = std::time::Instant::now();
         let Some(last) = imp.watch_last_tick.replace(Some(now)) else { return };
         let delta = now.saturating_duration_since(last).as_secs_f64().min(WATCH_TICK_MAX);

@@ -1166,19 +1166,59 @@ impl Window {
     }
 
     /// Returns from the viewer to the browse view, releasing what the viewer held. While a picture is being
-    /// edited, the first Back leaves edit mode (stopping a crop selection first) instead of closing the viewer.
+    /// edited, the first Back leaves edit mode (stopping a crop selection first) instead of closing the viewer,
+    /// asking what to do with unsaved changes first.
     fn close_viewer(&self) {
         let imp = self.imp();
         if imp.viewer.cancel_edit_crop() {
             return;
         }
         if imp.viewer.is_editing_image() {
-            imp.viewer.cancel_image_edit();
+            self.request_leave_image_edit();
             return;
         }
         imp.viewer.close();
         self.hide_viewer_page();
         crate::plugins::queue_event("viewer.closed", serde_json::json!({}));
+    }
+
+    /// Leaves image edit mode. With no unsaved changes it leaves at once; otherwise it asks whether to discard the
+    /// changes, save them in a new file, or save them over the current picture.
+    fn request_leave_image_edit(&self) {
+        let imp = self.imp();
+        if !imp.viewer.is_editing_image() {
+            return;
+        }
+        if imp.viewer.cancel_edit_crop() {
+            return;
+        }
+        if !imp.viewer.has_unsaved_image_changes() {
+            imp.viewer.cancel_image_edit();
+            return;
+        }
+        let dialog = adw::AlertDialog::new(Some("Save Changes?"), Some("This picture has unsaved changes."));
+        adw::prelude::AlertDialogExt::add_response(&dialog, "cancel", "Cancel");
+        adw::prelude::AlertDialogExt::add_response(&dialog, "discard", "Discard");
+        adw::prelude::AlertDialogExt::set_response_appearance(&dialog, "discard", adw::ResponseAppearance::Destructive);
+        adw::prelude::AlertDialogExt::add_response(&dialog, "save-as", "Save as");
+        adw::prelude::AlertDialogExt::add_response(&dialog, "save", "Save");
+        adw::prelude::AlertDialogExt::set_response_appearance(&dialog, "save", adw::ResponseAppearance::Suggested);
+        adw::prelude::AlertDialogExt::set_default_response(&dialog, Some("cancel"));
+        adw::prelude::AlertDialogExt::set_close_response(&dialog, "cancel");
+        let weak = self.downgrade();
+        adw::prelude::AlertDialogExt::connect_response(&dialog, None, move |_, response| {
+            let Some(window) = weak.upgrade() else { return };
+            let viewer = &window.imp().viewer;
+            match response {
+                "discard" => {
+                    viewer.cancel_image_edit();
+                }
+                "save" => viewer.save_image_edit(),
+                "save-as" => viewer.save_image_edit_as(),
+                _ => {}
+            }
+        });
+        adw::prelude::AdwDialogExt::present(&dialog, Some(self));
     }
 
     /// Shows the item selected in the browse view in the viewer, or returns from the viewer to the browse view. The
@@ -1187,6 +1227,10 @@ impl Window {
     fn toggle_viewer(&self) {
         let imp = self.imp();
         if imp.viewer_open.get() {
+            if imp.viewer.is_editing_image() {
+                self.request_leave_image_edit();
+                return;
+            }
             // Hide rather than close: the item stays loaded, a video pauses, and coming back does not reload it.
             imp.viewer.suspend();
             self.hide_viewer_page();
@@ -1547,12 +1591,18 @@ impl Window {
                 Scope::Video => viewer.reset_video_zoom(),
                 _ => {}
             },
-            "view.step" => match target {
-                "previous" => viewer.step(false),
-                "first" => viewer.jump(false),
-                "last" => viewer.jump(true),
-                _ => viewer.step(true),
-            },
+            "view.step" => {
+                if viewer.is_editing_image() {
+                    self.request_leave_image_edit();
+                } else {
+                    match target {
+                        "previous" => viewer.step(false),
+                        "first" => viewer.jump(false),
+                        "last" => viewer.jump(true),
+                        _ => viewer.step(true),
+                    }
+                }
+            }
             "view.close" => self.close_viewer(),
             "view.pin" => viewer.toggle_pinned(),
             "view.toggle-thumbnail-bar" => self.toggle_setting("viewer.thumbnail-bar.shown"),
@@ -1617,7 +1667,7 @@ impl Window {
             "image.compare-upscaled" => self.compare_upscaled(),
             "image.edit" => {
                 if viewer.is_editing_image() {
-                    viewer.cancel_image_edit();
+                    self.request_leave_image_edit();
                 } else {
                     viewer.begin_image_edit();
                 }
@@ -1632,11 +1682,11 @@ impl Window {
                 }
             }
             "image.edit-resize" => viewer.open_resize_dialog(),
+            "image.edit-undo" => viewer.edit_undo(),
+            "image.edit-redo" => viewer.edit_redo(),
             "image.edit-save" => viewer.save_image_edit(),
             "image.edit-save-as" => viewer.save_image_edit_as(),
-            "image.edit-cancel" => {
-                viewer.cancel_image_edit();
-            }
+            "image.edit-cancel" => self.request_leave_image_edit(),
             "video.play-pause" => viewer.toggle_playback(),
             "video.seek" => viewer.seek((value * 1_000_000.0) as i64),
             "video.chapter" => viewer.seek_chapter(target == "next"),
