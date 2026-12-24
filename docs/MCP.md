@@ -265,7 +265,7 @@ and validates `value` against the action's range before calling `actions.run`.
 
 | Tool | Args | Returns | Purpose | |
 | --- | --- | --- | --- | --- |
-| `list_actions` | `query?`, `scope?: global\|browse\|view\|image\|video\|playlist\|tree`, `limit?` | `{actions:[{name,label,description,scope,contexts,value?,target?}]}` | Find an action. Includes plugin actions. | R |
+| `list_actions` | `query?`, `scope?: global\|browse\|view\|image\|image-editor\|video\|playlist\|tree`, `limit?` | `{actions:[{name,label,description,scope,contexts,value?,target?}]}` | Find an action. Includes plugin actions. | R |
 | `run_action` | `name`, `value?: number`, `target?: string`, `context?: string` | `{}` or the plugin's result | Run any non-excluded action, optionally in a named context. Plugin actions can take up to 120 s (upscale). | W |
 | `list_plugins` | none | the `plugins.list` result | See what is loaded. | R |
 

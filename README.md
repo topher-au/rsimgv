@@ -74,7 +74,9 @@ The shared picture/video viewer, reached from browsing or the playlist.
 - Edit mode, hiding the sidebars and blurred background while editing: rotate clockwise or counter-clockwise,
   flip horizontally or vertically, crop by selection with pixel X/Y/width/height fields and common aspect
   ratios (or free), and resize by percentage or absolute size, with an aspect-ratio lock, common sizes,
-  fit-to-desktop, and a resampling filter choice. Changes are saved back to the picture's file.
+  fit-to-desktop, and a resampling filter choice. Changes stay in memory until Save writes them back to
+  the picture's file or Save As writes a new file; the editing actions have their own Image Editor
+  binding context.
 
 ### Video Viewer
 

@@ -1633,6 +1633,7 @@ impl Window {
             }
             "image.edit-resize" => viewer.open_resize_dialog(),
             "image.edit-save" => viewer.save_image_edit(),
+            "image.edit-save-as" => viewer.save_image_edit_as(),
             "image.edit-cancel" => {
                 viewer.cancel_image_edit();
             }
@@ -4028,7 +4029,11 @@ impl Window {
             vec![Scope::Browse]
         } else {
             let media = if imp.viewer.shows_video() { Scope::Video } else { Scope::Image };
-            vec![Scope::View, media]
+            let mut scopes = vec![Scope::View, media];
+            if imp.viewer.is_editing_image() {
+                scopes.push(Scope::ImageEditor);
+            }
+            scopes
         };
         if imp.playlist_panel.get().is_some_and(PlaylistPanel::has_focus) {
             scopes.push(Scope::Playlist);

@@ -507,10 +507,10 @@ fn build_tools() -> Vec<ToolDef> {
              "Take down one message shown over the window, or every message when id is left out.",
              object_schema(json!({"id": int_prop()}), &[]), false, true, true, false),
         tool("list_actions", "Find actions",
-             "Find actions for run_action by text in the name, label or description, optionally limited to a scope. Includes plugin actions. value and target are null unless the action takes one: value gives its unit and range, target its choices. contexts lists the contexts the action can act in (global, browse, view, image, video, playlist, tree), for run_action's context. Most things have a dedicated tool; use this for the rest.",
+             "Find actions for run_action by text in the name, label or description, optionally limited to a scope. Includes plugin actions. value and target are null unless the action takes one: value gives its unit and range, target its choices. contexts lists the contexts the action can act in (global, browse, view, image, image-editor, video, playlist, tree), for run_action's context. Most things have a dedicated tool; use this for the rest.",
              object_schema(json!({
                  "query": str_prop(),
-                 "scope": enum_prop(&["global", "browse", "view", "image", "video", "playlist", "tree"]),
+                 "scope": enum_prop(&["global", "browse", "view", "image", "image-editor", "video", "playlist", "tree"]),
                  "limit": {"type": "integer", "minimum": 1, "maximum": 200, "default": 50},
              }), &[]), true, false, false, false),
         tool("run_action", "Run an action",
@@ -519,7 +519,7 @@ fn build_tools() -> Vec<ToolDef> {
                  "name": str_prop(),
                  "value": {"type": "number"},
                  "target": str_prop(),
-                 "context": enum_prop(&["global", "browse", "view", "image", "video", "playlist", "tree"]),
+                 "context": enum_prop(&["global", "browse", "view", "image", "image-editor", "video", "playlist", "tree"]),
              }), &["name"]), false, false, false, false),
         tool("list_plugins", "List plugins", "List the plugins rsimgv has loaded.",
              object_schema(json!({}), &[]), true, false, false, false),
@@ -822,7 +822,7 @@ const PANEL_SETTINGS: [(&str, &str); 2] = [
     ("thumbnails", "viewer.thumbnail-bar.shown"),
     ("folder_tree", "window.sidebar.filesystem-expanded"),
 ];
-const SCOPES: [&str; 7] = ["global", "browse", "view", "image", "video", "playlist", "tree"];
+const SCOPES: [&str; 8] = ["global", "browse", "view", "image", "image-editor", "video", "playlist", "tree"];
 
 fn panel_setting(panel: &str) -> &'static str {
     PANEL_SETTINGS.iter().find(|(name, _)| *name == panel).map(|(_, key)| *key).unwrap_or("")

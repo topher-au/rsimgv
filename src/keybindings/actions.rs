@@ -20,6 +20,8 @@ pub enum Scope {
     View,
     /// Viewing a picture.
     Image,
+    /// Editing a picture in the image viewer's edit mode.
+    ImageEditor,
     /// Viewing a video.
     Video,
     /// The playlist has the focus. It applies on top of browsing or the viewer.
@@ -36,6 +38,7 @@ impl Scope {
             Scope::Browse => "browse",
             Scope::View => "view",
             Scope::Image => "image",
+            Scope::ImageEditor => "image-editor",
             Scope::Video => "video",
             Scope::Playlist => "playlist",
             Scope::Tree => "tree",
@@ -43,8 +46,16 @@ impl Scope {
     }
 
     /// Every scope, in the order the editor offers them.
-    pub const ALL: [Scope; 7] =
-        [Scope::Global, Scope::Browse, Scope::View, Scope::Image, Scope::Video, Scope::Playlist, Scope::Tree];
+    pub const ALL: [Scope; 8] = [
+        Scope::Global,
+        Scope::Browse,
+        Scope::View,
+        Scope::Image,
+        Scope::ImageEditor,
+        Scope::Video,
+        Scope::Playlist,
+        Scope::Tree,
+    ];
 
     /// The scope with the id `id`, if there is one.
     pub fn from_id(id: &str) -> Option<Scope> {
@@ -57,6 +68,7 @@ impl Scope {
             Scope::Browse => "Browsing",
             Scope::View => "Viewer",
             Scope::Image => "Picture",
+            Scope::ImageEditor => "Image Editor",
             Scope::Video => "Video",
             Scope::Playlist => "Playlist",
             Scope::Tree => "Folder Tree",
@@ -70,6 +82,7 @@ impl Scope {
             Scope::Browse => "When the file browser pane is active",
             Scope::View => "When the media viewer is active",
             Scope::Image => "When the media viewer is showing a picture",
+            Scope::ImageEditor => "When a picture is being edited in the viewer",
             Scope::Video => "When the media viewer is playing a video",
             Scope::Playlist => "When the playlist pane is active",
             Scope::Tree => "When the folder tree pane is active",
@@ -83,6 +96,7 @@ impl Scope {
             Scope::Browse => "folder-symbolic",
             Scope::View => "view-reveal-symbolic",
             Scope::Image => "image-x-generic-symbolic",
+            Scope::ImageEditor => "rsimgv-edit-symbolic",
             Scope::Video => "video-x-generic-symbolic",
             Scope::Playlist => "view-list-symbolic",
             Scope::Tree => "folder-open-symbolic",
@@ -96,17 +110,25 @@ impl Scope {
             Scope::Browse | Scope::View => 1,
             Scope::Image | Scope::Video => 2,
             Scope::Playlist | Scope::Tree => 3,
+            Scope::ImageEditor => 4,
         }
     }
 
     /// Whether a chord bound in one scope could also be pressed in the other, so binding it in both is a
     /// conflict. Global overlaps everything. Browsing, the playlist, the folder tree and the viewer are never active
-    /// together, so they do not overlap one another; the viewer overlaps the picture and video scopes inside it.
+    /// together, so they do not overlap one another; the viewer overlaps the picture and video scopes inside it,
+    /// and the image editor overlaps both the viewer and the picture it is editing.
     pub fn overlaps(self, other: Scope) -> bool {
         self == other
             || matches!(self, Scope::Global)
             || matches!(other, Scope::Global)
-            || matches!((self, other), (Scope::View, Scope::Image | Scope::Video) | (Scope::Image | Scope::Video, Scope::View))
+            || matches!(
+                (self, other),
+                (Scope::View, Scope::Image | Scope::Video | Scope::ImageEditor)
+                    | (Scope::Image | Scope::Video | Scope::ImageEditor, Scope::View)
+                    | (Scope::Image, Scope::ImageEditor)
+                    | (Scope::ImageEditor, Scope::Image)
+            )
     }
 }
 
@@ -115,6 +137,8 @@ const ANYWHERE: &[Scope] = &Scope::ALL;
 const BROWSING: &[Scope] = &[Scope::Global, Scope::Browse];
 const VIEWER: &[Scope] = &[Scope::Global, Scope::View, Scope::Image, Scope::Video];
 const PICTURE: &[Scope] = &[Scope::Global, Scope::Image];
+const PICTURE_OR_EDITOR: &[Scope] = &[Scope::Global, Scope::Image, Scope::ImageEditor];
+const IMAGE_EDITOR: &[Scope] = &[Scope::Global, Scope::ImageEditor];
 const VIDEO: &[Scope] = &[Scope::Global, Scope::Video];
 const PLAYLIST: &[Scope] = &[Scope::Global, Scope::Playlist];
 const TREE: &[Scope] = &[Scope::Global, Scope::Tree];
@@ -274,6 +298,9 @@ impl ActionInfo {
         if self.name.starts_with("view.toggle-thumbnail-bar") {
             return "Thumbnail Bar";
         }
+        if self.name.starts_with("image.edit-") {
+            return "Image Editor";
+        }
         match self.name.split_once('.').map_or(self.name, |(group, _)| group) {
             "app" | "cache" => "Application",
             "win" => "Window",
@@ -302,6 +329,7 @@ pub const GROUPS: &[(&str, &str)] = &[
     ("Thumbnail Bar", "Actions that are only effective when the Thumbnail Bar is active."),
     ("Media Viewer", "Actions that are only effective when the Media Viewer is open."),
     ("Image Viewer", "Actions that are only effective when an image is being viewed."),
+    ("Image Editor", "Actions that are only effective while a picture is being edited."),
     ("Video Viewer", "Actions that are only effective when a video is being viewed."),
     ("Playlist", "Actions that are only effective when the Playlist is active."),
     ("Folder Tree", "Actions that are only effective when the Folder Tree is active."),
@@ -968,21 +996,25 @@ pub const ACTIONS: &[ActionInfo] = &[
         .within(PICTURE, Scope::Image)
         .keys(keys!["shift+u"]),
     action("image.edit", "Edit Picture", "rsimgv-edit-symbolic", "Enter edit mode for the picture shown, hiding the sidebars and background blur, or leave it discarding changes.")
-        .within(PICTURE, Scope::Image),
+        .within(PICTURE_OR_EDITOR, Scope::Image),
     action("image.edit-rotate", "Rotate Edited Picture", "object-rotate-right-symbolic", "Turn the picture being edited by a quarter turn, clockwise or counter-clockwise.")
-        .within(PICTURE, Scope::Image)
+        .within(IMAGE_EDITOR, Scope::ImageEditor)
         .choosing(targets("Direction", "clockwise", EDIT_ROTATE_DIRECTIONS)),
     action("image.edit-flip", "Flip Edited Picture", "object-flip-horizontal-symbolic", "Mirror the picture being edited from left to right, or from top to bottom.")
-        .within(PICTURE, Scope::Image)
+        .within(IMAGE_EDITOR, Scope::ImageEditor)
         .choosing(targets("Mirror", "horizontal", EDIT_FLIP_DIRECTIONS)),
     action("image.edit-crop", "Crop Picture", "rsimgv-crop-symbolic", "Select the part of the picture being edited to keep, or stop selecting.")
-        .within(PICTURE, Scope::Image),
+        .within(IMAGE_EDITOR, Scope::ImageEditor),
     action("image.edit-resize", "Resize Picture", "rsimgv-resize-symbolic", "Change the size of the picture being edited.")
-        .within(PICTURE, Scope::Image),
-    action("image.edit-save", "Save Edited Picture", "document-save-symbolic", "Write the changes to the picture being edited over its file and leave edit mode.")
-        .within(PICTURE, Scope::Image),
+        .within(IMAGE_EDITOR, Scope::ImageEditor),
+    action("image.edit-save", "Save Edited Picture", "document-save-symbolic", "Write the changes to the picture being edited over its file and leave edit mode. Active only after a change is made.")
+        .within(IMAGE_EDITOR, Scope::ImageEditor)
+        .keys(keys!["ctrl+s"]),
+    action("image.edit-save-as", "Save Edited Picture As", "document-save-as-symbolic", "Ask where to save the picture being edited, write it there and leave edit mode. Active only after a change is made.")
+        .within(IMAGE_EDITOR, Scope::ImageEditor)
+        .keys(keys!["ctrl+shift+s"]),
     action("image.edit-cancel", "Cancel Editing", "edit-clear-symbolic", "Leave edit mode and discard the changes to the picture.")
-        .within(PICTURE, Scope::Image),
+        .within(IMAGE_EDITOR, Scope::ImageEditor),
     // Videos.
     action("video.play-pause", "Play / Pause", "media-playback-start-symbolic", "Play the video, or pause it while it plays.")
         .within(VIDEO, Scope::Video)
@@ -1357,6 +1389,7 @@ pub fn register_plugin_action(
         Scope::Browse => BROWSING,
         Scope::View => VIEWER,
         Scope::Image => PICTURE,
+        Scope::ImageEditor => IMAGE_EDITOR,
         Scope::Video => VIDEO,
         Scope::Playlist => PLAYLIST,
         Scope::Tree => TREE,
