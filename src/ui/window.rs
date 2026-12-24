@@ -4255,11 +4255,43 @@ impl Window {
         }
     }
 
-    /// Fills the viewer's visible information in again for the item shown, as what another system knows of
-    /// it changed.
-    pub fn refresh_viewer_metadata(&self) {
-        if self.viewer_is_open() {
-            self.imp().viewer.refresh_item_status();
+    /// Shows what another system now says of the file at `location` everywhere it is shown: its title, tags,
+    /// performers and rating in the browse views, its title in the playlist and thumbnail bar, and all of the
+    /// item shown in the viewer, filled in again from the file system.
+    pub fn metadata_refreshed(
+        &self,
+        location: &Location,
+        title: Option<String>,
+        tags: Vec<String>,
+        performers: Vec<String>,
+        rating: Option<u8>,
+    ) {
+        let title = title.map(|title| title.trim().to_owned()).filter(|title| !title.is_empty());
+        vfs::set_cached_remote_title(location, title.clone());
+        if let Some(store) = crate::storage::remote_info::RemoteInfo::shared() {
+            store.put(location, true, title.as_deref(), &tags, &performers, rating);
+        }
+        if let Some(entry) = crate::fs::FileStore::shared().peek(location) {
+            entry.set_title(title.clone());
+            entry.set_tags(tags.clone());
+            entry.set_performers(performers.clone());
+            entry.set_rating(rating);
+        }
+        for window in self.app_windows() {
+            for page in window.imp().tab_view.pages().iter::<adw::TabPage>().flatten() {
+                if let Ok(browse) = page.child().downcast::<BrowseView>() {
+                    browse.set_entry_title(location, title.clone());
+                    browse.set_entry_tags(location, tags.clone());
+                    browse.set_entry_performers(location, performers.clone());
+                    browse.set_entry_rating(location, rating);
+                    browse.refresh_favourites();
+                }
+            }
+            window.imp().viewer.thumbnail_bar().refresh();
+            if let Some(panel) = window.imp().playlist_panel.get() {
+                panel.refresh();
+            }
+            window.imp().viewer.refresh_item_status();
         }
     }
 

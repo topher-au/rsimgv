@@ -138,7 +138,10 @@
 //!                   Sets what is given and leaves the rest. A null rating takes the rating away. Setting views,
 //!                   watched_seconds or plays replaces the file's whole history, the one not given keeping its value.
 //!   history.list    {}                       -> {"history": [{"path", "hash", "rating", "views", "watched_seconds", "plays"}, ...]}
-//!   view.refresh_metadata {}                 -> {}   fills the viewer's visible information in again for the item shown
+//!   view.refresh_metadata {"path", "metadata": {"title", "tags", "performers", "rating"}} -> {}
+//!                   Shows what another system now says of the file at path everywhere it is shown: its title,
+//!                   tags, performers and rating in the browse views, its title in the playlist and thumbnail
+//!                   bar, and all of the item in the viewer, filled in again.
 //!   view.seek_to    {"seconds"}              -> {"position"}
 //!                   Goes to an absolute position in the video in the viewer, in seconds from its start
 //!                   (clamped to the video), unlike the video.seek action, which moves by seconds from the
@@ -403,7 +406,38 @@ pub fn handle(window: &Window, method: &str, params: &Value) -> Result<Value, Er
             Ok(json!({}))
         }
         "view.refresh_metadata" => {
-            window.refresh_viewer_metadata();
+            let location = location_param(params, "path")?;
+            let metadata = params
+                .get("metadata")
+                .and_then(Value::as_object)
+                .ok_or_else(|| Error::new("invalid_params", "the parameter metadata must be an object"))?;
+            let wrong = |field: &str| Error::new("invalid_params", format!("metadata.{field} has the wrong shape"));
+            let title = match metadata.get("title") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(title)) => Some(title.clone()),
+                Some(_) => return Err(wrong("title")),
+            };
+            let names = |field: &str| -> Result<Vec<String>, Error> {
+                match metadata.get(field) {
+                    None | Some(Value::Null) => Ok(Vec::new()),
+                    Some(Value::Array(items)) => items
+                        .iter()
+                        .map(|item| item.as_str().map(str::to_owned).ok_or_else(|| wrong(field)))
+                        .collect(),
+                    Some(_) => Err(wrong(field)),
+                }
+            };
+            let rating = match metadata.get("rating") {
+                None | Some(Value::Null) => None,
+                Some(value) => Some(
+                    value
+                        .as_u64()
+                        .filter(|rating| *rating <= 100)
+                        .ok_or_else(|| wrong("rating"))?
+                        .clamp(1, 100) as u8,
+                ),
+            };
+            window.metadata_refreshed(&location, title, names("tags")?, names("performers")?, rating);
             Ok(json!({}))
         }
         "view.seek_to" => {

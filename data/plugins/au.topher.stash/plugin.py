@@ -1517,13 +1517,13 @@ class Plugin:
         return result
 
     def refresh_media_from_stash(self, params):
-        """Refreshes what the viewer shows of a file when params name it -- Stash changed something about it
+        """Refreshes what rsimgv shows of a file when params name it -- Stash changed something about it
         (a title, tags, performers, rating, plays, time watched, the file itself) and what rsimgv holds of
         it should not stay stale. The Stash server is asked afresh for the scene or image, the fresh answer
-        takes the place of what was remembered of it, and the viewer's visible information is filled in
-        again from it. Runs on a websocket connection thread: resolving locators and asking the server
-        happen here, and refreshing the viewer hops to the main thread. The returned dict is the command
-        answer's result."""
+        takes the place of what was remembered of it, and every place rsimgv shows it is filled in again
+        from it. Runs on a websocket connection thread: resolving locators and asking the server happen
+        here, and refreshing the views hops to the main thread. The returned dict is the command answer's
+        result."""
         locator, _timestamp, _playlist = self._locator_from(params)
         target, reason = self._resolve_locator(locator)
         if target is None:
@@ -1540,12 +1540,21 @@ class Plugin:
                     "id": target.get("id"), "path": target.get("path")}
         item_kind = "scene" if kind == "s" else "image"
         try:
-            self.filesystem.refresh(kind, ident, self._addresses_of(self.current, target, locator))
+            _entry, found = self.filesystem.refresh(kind, ident, self._addresses_of(self.current, target, locator))
         except Exception as exc:
             return {"refreshed": False, "reason": str(exc), "kind": item_kind,
                     "id": ident, "path": target.get("path")}
 
-        outcome = self.ws.run_on_main_async(self._refresh_viewer_metadata, timeout=30)
+        location = (self.current.get("path") or self.current.get("uri")
+                    or target.get("path") or target.get("uri"))
+        metadata = {
+            "title": found.get("title"),
+            "tags": found.get("tags") or [],
+            "performers": found.get("performers") or [],
+            "rating": found.get("rating"),
+        }
+        outcome = self.ws.run_on_main_async(
+            lambda finish: self._refresh_viewer_metadata(location, metadata, finish), timeout=30)
         outcome["kind"] = item_kind
         outcome["id"] = ident
         outcome["path"] = target.get("path")
@@ -1633,11 +1642,11 @@ class Plugin:
                 return path
         return None
 
-    def _refresh_viewer_metadata(self, finish):
-        """Fills the viewer's visible information in again for the item shown, on the main thread, finishing
-        with the outcome."""
+    def _refresh_viewer_metadata(self, location, metadata, finish):
+        """Shows what the server now says of the item at ``location`` everywhere rsimgv shows it, on the main
+        thread, finishing with the outcome."""
         try:
-            rsimgv.host.call("view.refresh_metadata")
+            rsimgv.host.call("view.refresh_metadata", {"path": location, "metadata": metadata})
             finish({"refreshed": True})
         except Exception as exc:
             finish({"refreshed": False, "reason": str(exc)})

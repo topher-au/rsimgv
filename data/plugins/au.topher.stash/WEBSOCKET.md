@@ -475,9 +475,10 @@ Both directions use the same shape:
   file renamed or moved is still recognised as the file being shown.
 - rsimgv asks the Stash server afresh for the scene or image (by the locator's `kind`/`id`, or
   else by its `oshash` or `path`), keeps the fresh title, tags, performers, rating, plays and
-  time watched in place of what it remembered, and fills everything the viewer shows of it in
+  time watched in place of what it remembered, and fills everything it shows of the item in
   again: the status bar's title, tags, performers, size and metadata, its rating, views and
-  watched time, and the info overlay. The video is not reloaded. Stash refetches the scene's
+  watched time, the info overlay, the browse view's item, the playlist's and thumbnail bar's
+  title, and its kept remote metadata. The video is not reloaded. Stash refetches the scene's
   page and reloads its player when the refreshed scene is the one on screen.
 - The answer: `{refreshed: true, kind, id, path}` when the metadata was refreshed, or
   `{refreshed: false, reason}` -- `"no-match"` (nothing answers to the locator), `"ambiguous"`

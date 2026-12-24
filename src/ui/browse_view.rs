@@ -3081,6 +3081,18 @@ impl BrowseView {
         }
     }
 
+    /// Gives the item at `location`, if shown, this rating, as it was changed or looked up elsewhere.
+    pub fn set_entry_rating(&self, location: &Location, rating: Option<u8>) {
+        let Some(model) = self.imp().grid.model() else { return };
+        for position in 0..model.n_items() {
+            if let Some(entry) = model.item(position).and_downcast::<FileEntry>() {
+                if entry.location() == location {
+                    entry.set_rating(rating);
+                }
+            }
+        }
+    }
+
     /// Shows the name of the item at `location` again in any cell showing it, as its remote title was
     /// looked up or changed.
     pub fn refresh_entry_name(&self, location: &Location) {
