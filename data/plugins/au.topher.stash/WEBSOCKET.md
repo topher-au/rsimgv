@@ -337,8 +337,9 @@ the current item from `hello`, then follows the notifications. Stash may also se
 ## Commands: opening media in both directions
 
 Commands are how either side asks the other to act. `open_media` opens media in the receiver's
-viewer and `refresh_media` reloads a file the receiver shows after the sender changed something
-about it; both run both ways:
+viewer, `refresh_media` reloads a file the receiver shows after the sender changed something
+about it, and the `focus_tab` family brings the receiving tab to the front. `open_media` and
+`refresh_media` run both ways:
 
 ```json
 { "type": "command", "id": "cmd-3", "command": "open_media",
@@ -477,6 +478,21 @@ shape:
 - Stash sends `refresh_media` after its scene editor saves; rsimgv sends it from its **Refresh
   in Stash** action (`plugin.au.topher.stash.refresh-in-stash`) for the file in the viewer.
   Like `open_media`, these commands go to the visible Stash client, not to every one.
+
+### `focus_tab`, `focus_window`, `focus_client` -- bringing the tab forward
+
+Sent by rsimgv's **Focus Stash** action (`plugin.au.topher.stash.focus-stash`) while a Stash
+client is connected:
+
+```json
+{ "type": "command", "id": "cmd-9", "command": "focus_tab", "params": {} }
+```
+
+`focus_window` and `focus_client` are accepted as aliases. The command goes to the visible
+client like the others; the Stash Focus browser extension -- whose page hook observes the
+incoming commands -- focuses the tab that last received `open_media`, whichever tab that is.
+Stash answers `{focused: true}` once a client is reached: the answer says the command landed,
+not that the tab came forward -- the extension's background script does the focusing.
 
 ## Heartbeats and reconnecting
 
