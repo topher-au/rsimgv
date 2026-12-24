@@ -137,9 +137,13 @@ protocol -- messages, authentication, heartbeats, and the commands rsimgv sends 
 [WEBSOCKET.md](WEBSOCKET.md) in this directory, for whoever implements the Stash side.
 
 The **Open in Stash** action (in the viewer, no default key) sends Stash a command over that connection telling
-it to open its page for the media in the viewer: for a scene or image opened from Stash it names that item, and
-for a file on this computer Stash matches it itself. If Stash is not connected, the action says so instead of
-pretending.
+it to open its page for the media in the viewer, at the viewer's current position for a video: for a scene or
+image opened from Stash it names that item, and for a file on this computer it gives the absolute path, size
+and oshash for Stash to match itself. If Stash is not connected, the action says so instead of pretending.
+
+The same command runs the other way: Stash can tell rsimgv to open a media file named by absolute path,
+oshash or scene/image id, optionally at a timestamp, and rsimgv opens it there and seeks. Whoever connects can
+also run host and MCP calls, as above.
 
 ## Properties
 

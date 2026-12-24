@@ -353,7 +353,10 @@ and it runs both ways with the same shape:
   `invalid_params`. `params` may grow further fields later; receivers ignore ones they do not
   know. Today `timestamp` is the only defined playback parameter.
 - The command's `id` correlates the answer exactly as a request's does. rsimgv names its own
-  command ids `cmd-1`, `cmd-2`, ...; a sender's ids are echoed verbatim either way.
+  command ids `cmd-1`, `cmd-2`, ...; a sender's ids are echoed verbatim either way. Opening can
+  take a while -- a folder may still be listing (a large Stash category especially), and the
+  receiver retries selecting its item for up to about a minute rather than answering early --
+  so allow at least that long for a command answer, as with a request.
 
 **Whoever receives a command must answer it** with a `response` carrying its `id`, even to
 decline -- an unanswered command is invisible to the user:

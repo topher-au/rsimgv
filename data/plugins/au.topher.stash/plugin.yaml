@@ -1,8 +1,8 @@
 api: 1
 id: au.topher.stash
 name: Stash
-version: 0.8.0
-description: Browse and play the scenes and images of a Stash server, send rsimgv's ratings, play history and favourites to it, show and change its tags, performers and properties, show its titles and cover images for files on this computer, browse by its saved filters, and talk to the server over a websocket, running host and MCP calls from Stash, follow what the viewer shows, and tell Stash to open the media in the viewer.
+version: 0.9.0
+description: Browse and play the scenes and images of a Stash server, send rsimgv's ratings, play history and favourites to it, show and change its tags, performers and properties, show its titles and cover images for files on this computer, browse by its saved filters, and talk to the server over a websocket, running host and MCP calls from Stash, follow what the viewer shows, tell Stash to open the media in the viewer, and open media in rsimgv (by path, oshash or scene/image id, at a timestamp) when Stash asks.
 runtime: python
 entry: plugin.py
 startup: on-demand
