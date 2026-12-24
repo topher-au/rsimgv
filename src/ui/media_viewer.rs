@@ -435,6 +435,24 @@ fn saved_crop(settings: &FileSettings) -> Option<Option<crate::mpv::framing::Cro
     Some(rect)
 }
 
+/// The path a Save As writes to: `destination` itself, with the original picture's extension (or `.png`) when
+/// it has none. Only formats the editor can write are accepted.
+fn save_as_target(destination: &std::path::Path, original: Option<&std::path::Path>) -> Result<std::path::PathBuf, String> {
+    let mut target = destination.to_path_buf();
+    if target.extension().is_none() {
+        let extension = original
+            .and_then(std::path::Path::extension)
+            .and_then(|extension| extension.to_str())
+            .unwrap_or("png");
+        target.set_extension(extension);
+    }
+    if edit::save_format(&target).is_some() {
+        Ok(target)
+    } else {
+        Err("Save the picture as a PNG, JPEG, WebP, TIFF or BMP file".to_owned())
+    }
+}
+
 /// The edge of a `width` by `height` area nearest the point `x`, `y`, measured as a share of the area,
 /// so a wide area does not favour the top and bottom.
 pub fn nearest_side(x: f64, y: f64, width: i32, height: i32) -> gtk::PositionType {
@@ -557,6 +575,8 @@ mod imp {
         pub edit_resize_button: TemplateChild<gtk::Button>,
         #[template_child]
         pub edit_cancel_button: TemplateChild<gtk::Button>,
+        #[template_child]
+        pub edit_save_as_button: TemplateChild<gtk::Button>,
         #[template_child]
         pub edit_save_button: TemplateChild<gtk::Button>,
         #[template_child]
@@ -1200,6 +1220,14 @@ mod imp {
                 move |_| {
                     if let Some(viewer) = weak.upgrade() {
                         viewer.cancel_image_edit();
+                    }
+                }
+            });
+            self.edit_save_as_button.connect_clicked({
+                let weak = weak.clone();
+                move |_| {
+                    if let Some(viewer) = weak.upgrade() {
+                        viewer.save_image_edit_as();
                     }
                 }
             });
@@ -2375,9 +2403,9 @@ impl MediaViewer {
         }
         imp.edit_crop_button.set_sensitive(!busy);
         imp.edit_cancel_button.set_sensitive(!busy);
-        imp.edit_save_button.set_sensitive(
-            !busy && !cropping && imp.edit_state.borrow().as_ref().is_some_and(|state| state.dirty),
-        );
+        let can_save = !busy && !cropping && imp.edit_state.borrow().as_ref().is_some_and(|state| state.dirty);
+        imp.edit_save_button.set_sensitive(can_save);
+        imp.edit_save_as_button.set_sensitive(can_save);
         imp.crop_toolbar.set_sensitive(!busy);
         imp.crop_apply_button.set_sensitive(!busy);
         imp.crop_cancel_button.set_sensitive(!busy);
@@ -2603,7 +2631,8 @@ impl MediaViewer {
         self.run_edit_operation(move |raster| raster.resize(width, height, filter));
     }
 
-    /// Saves the edited picture over its file and leaves edit mode.
+    /// Saves the edited picture over its file and leaves edit mode. Only changes already made are saved;
+    /// editing itself never writes to disk.
     pub fn save_image_edit(&self) {
         let imp = self.imp();
         if !imp.edit_mode.get() || imp.edit_busy.get() || imp.canvas.is_cropping() {
@@ -2622,12 +2651,81 @@ impl MediaViewer {
             self.announce("This picture's format cannot be saved", true);
             return;
         }
+        self.write_edited_picture(raster, local, false);
+    }
+
+    /// Asks where to save the edited picture, then writes it there in the format the file name names and
+    /// leaves edit mode. The new file becomes the picture the viewer shows.
+    pub fn save_image_edit_as(&self) {
+        let imp = self.imp();
+        if !imp.edit_mode.get() || imp.edit_busy.get() || imp.canvas.is_cropping() {
+            return;
+        }
+        let Some(dirty) = imp.edit_state.borrow().as_ref().map(|state| state.dirty) else { return };
+        if !dirty {
+            return;
+        }
+        let Some(path) = self.shown_path() else { return };
+        let Some(local) = path.as_local_path().map(std::path::Path::to_path_buf) else {
+            self.announce("Only local pictures can be saved", true);
+            return;
+        };
+        let initial_name = local
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "picture.png".to_owned());
+        let filters = gio::ListStore::new::<gtk::FileFilter>();
+        let filter = gtk::FileFilter::new();
+        filter.set_name(Some("Pictures"));
+        for suffix in ["png", "jpg", "jpeg", "jpe", "webp", "tif", "tiff", "bmp"] {
+            filter.add_suffix(suffix);
+        }
+        filters.append(&filter);
+        let dialog = gtk::FileDialog::builder().title("Save Picture As").initial_name(&initial_name).filters(&filters).build();
+        if let Some(folder) = local.parent() {
+            dialog.set_initial_folder(Some(&gio::File::for_path(folder)));
+        }
+        let weak = self.downgrade();
+        let parent = self.root().and_downcast::<gtk::Window>();
+        dialog.save(parent.as_ref(), None::<&gio::Cancellable>, move |result| {
+            let Some(destination) = result.ok().and_then(|file| file.path()) else { return };
+            let Some(viewer) = weak.upgrade() else { return };
+            viewer.save_edited_picture_as(&destination);
+        });
+    }
+
+    fn save_edited_picture_as(&self, destination: &std::path::Path) {
+        let imp = self.imp();
+        if !imp.edit_mode.get() || imp.edit_busy.get() || imp.canvas.is_cropping() {
+            return;
+        }
+        let Some((raster, dirty)) = imp.edit_state.borrow().as_ref().map(|state| (state.raster.clone(), state.dirty)) else { return };
+        if !dirty {
+            return;
+        }
+        let current = self.shown_path().and_then(|path| path.as_local_path().map(std::path::Path::to_path_buf));
+        let destination = match save_as_target(destination, current.as_deref()) {
+            Ok(destination) => destination,
+            Err(err) => {
+                self.announce(&err, true);
+                return;
+            }
+        };
+        let switch_to_saved = current.as_deref() != Some(destination.as_path());
+        self.write_edited_picture(raster, destination, switch_to_saved);
+    }
+
+    /// Writes `raster` to `destination` on a worker thread. With `switch_to_saved`, the viewer then shows the
+    /// saved file in place of the one it was editing.
+    fn write_edited_picture(&self, raster: Raster, destination: std::path::PathBuf, switch_to_saved: bool) {
+        let imp = self.imp();
         imp.edit_busy.set(true);
         self.update_edit_controls();
         let generation = imp.edit_generation.get();
         let weak = self.downgrade();
+        let target = destination.clone();
         glib::spawn_future_local(async move {
-            let result = gio::spawn_blocking(move || raster.save(&local))
+            let result = gio::spawn_blocking(move || raster.save(&target))
                 .await
                 .unwrap_or_else(|_| Err("the picture could not be saved".to_owned()));
             let Some(viewer) = weak.upgrade() else { return };
@@ -2638,18 +2736,11 @@ impl MediaViewer {
             imp.edit_busy.set(false);
             match result {
                 Ok(()) => {
-                    let raster = imp.edit_state.borrow().as_ref().map(|state| state.raster.clone());
-                    imp.edit_state.take();
-                    imp.edit_original.take();
-                    viewer.leave_edit_chrome();
-                    if let Some(raster) = raster {
-                        imp.canvas.set_texture(Some(raster.texture()));
-                        imp.canvas.set_orientation(Orientation::default());
-                        imp.canvas.set_fit(Fit::Window);
+                    if switch_to_saved {
+                        viewer.finish_save_as(destination);
+                    } else {
+                        viewer.finish_save_in_place();
                     }
-                    imp.prefetched.borrow_mut().clear();
-                    viewer.reload();
-                    viewer.announce("Saved changes to the picture", false);
                 }
                 Err(err) => {
                     viewer.announce(&format!("Could not save the picture: {err}"), true);
@@ -2657,6 +2748,47 @@ impl MediaViewer {
                 }
             }
         });
+    }
+
+    fn finish_save_in_place(&self) {
+        let imp = self.imp();
+        let raster = imp.edit_state.borrow().as_ref().map(|state| state.raster.clone());
+        imp.edit_state.take();
+        imp.edit_original.take();
+        self.leave_edit_chrome();
+        if let Some(raster) = raster {
+            imp.canvas.set_texture(Some(raster.texture()));
+            imp.canvas.set_orientation(Orientation::default());
+            imp.canvas.set_fit(Fit::Window);
+        }
+        imp.prefetched.borrow_mut().clear();
+        self.reload();
+        self.announce("Saved changes to the picture", false);
+    }
+
+    fn finish_save_as(&self, destination: std::path::PathBuf) {
+        let imp = self.imp();
+        let index = imp.index.get();
+        let original = imp.edit_original.borrow_mut().take();
+        imp.edit_state.take();
+        self.leave_edit_chrome();
+        // Restore the old picture before releasing it, so its own view settings and watch time are saved
+        // as they were, rather than the edited copy's.
+        if let Some(original) = original {
+            imp.canvas.set_texture(Some(original.texture));
+            imp.canvas.set_orientation(original.orientation);
+            imp.canvas.restore(original.placement);
+            imp.canvas.set_underlay(imp.blurred_background.get());
+        }
+        self.release();
+        if let Some(slot) = imp.paths.borrow_mut().get_mut(index) {
+            *slot = Location::local(&destination);
+        }
+        let paths = imp.paths.borrow().clone();
+        imp.thumbnail_bar.set_paths(&paths);
+        imp.prefetched.borrow_mut().clear();
+        self.load(index);
+        self.announce(&format!("Saved picture as {}", destination.display()), false);
     }
 
     /// Zooms the picture shown in, or out.

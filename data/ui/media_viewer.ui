@@ -152,9 +152,17 @@
                       </object>
                     </child>
                     <child>
+                      <object class="GtkButton" id="edit_save_as_button">
+                        <property name="icon-name">document-save-as-symbolic</property>
+                        <property name="tooltip-text">Save changes to a new picture file</property>
+                        <property name="sensitive">false</property>
+                      </object>
+                    </child>
+                    <child>
                       <object class="GtkButton" id="edit_save_button">
                         <property name="icon-name">document-save-symbolic</property>
                         <property name="tooltip-text">Save changes to the picture</property>
+                        <property name="sensitive">false</property>
                         <style><class name="suggested-action"/></style>
                       </object>
                     </child>
