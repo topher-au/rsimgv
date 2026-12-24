@@ -10,6 +10,156 @@ pub struct Quality {
     pub sharpen: bool,
 }
 
+/// The filter the image editor's resize tool resamples with.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ResizeFilter {
+    Nearest,
+    Bilinear,
+    #[default]
+    Bicubic,
+    Lanczos,
+}
+
+impl ResizeFilter {
+    pub fn name(self) -> &'static str {
+        match self {
+            ResizeFilter::Nearest => "nearest",
+            ResizeFilter::Bilinear => "bilinear",
+            ResizeFilter::Bicubic => "bicubic",
+            ResizeFilter::Lanczos => "lanczos",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            ResizeFilter::Nearest => "Nearest Neighbour",
+            ResizeFilter::Bilinear => "Bilinear",
+            ResizeFilter::Bicubic => "Bicubic",
+            ResizeFilter::Lanczos => "Lanczos",
+        }
+    }
+
+    pub fn from_name(name: &str) -> Option<Self> {
+        [ResizeFilter::Nearest, ResizeFilter::Bilinear, ResizeFilter::Bicubic, ResizeFilter::Lanczos]
+            .into_iter()
+            .find(|filter| filter.name() == name)
+    }
+}
+
+/// `pixels`, a premultiplied RGBA picture `width` by `height`, resized to `out_width` by `out_height` with `filter`.
+/// The result is premultiplied RGBA, one row after another with no padding.
+pub fn resize(pixels: &[u8], width: i32, height: i32, out_width: i32, out_height: i32, filter: ResizeFilter) -> Result<Vec<u8>, String> {
+    if width < 1 || height < 1 || out_width < 1 || out_height < 1 {
+        return Err("the picture and its new size must both be at least 1 by 1 pixel".to_owned());
+    }
+    let (src_w, src_h) = (width as usize, height as usize);
+    let needed = src_w.checked_mul(src_h).and_then(|pixels| pixels.checked_mul(4)).ok_or_else(|| "the picture is too large".to_owned())?;
+    if pixels.len() < needed {
+        return Err("the picture has fewer pixels than its size says".to_owned());
+    }
+    let (dst_w, dst_h) = (out_width as usize, out_height as usize);
+    if filter == ResizeFilter::Nearest {
+        let mut out = vec![0u8; dst_w * dst_h * 4];
+        for dy in 0..dst_h {
+            let sy = (((dy as f64 + 0.5) * src_h as f64 / dst_h as f64).floor() as usize).min(src_h - 1);
+            for dx in 0..dst_w {
+                let sx = (((dx as f64 + 0.5) * src_w as f64 / dst_w as f64).floor() as usize).min(src_w - 1);
+                let from = (sy * src_w + sx) * 4;
+                let to = (dy * dst_w + dx) * 4;
+                out[to..to + 4].copy_from_slice(&pixels[from..from + 4]);
+            }
+        }
+        return Ok(out);
+    }
+    let x_taps = filtered_axis_taps(src_w, dst_w, filter);
+    let y_taps = filtered_axis_taps(src_h, dst_h, filter);
+
+    let mut across = vec![0f32; dst_w * src_h * 4];
+    for sy in 0..src_h {
+        let src_row = &pixels[sy * src_w * 4..(sy + 1) * src_w * 4];
+        let dst_row = &mut across[sy * dst_w * 4..(sy + 1) * dst_w * 4];
+        for (dx, taps) in x_taps.iter().enumerate() {
+            let mut acc = [0f32; 4];
+            for &(index, weight) in taps {
+                let pixel = &src_row[index * 4..index * 4 + 4];
+                for channel in 0..4 {
+                    acc[channel] += pixel[channel] as f32 * weight;
+                }
+            }
+            dst_row[dx * 4..dx * 4 + 4].copy_from_slice(&acc);
+        }
+    }
+    let mut resized = vec![0u8; dst_w * dst_h * 4];
+    for (dy, taps) in y_taps.iter().enumerate() {
+        for dx in 0..dst_w {
+            let mut acc = [0f32; 4];
+            for &(index, weight) in taps {
+                let pixel = &across[(index * dst_w + dx) * 4..(index * dst_w + dx) * 4 + 4];
+                for channel in 0..4 {
+                    acc[channel] += pixel[channel] * weight;
+                }
+            }
+            for channel in 0..4 {
+                resized[(dy * dst_w + dx) * 4 + channel] = acc[channel].round().clamp(0.0, 255.0) as u8;
+            }
+        }
+    }
+    Ok(resized)
+}
+
+/// The source pixels each destination pixel along an axis is made from under `filter`, with the filter widened
+/// as it shrinks the picture so it does not alias.
+fn filtered_axis_taps(src_len: usize, dst_len: usize, filter: ResizeFilter) -> Vec<Vec<(usize, f32)>> {
+    let scale = src_len as f64 / dst_len as f64;
+    let (support, kernel): (f64, fn(f64) -> f64) = match filter {
+        ResizeFilter::Bilinear => (1.0, |x| (1.0 - x.abs()).max(0.0)),
+        ResizeFilter::Bicubic => (2.0, cubic_weight),
+        ResizeFilter::Lanczos => (3.0, lanczos_weight),
+        ResizeFilter::Nearest => (0.0, |_| 0.0),
+    };
+    let filter_scale = scale.max(1.0);
+    let reach = support * filter_scale;
+    (0..dst_len)
+        .map(|dst| {
+            let centre = (dst as f64 + 0.5) * scale - 0.5;
+            let first = (centre - reach).floor() as i32;
+            let last = (centre + reach).ceil() as i32;
+            let mut taps: Vec<(usize, f32)> = Vec::new();
+            let mut total = 0.0;
+            for index in first..=last {
+                let weight = kernel((f64::from(index) - centre) / filter_scale);
+                if weight != 0.0 {
+                    let clamped = index.clamp(0, src_len as i32 - 1) as usize;
+                    taps.push((clamped, weight as f32));
+                    total += weight;
+                }
+            }
+            if total.abs() > f64::EPSILON {
+                for (_, weight) in &mut taps {
+                    *weight = (f64::from(*weight) / total) as f32;
+                }
+            } else {
+                let nearest = centre.round().clamp(0.0, src_len as f64 - 1.0) as usize;
+                taps.push((nearest, 1.0));
+            }
+            taps
+        })
+        .collect()
+}
+
+/// The Lanczos kernel with three lobes.
+fn lanczos_weight(distance: f64) -> f64 {
+    let distance = distance.abs();
+    if distance < 1e-12 {
+        return 1.0;
+    }
+    if distance >= 3.0 {
+        return 0.0;
+    }
+    let pi_x = std::f64::consts::PI * distance;
+    (pi_x.sin() / pi_x) * ((pi_x / 3.0).sin() / (pi_x / 3.0))
+}
+
 /// How much of the blur an unsharp mask takes away, and how wide that blur is, in pixels.
 const SHARPEN_AMOUNT: f32 = 0.6;
 const SHARPEN_SIGMA: f32 = 1.0;
