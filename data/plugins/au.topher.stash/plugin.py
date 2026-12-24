@@ -1447,6 +1447,10 @@ class Plugin:
         if target is None:
             return {"opened": False, "reason": reason, "timestamp_applied": False,
                     "kind": locator.get("kind"), "id": locator.get("id")}
+        # The same file may already be showing addressed another way (see _resident_where):
+        # remember the form it is held in, so opening it again links and seeks it in place
+        # instead of loading it afresh from the resolved form.
+        target["resident_where"] = self._resident_where(target)
         plan = self._playlist_plan(locator, target, playlist) if playlist else None
         outcome = self.ws.run_on_main_async(
             lambda finish: self._open_attempts(target, timestamp, finish, plan), timeout=75)
@@ -1502,6 +1506,28 @@ class Plugin:
                 and current.get("kind") == target.get("kind")
                 and current.get("id") == target.get("id"))
 
+    def _resident_where(self, target):
+        """Where the file the viewer already shows is addressed, where it is the file target
+        names in another form: streamed from Stash where the target resolved to the copy on this
+        computer (or the other way round), or in a gallery folder rather than its category. The
+        same scene by kind/id, the same local path, or -- for a local showing of a streamed
+        target -- the same oshash. None where what is showing is a different file (or nothing).
+        Runs on a connection thread; hashing a local showing reads its first and last 64 KiB."""
+        current = self.current
+        if not current:
+            return None
+        if self._same_file(current, target):
+            return current.get("path") or current.get("uri")
+        path, wanted = current.get("path"), target.get("oshash")
+        if path and wanted and os.path.isfile(path):
+            try:
+                found = oshash(path, os.path.getsize(path))
+            except Exception:
+                found = None
+            if found is not None and f"{found:016x}" == str(wanted).lower():
+                return path
+        return None
+
     def _reload_viewer(self, finish):
         """Reloads the viewer's video on the main thread, finishing with the outcome."""
         try:
@@ -1525,7 +1551,19 @@ class Plugin:
             else:
                 entries.append((index, resolved))
 
+        # The opened item may already be showing in another form -- streamed from Stash where it
+        # resolved to the copy on this computer, or the other way round, or in a gallery folder
+        # rather than its category. Queue it in the form the viewer holds it, so linking the
+        # playlist to what is showing needs no reload; it is the same file either way.
+        resident_where = target.get("resident_where")
+
         def where_of(one):
+            if resident_where and (
+                    (one.get("kind") is not None and one.get("kind") == target.get("kind")
+                     and one.get("id") == target.get("id"))
+                    or (one.get("path") and one.get("path") == target.get("path"))
+                    or one.get("uri") == target.get("uri")):
+                return resident_where
             return one.get("path") or one.get("uri")
 
         # One entry per place: the same file named twice is one playlist item.
@@ -1741,7 +1779,7 @@ class Plugin:
         return pools
 
     @staticmethod
-    def _local_target(path, kind=None, ident=None):
+    def _local_target(path, kind=None, ident=None, oshash_value=None):
         return {
             "folder": os.path.dirname(path) or "/",
             "name": os.path.basename(path),
@@ -1749,6 +1787,7 @@ class Plugin:
             "id": ident,
             "path": path,
             "uri": "file://" + urllib.parse.quote(path),
+            "oshash": oshash_value,
             "fail_reason": "no-match",
         }
 
@@ -1756,7 +1795,7 @@ class Plugin:
         """Where an identified-by-id item is opened from: its copy on this computer when it has one, else
         its address in the Stash tree (whose folder is its category, and whose name the entry gives)."""
         if local:
-            return self._local_target(local, kind, ident)
+            return self._local_target(local, kind, ident, entry.get("oshash"))
         letter = "s" if kind == "scene" else "i"
         category = "Scenes" if letter == "s" else "Images"
         name = entry.get("name") or f"[{letter}{ident}]"
@@ -1767,6 +1806,7 @@ class Plugin:
             "id": ident,
             "path": None,
             "uri": SCHEME_ROOT + category + "/" + urllib.parse.quote(name),
+            "oshash": entry.get("oshash"),
             "fail_reason": "not-found",
         }
         return target
@@ -1778,7 +1818,9 @@ class Plugin:
         ident = str(item.get("id"))
         server_path = held.get("path")
         if server_path and os.path.isfile(server_path):
-            return self._local_target(server_path, kind, ident)
+            held_hash = next((str(f.get("value")).lower() for f in held.get("fingerprints") or []
+                              if f.get("type") == "oshash" and f.get("value")), None)
+            return self._local_target(server_path, kind, ident, held_hash)
         entry = file_entry(letter, item)
         return self._target(kind, ident, None, entry or {"name": f"[{letter}{ident}]"})
 
@@ -1918,13 +1960,21 @@ class Plugin:
         def showing_target(info):
             """Whether the viewer already shows the opened item: the same file name in the same
             folder (its directory, where the viewer names one), so another file that merely
-            shares the name elsewhere is not taken for it."""
-            if not info or info.get("filename") != name:
+            shares the name elsewhere is not taken for it; or the same file addressed another
+            way (streamed where it resolved to the copy on this computer, or the other way
+            round), which the command's resolution recognised in target's resident_where."""
+            if not info:
                 return False
-            directory = info.get("directory")
-            if directory and folder:
-                return str(directory).rstrip("/") == str(folder).rstrip("/")
-            return True
+            if info.get("filename") == name:
+                directory = info.get("directory")
+                if not directory or not folder or str(directory).rstrip("/") == str(folder).rstrip("/"):
+                    return True
+            resident = target.get("resident_where")
+            if resident:
+                held = urllib.parse.unquote(str(resident).rstrip("/").rsplit("/", 1)[-1])
+                if info.get("filename") == held:
+                    return True
+            return False
 
         def playlist_stage():
             """Starts the command's queue playing from the opened item: playlist.play once, then step to
@@ -1963,11 +2013,13 @@ class Plugin:
             left alone."""
             try:
                 held = rsimgv.host.call("playlist.get") or {}
-                current_paths = [item.get("path") for item in held.get("items") or []
-                                 if isinstance(item, dict)]
+                # Spellings differ by sender (a quote here escapes what rsimgv leaves bare, and
+                # the other way round); compare the names the paths denote.
+                current_paths = [urllib.parse.unquote(item.get("path") or "")
+                                 for item in held.get("items") or [] if isinstance(item, dict)]
             except Exception:
                 current_paths = None
-            if current_paths == playlist["paths"]:
+            if current_paths == [urllib.parse.unquote(path) for path in playlist["paths"]]:
                 if showing_target(info):
                     try:
                         rsimgv.host.call("playlist.set_current", {"index": playlist["current"]})
@@ -1975,18 +2027,19 @@ class Plugin:
                         pass
             else:
                 try:
-                    rsimgv.host.call("playlist.replace",
-                                     {"paths": playlist["paths"], "current": playlist["current"]})
+                    replaced = rsimgv.host.call("playlist.replace",
+                                                {"paths": playlist["paths"], "current": playlist["current"]}) or {}
+                    state["playlist_changed"] = bool(replaced.get("changed"))
                 except Exception:
                     # An rsimgv without playlist.replace: clear and re-add, then put the
                     # playlist on the opened item.
                     rsimgv.host.call("playlist.clear", {})
                     rsimgv.host.call("playlist.add", {"paths": playlist["paths"]})
+                    state["playlist_changed"] = True
                     try:
                         rsimgv.host.call("playlist.set_current", {"index": playlist["current"]})
                     except Exception:
                         pass
-                state["playlist_changed"] = True
             state["playlist_set"] = True
 
         def attempt():
