@@ -4255,6 +4255,14 @@ impl Window {
         }
     }
 
+    /// Fills the viewer's visible information in again for the item shown, as what another system knows of
+    /// it changed.
+    pub fn refresh_viewer_metadata(&self) {
+        if self.viewer_is_open() {
+            self.imp().viewer.refresh_item_status();
+        }
+    }
+
     /// Goes to an absolute position in the video the viewer shows, 'micros' from its start, and gives where
     /// it lands; 'None' when the viewer is closed or shows a picture.
     pub fn seek_viewer_to(&self, micros: i64) -> Option<i64> {

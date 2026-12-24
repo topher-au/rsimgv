@@ -400,6 +400,12 @@ class StashSync:
 
     # ---- Finding the scene
 
+    def forget(self, where):
+        """Drops what was remembered of the scene the file at ``where`` is, so it is matched again."""
+        with self.lock:
+            for key in [key for key in self.known if key[0] == where]:
+                del self.known[key]
+
     def find_scene(self, where):
         """The id of the scene that the file at ``where`` is, or None. A ``stash:///`` address names its scene."""
         named = self.scene_of_uri(where)

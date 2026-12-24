@@ -281,7 +281,7 @@ and validates `value` against the action's range before calling `actions.run`.
 | `history.set` | Writing views, plays and watched seconds would falsify the history; a rating on the item in view goes through `rate_item` instead. |
 | `tabs.files`, `tabs.select`, `tabs.current` | `list_files`, `select_file` and `get_status` cover the selected tab; revisit if multi-tab work matters. |
 | `window.set_show_sidebar` | UI chrome. |
-| `upscaled.path`, `view.reload` | Internal/plugin plumbing. |
+| `upscaled.path`, `view.reload`, `view.refresh_metadata` | Internal/plugin plumbing. |
 | `call_method` (tool) | Opt-in only, see above. |
 
 ### Settings keys

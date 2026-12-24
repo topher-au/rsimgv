@@ -138,6 +138,7 @@
 //!                   Sets what is given and leaves the rest. A null rating takes the rating away. Setting views,
 //!                   watched_seconds or plays replaces the file's whole history, the one not given keeping its value.
 //!   history.list    {}                       -> {"history": [{"path", "hash", "rating", "views", "watched_seconds", "plays"}, ...]}
+//!   view.refresh_metadata {}                 -> {}   fills the viewer's visible information in again for the item shown
 //!   view.seek_to    {"seconds"}              -> {"position"}
 //!                   Goes to an absolute position in the video in the viewer, in seconds from its start
 //!                   (clamped to the video), unlike the video.seek action, which moves by seconds from the
@@ -399,6 +400,10 @@ pub fn handle(window: &Window, method: &str, params: &Value) -> Result<Value, Er
         }
         "view.reload" => {
             window.reload_viewer();
+            Ok(json!({}))
+        }
+        "view.refresh_metadata" => {
+            window.refresh_viewer_metadata();
             Ok(json!({}))
         }
         "view.seek_to" => {

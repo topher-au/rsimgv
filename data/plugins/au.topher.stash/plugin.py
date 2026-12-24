@@ -370,6 +370,38 @@ class StashFilesystem:
                 self.files.clear()
             self.files[kind, str(number)] = (time.monotonic(), entry)
 
+    def refresh(self, kind, number, uris=()):
+        """Asks the server afresh what it says of the scene or image ``kind``/``number`` -- what ``stat``
+        shows and what ``enrich`` gives -- keeps both answers where ``stat`` and ``enrich`` will find them in
+        place of what was remembered, and returns them. Raises when the server cannot be asked or has no such
+        item. The old answers stay in place when asking fails."""
+        if kind == "s":
+            operation = "findScene"
+            fields = SCENE_FIELDS + " play_count play_duration play_history"
+        else:
+            operation = "findImage"
+            fields = IMAGE_FIELDS
+        item = self.server.query(f"query($id: ID) {{ {operation}(id: $id) {{ {fields} }} }}", {"id": number})[operation]
+        entry = file_entry(kind, item) if item else None
+        if entry is None:
+            raise FileNotFoundError(f"Stash has no file for {kind}{number}")
+        found = self.enrich_found(kind, item)
+        with self.lock:
+            if len(self.files) >= MAX_REMEMBERED:
+                self.files.clear()
+            self.files[(kind, str(number))] = (time.monotonic(), entry)
+            if len(self.enriched) >= MAX_REMEMBERED:
+                self.enriched.clear()
+            self.enriched[(kind, str(number))] = (time.monotonic(), found)
+            for uri in uris:
+                if uri:
+                    self.misses.pop(uri, None)
+        if self.sync is not None:
+            for uri in uris:
+                if uri:
+                    self.sync.forget(uri)
+        return entry, dict(found)
+
     def pages(self, operation, field, fields, filter_name=None, criteria=None, find_filter=None):
         """Every item a find query gives, asked for a page at a time. ``find_filter`` is a saved filter's, whose
         search and sorting are kept and whose paging is replaced by this one's."""
@@ -499,17 +531,22 @@ class StashFilesystem:
             yield from self.media("s", criteria)
         yield from self.media("i", criteria)
 
+    def _query_entry(self, kind, number):
+        """Asks the server what it says of a file, as ``entry`` gives it, without keeping the answer."""
+        operation, fields = ("findScene", SCENE_FIELDS) if kind == "s" else ("findImage", IMAGE_FIELDS)
+        item = self.server.query(f"query($id: ID) {{ {operation}(id: $id) {{ {fields} }} }}", {"id": number})[operation]
+        entry = file_entry(kind, item) if item else None
+        if entry is None:
+            raise FileNotFoundError(f"Stash has no file for {kind}{number}")
+        return entry
+
     def entry(self, kind, number, any_age=False):
         """What Stash says of a file. With ``any_age``, whatever it said before will do, however long ago."""
         with self.lock:
             known = self.files.get((kind, number))
         if known and (any_age or time.monotonic() - known[0] < FRESH_SECONDS):
             return known[1]
-        operation, fields = ("findScene", SCENE_FIELDS) if kind == "s" else ("findImage", IMAGE_FIELDS)
-        item = self.server.query(f"query($id: ID) {{ {operation}(id: $id) {{ {fields} }} }}", {"id": number})[operation]
-        entry = file_entry(kind, item) if item else None
-        if entry is None:
-            raise FileNotFoundError(f"Stash has no file for {kind}{number}")
+        entry = self._query_entry(kind, number)
         self.remember(kind, number, entry)
         return entry
 
@@ -596,6 +633,31 @@ class StashFilesystem:
                 self.misses.clear()
             self.misses[uri] = time.monotonic()
 
+    def _query_enriched(self, kind, number):
+        """Asks the server what it says of the scene or image, as ``enrich`` gives it, without keeping the
+        answer. None when the server has no such item. Raises what asking raises."""
+        if kind == "s":
+            operation = "findScene"
+            fields = ("id title rating100 play_count play_duration play_history tags { id name } "
+                      "performers { id name } files { path }")
+        else:
+            operation = "findImage"
+            fields = "id title rating100 tags { id name } performers { id name } visual_files { ... on ImageFile { path } ... on VideoFile { path } }"
+        item = self.server.query(f"query($id: ID) {{ {operation}(id: $id) {{ {fields} }} }}", {"id": number})[operation]
+        if item is None:
+            return None
+        history = item.get("play_history") or []
+        files = item.get("files" if kind == "s" else "visual_files") or []
+        extension = os.path.splitext(basename(files[0].get("path")))[1] if files else ""
+        return {
+            "title": given_title(item, extension),
+            "tags": [tag["name"] for tag in item.get("tags") or [] if tag.get("name")],
+            "performers": [p["name"] for p in item.get("performers") or [] if p.get("name")],
+            "rating": item.get("rating100"),
+            "views": item.get("play_count") or len(history),
+            "watched_seconds": float(item.get("play_duration") or 0),
+        }
+
     def enrich(self, uri):
         """What the server knows of the file at ``uri``, wherever it is: its title, tags, performers, rating, plays
         and time watched, as a dictionary, or None if the server has no scene or image that is this file. A file on
@@ -623,32 +685,14 @@ class StashFilesystem:
             known = self.enriched.get(key)
         if known and time.monotonic() - known[0] < FRESH_SECONDS:
             return dict(known[1])
-        if kind == "s":
-            operation = "findScene"
-            fields = ("id title rating100 play_count play_duration play_history tags { id name } "
-                      "performers { id name } files { path }")
-        else:
-            operation = "findImage"
-            fields = "id title rating100 tags { id name } performers { id name } visual_files { ... on ImageFile { path } ... on VideoFile { path } }"
         try:
-            item = self.server.query(f"query($id: ID) {{ {operation}(id: $id) {{ {fields} }} }}", {"id": number})[operation]
+            found = self._query_enriched(kind, number)
         except Exception:
             self.miss(uri)
             return None
-        if item is None:
+        if found is None:
             self.miss(uri)
             return None
-        history = item.get("play_history") or []
-        files = item.get("files" if kind == "s" else "visual_files") or []
-        extension = os.path.splitext(basename(files[0].get("path")))[1] if files else ""
-        found = {
-            "title": given_title(item, extension),
-            "tags": [tag["name"] for tag in item.get("tags") or [] if tag.get("name")],
-            "performers": [p["name"] for p in item.get("performers") or [] if p.get("name")],
-            "rating": item.get("rating100"),
-            "views": item.get("play_count") or len(history),
-            "watched_seconds": float(item.get("play_duration") or 0),
-        }
         with self.lock:
             if len(self.enriched) >= MAX_REMEMBERED:
                 self.enriched.clear()
@@ -1424,8 +1468,9 @@ class Plugin:
     # ---- Commands from Stash over the websocket
 
     def handle_ws_command(self, command, params):
-        """Runs a command Stash sent over the websocket, on a connection thread, and answers it. open_media
-        is the only one: open the media it names in the viewer, at its timestamp when one is given."""
+        """Runs a command Stash sent over the websocket, on a connection thread, and answers it: open_media
+        opens the media it names in the viewer, at its timestamp when one is given; refresh_media refreshes
+        what the viewer holds of the item it names from the server."""
         if command == "open_media":
             return self.open_media_from_stash(params)
         if command == "refresh_media":
@@ -1472,10 +1517,13 @@ class Plugin:
         return result
 
     def refresh_media_from_stash(self, params):
-        """Reloads the file the viewer shows when params name it -- Stash changed something about it (a title,
-        a thumbnail, the file itself) and what the viewer holds should not stay stale. Runs on a websocket
-        connection thread: resolving locators may ask the Stash server, and reloading hops to the main
-        thread. The returned dict is the command answer's result."""
+        """Refreshes what the viewer shows of a file when params name it -- Stash changed something about it
+        (a title, tags, performers, rating, plays, time watched, the file itself) and what rsimgv holds of
+        it should not stay stale. The Stash server is asked afresh for the scene or image, the fresh answer
+        takes the place of what was remembered of it, and the viewer's visible information is filled in
+        again from it. Runs on a websocket connection thread: resolving locators and asking the server
+        happen here, and refreshing the viewer hops to the main thread. The returned dict is the command
+        answer's result."""
         locator, _timestamp, _playlist = self._locator_from(params)
         target, reason = self._resolve_locator(locator)
         if target is None:
@@ -1486,11 +1534,68 @@ class Plugin:
             return {"refreshed": False, "reason": "not-shown", "kind": target.get("kind"),
                     "id": target.get("id"), "path": target.get("path")}
 
-        outcome = self.ws.run_on_main_async(self._reload_viewer, timeout=30)
-        outcome["kind"] = target.get("kind")
-        outcome["id"] = target.get("id")
+        kind, ident, reason = self._item_identity(locator, target)
+        if kind is None:
+            return {"refreshed": False, "reason": reason, "kind": target.get("kind"),
+                    "id": target.get("id"), "path": target.get("path")}
+        item_kind = "scene" if kind == "s" else "image"
+        try:
+            self.filesystem.refresh(kind, ident, self._addresses_of(self.current, target, locator))
+        except Exception as exc:
+            return {"refreshed": False, "reason": str(exc), "kind": item_kind,
+                    "id": ident, "path": target.get("path")}
+
+        outcome = self.ws.run_on_main_async(self._refresh_viewer_metadata, timeout=30)
+        outcome["kind"] = item_kind
+        outcome["id"] = ident
         outcome["path"] = target.get("path")
         return outcome
+
+    def _item_identity(self, locator, target):
+        """The kind letter (``s`` or ``i``) and id of the Stash item the file is, or (None, None, reason) where
+        the server does not settle on one: from the target when it names one, else asking the server by the
+        locator's oshash and then its path, as resolving the locator does without taking a local file as
+        the answer."""
+        kind, ident = target.get("kind"), target.get("id")
+        if kind is not None and ident is not None:
+            return ("s" if kind == "scene" else "i"), str(ident), None
+        if locator.get("oshash"):
+            pool = self._narrow(self._items_by_oshash(locator["oshash"]), locator)
+            found, reason = self._one_of(pool, locator)
+            if found is not None and found.get("kind") is not None:
+                return ("s" if found["kind"] == "scene" else "i"), str(found["id"]), None
+            if reason == "ambiguous":
+                return None, None, reason
+        path = locator.get("path") or target.get("path")
+        if path:
+            size = locator.get("size")
+            if size is None and os.path.isfile(path):
+                try:
+                    size = os.path.getsize(path)
+                except OSError:
+                    size = None
+            pool = self._items_by_path(path, size)
+            found, reason = self._one_of(pool, locator)
+            if found is not None and found.get("kind") is not None:
+                return ("s" if found["kind"] == "scene" else "i"), str(found["id"]), None
+            if reason == "ambiguous":
+                return None, None, reason
+        return None, None, "no-match"
+
+    @staticmethod
+    def _addresses_of(*media):
+        """Every address the media may be known by, so what was remembered of them is forgotten."""
+        uris = set()
+        for item in media:
+            if not isinstance(item, dict):
+                continue
+            for key in ("path", "uri"):
+                value = item.get(key)
+                if isinstance(value, str) and value:
+                    uris.add(value)
+                    if value.startswith("/"):
+                        uris.add("file://" + urllib.parse.quote(value))
+        return uris
 
     @staticmethod
     def _same_file(current, target):
@@ -1528,10 +1633,11 @@ class Plugin:
                 return path
         return None
 
-    def _reload_viewer(self, finish):
-        """Reloads the viewer's video on the main thread, finishing with the outcome."""
+    def _refresh_viewer_metadata(self, finish):
+        """Fills the viewer's visible information in again for the item shown, on the main thread, finishing
+        with the outcome."""
         try:
-            rsimgv.host.call("actions.run", {"name": "video.reload"})
+            rsimgv.host.call("view.refresh_metadata")
             finish({"refreshed": True})
         except Exception as exc:
             finish({"refreshed": False, "reason": str(exc)})

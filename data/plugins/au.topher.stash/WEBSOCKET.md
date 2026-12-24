@@ -337,9 +337,9 @@ the current item from `hello`, then follows the notifications. Stash may also se
 ## Commands: opening media in both directions
 
 Commands are how either side asks the other to act. `open_media` opens media in the receiver's
-viewer, `refresh_media` reloads a file the receiver shows after the sender changed something
-about it, and the `focus_tab` family brings the receiving tab to the front. `open_media` and
-`refresh_media` run both ways:
+viewer, `refresh_media` refreshes what the receiver shows of a file after the sender changed
+something about it, and the `focus_tab` family brings the receiving tab to the front.
+`open_media` and `refresh_media` run both ways:
 
 ```json
 { "type": "command", "id": "cmd-3", "command": "open_media",
@@ -457,12 +457,12 @@ form to prefer. It is under the same authentication as everything else on this s
 can connect (loopback, token when set) can ask rsimgv to open files -- see the security notes
 at the top.
 
-### `refresh_media` -- reloading a file the other side changed
+### `refresh_media` -- refreshing what the other side shows of a changed file
 
 Sent when something about a media file changed on the sender's side -- Stash's scene editor
-saving a new title, thumbnail or file; rsimgv's viewer holding a file Stash has since changed --
-so the receiver reloads rather than holding what is now stale. Both directions use the same
-shape:
+saving a new title, tags, performers, thumbnail or file; rsimgv's viewer holding a file Stash has
+since changed -- so the receiver refreshes what it holds rather than keeping what is now stale.
+Both directions use the same shape:
 
 ```json
 { "type": "command", "id": "stash-cmd-1", "command": "refresh_media",
@@ -470,16 +470,19 @@ shape:
 ```
 
 - `params.media` is the locator above; this command carries no `timestamp` or `playlist`.
-- The receiver resolves the locator as it resolves `open_media`'s, and reloads when what it
+- The receiver resolves the locator as it resolves `open_media`'s, and acts when what it
   shows is that file -- matched by absolute `path`, `oshash`, or the same `kind`/`id`, so a
   file renamed or moved is still recognised as the file being shown.
-- rsimgv reloads its video (`video.reload` through `actions.run`), re-reading the file from
-  where playback was left; Stash refetches the scene's page and reloads its player when the
-  refreshed scene is the one on screen.
-- The answer: `{refreshed: true, kind, id, path}` when the file was reloaded, or
-  `{refreshed: false, reason}` -- `"no-match"` (nothing answers to the locator),
-  `"not-shown"` (the receiver is not showing that file -- nothing stale to reload), or the
-  reload's own failure.
+- rsimgv asks the Stash server afresh for the scene or image (by the locator's `kind`/`id`, or
+  else by its `oshash` or `path`), keeps the fresh title, tags, performers, rating, plays and
+  time watched in place of what it remembered, and fills everything the viewer shows of it in
+  again: the status bar's title, tags, performers, size and metadata, its rating, views and
+  watched time, and the info overlay. The video is not reloaded. Stash refetches the scene's
+  page and reloads its player when the refreshed scene is the one on screen.
+- The answer: `{refreshed: true, kind, id, path}` when the metadata was refreshed, or
+  `{refreshed: false, reason}` -- `"no-match"` (nothing answers to the locator), `"ambiguous"`
+  (more than one server item answers to it), `"not-shown"` (the receiver is not showing that
+  file -- nothing stale to refresh), or the server request or viewer refresh's own failure.
 - Stash sends `refresh_media` after its scene editor saves; rsimgv sends it from its **Refresh
   in Stash** action (`plugin.au.topher.stash.refresh-in-stash`) for the file in the viewer.
   Like `open_media`, these commands go to the visible Stash client, not to every one.
