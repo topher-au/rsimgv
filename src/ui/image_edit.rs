@@ -141,16 +141,20 @@ pub fn present_resize_dialog(
     preset_group.add(&expand_row);
     let quality_group = adw::PreferencesGroup::builder().title("Quality").build();
     quality_group.add(&filter_row);
-    let page = adw::PreferencesPage::new();
-    page.add(&size_group);
-    page.add(&preset_group);
-    page.add(&quality_group);
+    let page = gtk::Box::new(gtk::Orientation::Vertical, 12);
+    page.set_margin_start(12);
+    page.set_margin_end(12);
+    page.set_margin_top(8);
+    page.set_margin_bottom(8);
+    page.append(&size_group);
+    page.append(&preset_group);
+    page.append(&quality_group);
 
     let scrolled = gtk::ScrolledWindow::builder().hscrollbar_policy(gtk::PolicyType::Never).child(&page).vexpand(true).build();
     let toolbar = adw::ToolbarView::new();
     toolbar.add_top_bar(&header);
     toolbar.set_content(Some(&scrolled));
-    let dialog = adw::Dialog::builder().content_width(520).content_height(560).child(&toolbar).build();
+    let dialog = adw::Dialog::builder().content_width(520).content_height(580).child(&toolbar).build();
 
     let state = Rc::new(Dialog {
         source,

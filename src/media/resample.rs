@@ -21,15 +21,6 @@ pub enum ResizeFilter {
 }
 
 impl ResizeFilter {
-    pub fn name(self) -> &'static str {
-        match self {
-            ResizeFilter::Nearest => "nearest",
-            ResizeFilter::Bilinear => "bilinear",
-            ResizeFilter::Bicubic => "bicubic",
-            ResizeFilter::Lanczos => "lanczos",
-        }
-    }
-
     pub fn label(self) -> &'static str {
         match self {
             ResizeFilter::Nearest => "Nearest Neighbour",
@@ -37,12 +28,6 @@ impl ResizeFilter {
             ResizeFilter::Bicubic => "Bicubic",
             ResizeFilter::Lanczos => "Lanczos",
         }
-    }
-
-    pub fn from_name(name: &str) -> Option<Self> {
-        [ResizeFilter::Nearest, ResizeFilter::Bilinear, ResizeFilter::Bicubic, ResizeFilter::Lanczos]
-            .into_iter()
-            .find(|filter| filter.name() == name)
     }
 }
 

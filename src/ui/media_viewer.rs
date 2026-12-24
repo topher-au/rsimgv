@@ -670,8 +670,6 @@ mod imp {
         pub(super) edit_generation: Cell<u64>,
         /// Whether an edit operation or save is running.
         pub(super) edit_busy: Cell<bool>,
-        /// Set while the viewer changes edit widgets itself, so their signals are not mistaken for the user's.
-        pub(super) edit_syncing: Cell<bool>,
         /// Set while the crop toolbar updates its fields, so their signals are not taken for edits.
         pub(super) edit_crop_syncing: Cell<bool>,
         /// Whether the playlist sidebar was open when edit mode began.
@@ -2277,7 +2275,6 @@ impl MediaViewer {
     fn enter_edit_mode(&self, raster: Raster, original_texture: gdk::Texture, orientation: Orientation, placement: Placement) {
         let imp = self.imp();
         imp.edit_mode.set(true);
-        imp.edit_syncing.set(true);
         let split = &imp.playlist_split;
         imp.edit_playlist_was_shown.set(split.show_sidebar());
         if split.show_sidebar() {
@@ -2303,7 +2300,6 @@ impl MediaViewer {
         imp.edit_crop_syncing.set(true);
         imp.crop_aspect.set_selected(0);
         imp.edit_crop_syncing.set(false);
-        imp.edit_syncing.set(false);
         self.place_header();
         self.update_edit_controls();
         self.update_zoom_indicator();
