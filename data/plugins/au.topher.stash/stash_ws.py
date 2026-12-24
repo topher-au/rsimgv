@@ -272,15 +272,12 @@ class StashWebSocketServer:
         self.connections = []
         self.lock = threading.Lock()
         self.command_count = 0
-        self.waiters = set()
+        self.waiters = {}
 
     def start(self):
         """Starts listening, if the settings ask for it. A non-loopback listen needs a token. True when Stash can connect."""
         if not self.enabled:
             return False
-        if self.bind == "0.0.0.0":
-            self.bind = "127.0.0.1"
-            self.address = "ws://127.0.0.1:" + str(self.port) + "/ws"
         if not is_loopback(self.bind) and not self.token:
             self.error = "set a websocket token before listening on " + self.bind
             rsimgv.host.log("warning", "Stash websocket: not listening: " + self.error)
@@ -307,7 +304,7 @@ class StashWebSocketServer:
 
     def stop(self):
         self.stopped = True
-        for done, answer in list(self.waiters):
+        for done, answer in list(self.waiters.values()):
             answer.setdefault("error", "the Stash plugin stopped")
             done.set()
         self.waiters.clear()
@@ -321,6 +318,12 @@ class StashWebSocketServer:
             except Exception:
                 pass
             self.listener = None
+        # Releasing the listener here means the port is free at once: a reload rebinds it straight away.
+        for thread in (self.thread, self.heartbeat_thread):
+            if thread is not None:
+                thread.join(timeout=2)
+        self.thread = None
+        self.heartbeat_thread = None
 
     def set_current(self, media):
         """Remembers the media the viewer shows now (or None), as told to Stash on connecting and in open_media."""
@@ -370,7 +373,10 @@ class StashWebSocketServer:
 
     def heartbeat_loop(self):
         while not self.stopped:
-            time.sleep(5)
+            slept = 0.0
+            while not self.stopped and slept < 5:
+                time.sleep(0.2)
+                slept += 0.2
             now = time.monotonic()
             with self.lock:
                 connections = list(self.connections)
@@ -662,7 +668,7 @@ class StashWebSocketServer:
             raise RuntimeError("the Stash plugin is stopped")
         done = threading.Event()
         answer = {}
-        self.waiters.add((done, answer))
+        self.waiters[id(done)] = (done, answer)
         def run():
             if self.stopped:
                 answer.setdefault("error", "the Stash plugin stopped")
@@ -675,13 +681,13 @@ class StashWebSocketServer:
         try:
             rsimgv.ui.idle_add(run)
         except Exception:
-            self.waiters.discard((done, answer))
+            self.waiters.pop(id(done), None)
             raise
         try:
             if not done.wait(CALL_TIMEOUT):
                 raise TimeoutError(method)
         finally:
-            self.waiters.discard((done, answer))
+            self.waiters.pop(id(done), None)
         if "error" in answer:
             raise RuntimeError(answer["error"])
         return answer.get("result")
