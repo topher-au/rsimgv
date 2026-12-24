@@ -396,11 +396,11 @@ mod imp {
     impl WidgetImpl for KeybindingList {}
     impl BoxImpl for KeybindingList {}
 
-    /// The actions in the picker's order: by group, in the order `GROUPS` lists them, and in the catalogue's order
-    /// within a group. The picker's indices refer to this list.
+    /// The actions in the picker's order: by group, in the order `GROUPS` lists them, and within a group by
+    /// friendly name. The picker's indices refer to this list.
     pub(super) fn picker_actions() -> Vec<&'static ActionInfo> {
         let mut actions = all();
-        actions.sort_by_key(|action| group_rank(action.group()));
+        actions.sort_by_cached_key(|action| (group_rank(action.group()), action.label.to_lowercase()));
         actions
     }
 
@@ -589,6 +589,44 @@ glib::wrapper! {
         @implements gtk::Accessible, gtk::Buildable, gtk::ConstraintTarget, gtk::Orientable;
 }
 
+/// Sorts bindings into the list's order: by context first, as the subheadings show them, then within a context
+/// by friendly name, then by the parameter the binding passes, then by its chord.
+fn sort_bindings(bindings: &mut Vec<(&'static ActionInfo, Binding)>) {
+    bindings.sort_by(|a, b| {
+        let ((action_a, binding_a), (action_b, binding_b)) = (a, b);
+        imp::scope_rank(binding_a.context)
+            .cmp(&imp::scope_rank(binding_b.context))
+            .then_with(|| action_a.label.to_lowercase().cmp(&action_b.label.to_lowercase()))
+            .then_with(|| parameter_order(action_a, binding_a, binding_b))
+            .then_with(|| binding_a.chord.cmp(&binding_b.chord))
+    });
+}
+
+/// How the parameters two bindings of one action pass order: a chosen target by where it stands among the
+/// choices the action defines them in -- Up, Down, Left, Right together, then Page Up, Page Down, then First,
+/// Last -- a passed value numerically, and a script or notification message alphabetically. The action is the
+/// first binding's, which is the same action whenever the friendly names being compared are one action's.
+fn parameter_order(action: &ActionInfo, a: &Binding, b: &Binding) -> std::cmp::Ordering {
+    if let Some(info) = target_info(action.name) {
+        let rank = |binding: &Binding| {
+            let name = info.name(binding.target.as_deref());
+            info.choices.iter().position(|(choice, _)| *choice == name).unwrap_or(usize::MAX)
+        };
+        return rank(a).cmp(&rank(b));
+    }
+    if let Some(info) = value_info(action.name) {
+        return a.value.unwrap_or(info.default).partial_cmp(&b.value.unwrap_or(info.default)).unwrap_or(std::cmp::Ordering::Equal);
+    }
+    let scripted = |binding: &Binding| {
+        binding
+            .script
+            .clone()
+            .or_else(|| binding.notification.as_ref().map(|notification| notification.message.clone()))
+            .unwrap_or_default()
+    };
+    scripted(a).cmp(&scripted(b))
+}
+
 impl KeybindingList {
     /// The editor, showing the bindings in the live table.
     pub fn new() -> Self {
@@ -611,8 +649,9 @@ impl KeybindingList {
                 bindings.push((action, binding));
             }
         }
-        // The bindings go context by context, and alphabetically by action within each, as the headers show them.
-        bindings.sort_by_cached_key(|(action, binding)| (imp::scope_rank(binding.context), action.label.to_lowercase(), binding.chord.clone()));
+        // The bindings go context by context; within a context, by friendly name, then by the parameter it
+        // passes, as the headers show them (see `sort_bindings`).
+        sort_bindings(&mut bindings);
         for (action, binding) in &bindings {
             let clashes = keybindings::with_table(|table| table.conflicts(action.name, &binding.chord, binding.context));
             list.append(&self.binding_row(action, binding, &clashes));
@@ -1064,3 +1103,106 @@ impl KeybindingList {
     }
 }
 
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn action(name: &str) -> &'static ActionInfo {
+        all().iter().find(|action| action.name == name).copied().expect("the action is in the catalogue")
+    }
+
+    fn binding(chord: &str, context: Scope, target: Option<&str>) -> Binding {
+        Binding {
+            chord: chord.to_owned(),
+            context,
+            value: None,
+            target: target.map(str::to_owned),
+            script: None,
+            notification: None,
+        }
+    }
+
+    #[test]
+    fn bindings_order_by_context_then_friendly_name_then_parameter() {
+        let extend = action("cursor.extend");
+        let movement = action("cursor.move");
+        let mut rows = vec![
+            (movement, binding("down", Scope::Browse, Some("down"))),
+            (extend, binding("shift+up", Scope::Browse, Some("up"))),
+            (movement, binding("up", Scope::Global, Some("up"))),
+            (extend, binding("shift+page_up", Scope::Browse, Some("page-up"))),
+        ];
+        sort_bindings(&mut rows);
+        let ordered: Vec<(&str, Option<&str>)> =
+            rows.iter().map(|(action, binding)| (action.name, binding.target.as_deref())).collect();
+        assert_eq!(
+            ordered,
+            vec![
+                ("cursor.move", Some("up")),            // its context's subheading first
+                ("cursor.extend", Some("up")),          // then by friendly name within it, Extend Selection
+                ("cursor.extend", Some("page-up")),     // before Move Cursor; parameters in defined order
+                ("cursor.move", Some("down")),
+            ]
+        );
+    }
+    #[test]
+    fn directions_stand_in_their_defined_order() {
+        let movement = action("cursor.move");
+        let mut rows: Vec<_> = ["last", "page-up", "right", "first", "up", "page-down", "left", "down"]
+            .iter()
+            .map(|target| (movement, binding("key", Scope::Browse, Some(target))))
+            .collect();
+        sort_bindings(&mut rows);
+        let ordered: Vec<Option<&str>> = rows.iter().map(|(_, binding)| binding.target.as_deref()).collect();
+        assert_eq!(
+            ordered,
+            vec![
+                Some("up"),
+                Some("down"),
+                Some("left"),
+                Some("right"),
+                Some("page-up"),
+                Some("page-down"),
+                Some("first"),
+                Some("last"),
+            ]
+        );
+    }
+
+    #[test]
+    fn picker_actions_stand_by_group_then_friendly_name() {
+        // The groups stand in the order their contexts stand in the bindings list: Global's Application
+        // first, then Browsing's File Browser, Viewer's Media Viewer (with its Thumbnail Bar), Picture's
+        // Image Viewer, Video's Video Viewer, then Playlist, then Folder Tree.
+        assert_eq!(
+            GROUPS.iter().map(|(label, _)| *label).collect::<Vec<_>>(),
+            [
+                "Application",
+                "Window",
+                "Navigation",
+                "Active Context",
+                "File Browser",
+                "Thumbnail Bar",
+                "Media Viewer",
+                "Image Viewer",
+                "Video Viewer",
+                "Playlist",
+                "Folder Tree",
+                "Scripts and Plugins",
+            ]
+        );
+        let actions = imp::picker_actions();
+        let rank = |action: &ActionInfo| GROUPS.iter().position(|(label, _)| *label == action.group()).unwrap_or(usize::MAX);
+        for (a, b) in actions.iter().zip(actions.iter().skip(1)) {
+            assert!(
+                (rank(a), a.label.to_lowercase()) <= (rank(b), b.label.to_lowercase()),
+                "{} ({}) stands after {} ({})",
+                b.label,
+                b.group(),
+                a.label,
+                a.group()
+            );
+        }
+    }
+}

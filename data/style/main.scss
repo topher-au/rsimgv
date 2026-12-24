@@ -134,6 +134,12 @@ viewswitcher.single-tab button {
   box-shadow: none;
 }
 
+/* A preference opened by name (see the Settings action) is highlighted where it stands. */
+.preference-highlight {
+  background-color: color-mix(in srgb, var(--accent-bg-color) 40%, transparent);
+  box-shadow: inset 0 0 0 2px var(--accent-color);
+}
+
 /* The sidebar sections are shorter than the default list rows. */
 .preferences-sections > row {
   min-height: 0;

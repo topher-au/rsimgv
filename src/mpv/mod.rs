@@ -46,6 +46,8 @@ pub enum Event {
     Flag(u64, Option<bool>),
     /// What the cropdetect filter had found when `Player::request_detected_crop` asked, if it had found anything.
     Crop(Option<CropRect>),
+    /// The frame an async `screenshot-raw` command captured, or why it could not.
+    Screenshot(Result<Frame, String>),
     Shutdown,
     Other,
 }
@@ -57,6 +59,8 @@ const REPLY_CROP: u64 = 1 << 32;
 /// handles both itself, as a frame may not be rendered until the rotation is known to be none.
 const OBSERVE_ROTATION: u64 = 1 << 33;
 const REPLY_ROTATION: u64 = 1 << 34;
+/// The id an async screenshot-raw command's reply comes back under.
+const REPLY_SCREENSHOT: u64 = 1 << 35;
 
 /// How many times the player tries to turn rotation back off, after a check finds the output rotated, before it gives up on
 /// rendering until the video is reconfigured.
@@ -439,6 +443,12 @@ pub struct Frame {
     pub pixels: Vec<u8>,
 }
 
+impl std::fmt::Debug for Frame {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Frame").field("width", &self.width).field("height", &self.height).field("stride", &self.stride).field("pixels", &self.pixels.len()).finish()
+    }
+}
+
 /// The frame in a `screenshot-raw` result: a map with `w`, `h`, `stride` and the `data` bytes.
 ///
 /// # Safety
@@ -582,6 +592,18 @@ unsafe fn read_chapters(node: &sys::mpv_node) -> Vec<Chapter> {
 /// The number the next player is given as its id.
 static NEXT_PLAYER_ID: AtomicU64 = AtomicU64::new(1);
 
+/// The display filters in a player's chain when its full frame was asked for, as `Player::suspend_display_filters`
+/// remembered them.
+struct SavedFilters {
+    detector: bool,
+    crop: Option<CropRect>,
+    aspect: Option<String>,
+    orientation: Orientation,
+    zoom: Zoom,
+    interpolation: Option<(String, String)>,
+    backdrop: Option<(framing::Backdrop, f64)>,
+}
+
 /// A libmpv player with a software or OpenGL render context.
 pub struct Player {
     /// Tells this player from the ones before and after it.
@@ -601,8 +623,12 @@ pub struct Player {
     orientation: Cell<Orientation>,
     /// How far the video is zoomed in, and where, which the zoom filter applies.
     zoom: Cell<Zoom>,
-    /// The filter that `set_interpolation_filter` last put in the chain.
-    interpolation: std::cell::RefCell<Option<String>>,
+    /// The label and filter that `set_interpolation_filter` last put in the chain, so it can be taken out and put
+    /// back by label.
+    interpolation: std::cell::RefCell<Option<(String, String)>>,
+    /// The display filters `suspend_display_filters` took out for a full-frame capture, to put back on
+    /// `restore_display_filters`. `None` when nothing is suspended.
+    saved_filters: RefCell<Option<SavedFilters>>,
     /// The crop filter and the detector that finds where to crop, and the aspect filter after the crop, that
     /// `set_framing_filters` put in the chain.
     crop: Cell<Option<CropRect>>,
@@ -639,7 +665,7 @@ impl Player {
             if handle.is_null() {
                 return Err("could not create the mpv player".to_owned());
             }
-            let mut player = Self { id: NEXT_PLAYER_ID.fetch_add(1, Ordering::Relaxed), handle, render: std::ptr::null_mut(), gl, gl_backdrop: RefCell::default(), renderer: None, wakeup: None, rotation: Cell::new(0), orientation: Cell::new(Orientation::default()), zoom: Cell::new(Zoom::default()), interpolation: Default::default(), crop: Cell::new(None), detector: Cell::new(false), aspect: RefCell::default(), gate: Arc::default(), rotation_checks: Cell::new(0), ipc, ipc_socket: None };
+            let mut player = Self { id: NEXT_PLAYER_ID.fetch_add(1, Ordering::Relaxed), handle, render: std::ptr::null_mut(), gl, gl_backdrop: RefCell::default(), renderer: None, wakeup: None, rotation: Cell::new(0), orientation: Cell::new(Orientation::default()), zoom: Cell::new(Zoom::default()), interpolation: Default::default(), saved_filters: RefCell::default(), crop: Cell::new(None), detector: Cell::new(false), aspect: RefCell::default(), gate: Arc::default(), rotation_checks: Cell::new(0), ipc, ipc_socket: None };
             for (name, value) in [
                 ("vo", "libmpv"),
                 // The software renderer has no way to share a hardware decoder's surfaces, and the turn, crop and interpolation
@@ -783,17 +809,79 @@ impl Player {
     /// takes that one out when it is `None`. The upright filter and those from the user's options stay. Nothing happens
     /// if it is there already, as changing the chain holds up the video.
     pub fn set_interpolation_filter(&self, label: &str, filter: Option<&str>) -> Result<(), String> {
-        if self.interpolation.borrow().as_deref() == filter {
+        if self.interpolation.borrow().as_ref().map(|(_, put)| put.as_str()) == filter {
             return Ok(());
         }
-        if self.interpolation.borrow().is_some() {
-            self.command(&["vf", "remove", label])?;
+        if let Some((put_label, _)) = self.interpolation.borrow().clone() {
+            self.command(&["vf", "remove", &put_label])?;
         }
         if let Some(filter) = filter {
             self.command(&["vf", "add", filter])?;
         }
-        self.interpolation.replace(filter.map(str::to_owned));
+        self.interpolation.replace(filter.map(|filter| (label.to_owned(), filter.to_owned())));
         Ok(())
+    }
+
+    /// Takes rsimgv's own display filters out of the chain, so the next frame is the whole video as it is
+    /// decoded and turned upright: no crop, aspect or detector, no turn or mirror, no zoom, no interpolation
+    /// and no backdrop square-up. The upright filter stays, and filters from the user's own mpv options stay.
+    /// The filters in the chain now are remembered for `restore_display_filters`; suspending twice keeps the
+    /// first memory. The frame is decoded again, as a filter change leaves a paused video showing the old one.
+    pub fn suspend_display_filters(&self) {
+        if self.saved_filters.borrow().is_some() {
+            return;
+        }
+        let backdrop = self.gl_backdrop.borrow().as_ref().map(|(backdrop, scale, _)| (*backdrop, *scale));
+        let interpolation = self.interpolation.borrow().clone();
+        *self.saved_filters.borrow_mut() = Some(SavedFilters {
+            detector: self.detector.get(),
+            crop: self.crop.get(),
+            aspect: self.aspect.borrow().clone(),
+            orientation: self.orientation.get(),
+            zoom: self.zoom.get(),
+            interpolation: interpolation.clone(),
+            backdrop,
+        });
+        self.detector.set(false);
+        self.crop.set(None);
+        self.aspect.replace(None);
+        self.rebuild_front_filters();
+        self.orientation.set(Orientation::default());
+        self.zoom.set(Zoom::default());
+        self.rebuild_back_filters();
+        if let Some((label, _)) = &interpolation {
+            if let Err(err) = self.command(&["vf", "remove", label]) {
+                eprintln!("rsimgv: mpv: could not take the interpolation filter out: {err}");
+            }
+        }
+        self.interpolation.take();
+        if backdrop.is_some() {
+            self.set_gl_backdrop(None, 1.0);
+        }
+    }
+
+    /// Puts the display filters `suspend_display_filters` took out for a full-frame capture back in the chain,
+    /// in place of the full frame's. Nothing happens when nothing is suspended.
+    pub fn restore_display_filters(&self) {
+        let Some(saved) = self.saved_filters.borrow_mut().take() else { return };
+        self.detector.set(saved.detector);
+        self.crop.set(saved.crop);
+        self.aspect.replace(saved.aspect);
+        self.rebuild_front_filters();
+        self.orientation.set(saved.orientation);
+        self.zoom.set(saved.zoom);
+        self.rebuild_back_filters();
+        if let Some((label, filter)) = &saved.interpolation {
+            if self.interpolation.borrow().is_none() {
+                if let Err(err) = self.command(&["vf", "add", filter]) {
+                    eprintln!("rsimgv: mpv: could not put the interpolation filter back: {err}");
+                }
+                self.interpolation.replace(Some((label.clone(), filter.clone())));
+            }
+        }
+        if let Some((backdrop, scale)) = saved.backdrop {
+            self.set_gl_backdrop(Some(backdrop), scale);
+        }
     }
 
     /// Sets the filters that frame the video: the detector that finds the picture, the crop to `crop`, and the aspect filter
@@ -864,19 +952,16 @@ impl Player {
         (code >= 0).then_some(value != 0)
     }
 
-    /// The video's current frame, at its own size, as mpv's `screenshot-raw` command captures it, with
-    /// subtitles as they are shown. Its pixels are 4 bytes each, in BGRA order.
-    pub fn screenshot(&self) -> Result<Frame, String> {
+    /// Asks for the video's current frame, at its own size, as mpv's `screenshot-raw` command captures it,
+    /// with subtitles as they are shown. The frame comes back as `Event::Screenshot`. Asking without waiting
+    /// matters: the synchronous form waits for the core on the calling thread, and the core cannot finish a
+    /// capture taken just after a seek until the events of that seek have been read and the frame after it
+    /// rendered, which is that same thread's work, so the wait never ended and the application froze.
+    pub fn screenshot_async(&self) -> Result<(), String> {
         let args: Vec<CString> = ["screenshot-raw", "subtitles", "bgra"].iter().map(|arg| CString::new(*arg).expect("no nul")).collect();
         let mut pointers: Vec<*const c_char> = args.iter().map(|arg| arg.as_ptr()).chain(std::iter::once(std::ptr::null())).collect();
-        // SAFETY: the node is filled in by libmpv, read while it is valid, and freed once read.
-        unsafe {
-            let mut node: sys::mpv_node = std::mem::zeroed();
-            check(sys::mpv_command_ret(self.handle, pointers.as_mut_ptr(), &mut node))?;
-            let frame = read_frame(&node);
-            sys::mpv_free_node_contents(&mut node);
-            frame
-        }
+        // SAFETY: a null-terminated array of strings that outlive the call, as in `command`.
+        check(unsafe { sys::mpv_command_async(self.handle, REPLY_SCREENSHOT, pointers.as_mut_ptr()) })
     }
 
     pub fn set_flag(&self, name: &str, value: bool) {
@@ -1041,6 +1126,17 @@ impl Player {
                         .then(|| read_crop(&*(property.data as *const sys::mpv_node)))
                         .flatten();
                     Event::Crop(found)
+                }
+                sys::MPV_EVENT_COMMAND_REPLY if event.reply_userdata == REPLY_SCREENSHOT => {
+                    let mut node = std::ptr::read(&(*(event.data as *const sys::mpv_event_command)).result);
+                    let frame = if event.error >= 0 {
+                        let frame = read_frame(&node);
+                        sys::mpv_free_node_contents(&mut node);
+                        frame
+                    } else {
+                        Err(error_text(event.error))
+                    };
+                    Event::Screenshot(frame)
                 }
                 sys::MPV_EVENT_END_FILE => {
                     let end = &*(event.data as *const sys::mpv_event_end_file);

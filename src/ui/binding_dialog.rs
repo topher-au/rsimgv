@@ -11,7 +11,8 @@ use adw::prelude::*;
 use gtk::glib;
 
 use crate::keybindings::actions::{
-    target_info, value_info, ActionInfo, Scope, DEFAULT_NOTIFICATION_SECONDS, MAX_NOTIFICATION_SECONDS, NOTIFICATION_LEVELS,
+    target_info, value_info, ActionInfo, Scope, TargetInfo, DEFAULT_NOTIFICATION_SECONDS, MAX_NOTIFICATION_SECONDS,
+    NOTIFICATION_LEVELS,
 };
 use crate::services::scripts::read_scripts;
 use crate::keybindings::{self, chord::Chord, Binding, Notification};
@@ -172,19 +173,132 @@ pub fn show(
     context_row.append(&gtk::Label::new(Some("Active in")));
     context_row.append(&contexts);
     content.append(&context_row);
-    // The target, for an action that chooses one, starting at the binding's own or the action's default.
-    let target = target_info(action.name).map(|info| {
-        let titles: Vec<&str> = info.choices.iter().map(|(_, title)| *title).collect();
-        let picker = gtk::DropDown::from_strings(&titles);
+    // The target, for an action that chooses one, starting at the binding's own or the action's default. The
+    // Settings action chooses its page and tab in two dropdowns, the tab one following the page; the Open
+    // Settings to Option action chooses its preference in a searched list, there being one per preference.
+    let settings_places = (action.name == "win.settings").then(|| {
+        let info = target_info(action.name).expect("the Settings action chooses a place");
         let current = info.name(existing_target.as_deref());
-        picker.set_selected(info.choices.iter().position(|(name, _)| *name == current).unwrap_or(0) as u32);
-        picker.set_hexpand(true);
-        let row = gtk::Box::new(gtk::Orientation::Horizontal, 12);
-        row.append(&gtk::Label::new(Some(info.label)));
-        row.append(&picker);
-        content.append(&row);
-        (info, picker)
+        let mut current_parts = current.splitn(2, '/');
+        let current_page = current_parts.next().unwrap_or(info.default);
+        let current_tab = current_parts.next();
+        let pages = settings_pages(&info);
+        let page_picker =
+            gtk::DropDown::from_strings(&pages.iter().map(|(_, title)| *title).collect::<Vec<_>>());
+        page_picker.set_selected(pages.iter().position(|(value, _)| *value == current_page).unwrap_or(0) as u32);
+        page_picker.set_hexpand(true);
+        let tab_picker = gtk::DropDown::from_strings(&[]);
+        tab_picker.set_hexpand(true);
+        let tab_values: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
+        let tab_row = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+        tab_row.append(&gtk::Label::new(Some("Tab")));
+        tab_row.append(&tab_picker);
+        tab_row.set_visible(fill_settings_tabs(&info, current_page, &tab_picker, &tab_values));
+        if let Some(tab) = current_tab {
+            let wanted = format!("{current_page}/{tab}");
+            if let Some(position) = tab_values.borrow().iter().position(|value| value == &wanted) {
+                tab_picker.set_selected(position as u32);
+            }
+        }
+        page_picker.connect_selected_notify({
+            let tab_picker = tab_picker.clone();
+            let tab_values = tab_values.clone();
+            let tab_row = tab_row.clone();
+            move |picker| {
+                let page = pages.get(picker.selected() as usize).map_or(info.default, |(value, _)| *value);
+                tab_row.set_visible(fill_settings_tabs(&info, page, &tab_picker, &tab_values));
+                if !tab_values.borrow().is_empty() {
+                    tab_picker.set_selected(0);
+                }
+            }
+        });
+        let page_row = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+        page_row.append(&gtk::Label::new(Some("Page")));
+        page_row.append(&page_picker);
+        content.append(&page_row);
+        content.append(&tab_row);
+        (tab_picker, tab_values)
     });
+    let settings_option = (action.name == "win.settings-option").then(|| {
+        let info = target_info(action.name).expect("the Open Settings to Option action chooses a preference");
+        let selected: Rc<RefCell<String>> = Rc::new(RefCell::new(info.name(existing_target.as_deref()).to_string()));
+        let shown: Rc<RefCell<Vec<usize>>> = Rc::new(RefCell::new(Vec::new()));
+        let search = gtk::SearchEntry::new();
+        search.set_placeholder_text(Some("Search preferences"));
+        search.set_hexpand(true);
+        let list = gtk::ListBox::builder().selection_mode(gtk::SelectionMode::Single).build();
+        list.add_css_class("boxed-list");
+        let scroll = gtk::ScrolledWindow::builder()
+            .hscrollbar_policy(gtk::PolicyType::Never)
+            .max_content_height(240)
+            .propagate_natural_height(true)
+            .hexpand(true)
+            .child(&list)
+            .build();
+        let refill = {
+            let list = list.clone();
+            let shown = shown.clone();
+            let selected = selected.clone();
+            Rc::new(move |query: &str| {
+                let needle = query.to_lowercase();
+                let matches: Vec<usize> = info
+                    .choices
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, (_, title))| needle.is_empty() || title.to_lowercase().contains(&needle))
+                    .map(|(index, _)| index)
+                    .take(25)
+                    .collect();
+                *shown.borrow_mut() = matches.clone();
+                while let Some(child) = list.first_child() {
+                    list.remove(&child);
+                }
+                for &index in &matches {
+                    let row = gtk::ListBoxRow::new();
+                    let label = gtk::Label::new(Some(info.choices[index].1));
+                    label.set_xalign(0.0);
+                    row.set_child(Some(&label));
+                    list.append(&row);
+                    if info.choices[index].0 == selected.borrow().as_str() {
+                        list.select_row(Some(&row));
+                    }
+                }
+            })
+        };
+        refill("");
+        search.connect_search_changed({
+            let refill = refill.clone();
+            move |entry| refill(&entry.text())
+        });
+        list.connect_row_selected({
+            let shown = shown.clone();
+            let selected = selected.clone();
+            move |_, row| {
+                if let Some(index) = row.and_then(|row| shown.borrow().get(row.index() as usize).copied()) {
+                    *selected.borrow_mut() = info.choices[index].0.to_string();
+                }
+            }
+        });
+        content.append(&search);
+        content.append(&scroll);
+        selected
+    });
+    let target = if settings_places.is_none() && settings_option.is_none() {
+        target_info(action.name).map(|info| {
+            let titles: Vec<&str> = info.choices.iter().map(|(_, title)| *title).collect();
+            let picker = gtk::DropDown::from_strings(&titles);
+            let current = info.name(existing_target.as_deref());
+            picker.set_selected(info.choices.iter().position(|(name, _)| *name == current).unwrap_or(0) as u32);
+            picker.set_hexpand(true);
+            let row = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+            row.append(&gtk::Label::new(Some(info.label)));
+            row.append(&picker);
+            content.append(&row);
+            (info, picker)
+        })
+    } else {
+        None
+    };
     if let (Some(picker), Some(names)) = (&script_picker, &scripts) {
         let row = gtk::Box::new(gtk::Orientation::Horizontal, 12);
         row.append(&gtk::Label::new(Some("Script")));
@@ -271,10 +385,17 @@ pub fn show(
             level: NOTIFICATION_LEVELS.get(level.selected() as usize).copied().unwrap_or("info").to_owned(),
             seconds: seconds.value(),
         });
-        let target = target.as_ref().and_then(|(info, picker)| {
-            let (name, _) = info.choices.get(picker.selected() as usize)?;
-            (*name != info.default).then(|| (*name).to_owned())
-        });
+        let chosen = if let Some((tab_picker, tab_values)) = &settings_places {
+            tab_values.borrow().get(tab_picker.selected() as usize).cloned()
+        } else if let Some(selected) = &settings_option {
+            Some(selected.borrow().clone())
+        } else {
+            target.as_ref().and_then(|(info, picker)| {
+                let (name, _) = info.choices.get(picker.selected() as usize)?;
+                Some((*name).to_owned())
+            })
+        };
+        let target = chosen.filter(|name| target_info(action.name).is_none_or(|info| name != info.default));
         on_save(Binding {
             chord: text,
             context: selected_context(action, &contexts),
@@ -290,4 +411,36 @@ pub fn show(
 /// The context the dropdown shows, one of the action's contexts.
 fn selected_context(action: &ActionInfo, contexts: &gtk::DropDown) -> Scope {
     action.contexts().get(contexts.selected() as usize).copied().unwrap_or(action.default_context())
+}
+
+/// The pages a Settings action target names, in the order its choices list them.
+fn settings_pages(info: &TargetInfo) -> Vec<(&'static str, &'static str)> {
+    info.choices.iter().filter(|(value, _)| !value.contains('/')).copied().collect()
+}
+
+/// The tabs of `page` a Settings action target names, as their values and their own titles, in the order its
+/// choices list them.
+fn settings_tabs(info: &TargetInfo, page: &str) -> Vec<(String, String)> {
+    info.choices
+        .iter()
+        .filter(|(value, _)| value.split('/').count() == 2 && value.split('/').next() == Some(page))
+        .map(|(value, title)| (value.to_string(), title.rsplit(" › ").next().unwrap_or(title).to_string()))
+        .collect()
+}
+
+/// Fills the tab dropdown for `page` with its tabs, keeping their values in `tab_values` in the same order.
+/// Returns whether the tab dropdown should be shown at all: it is hidden where a page has no choice of tabs --
+/// the Default page, which has none, and pages with a single tab.
+fn fill_settings_tabs(
+    info: &TargetInfo,
+    page: &str,
+    tab_picker: &gtk::DropDown,
+    tab_values: &RefCell<Vec<String>>,
+) -> bool {
+    let tabs = settings_tabs(info, page);
+    let shown = tabs.len() > 1;
+    let titles: Vec<&str> = tabs.iter().map(|(_, title)| title.as_str()).collect();
+    tab_picker.set_model(Some(&gtk::StringList::new(&titles)));
+    *tab_values.borrow_mut() = tabs.into_iter().map(|(value, _)| value).collect();
+    shown
 }

@@ -611,6 +611,19 @@ impl ItemGrid {
         }
     }
 
+    /// Marks exactly the listed items that are among `paths`, and unmarks every other listed item.
+    pub fn set_marked(&self, paths: &[Location]) {
+        let wanted: HashSet<&Location> = paths.iter().collect();
+        let marked: HashSet<Location> = (0..self.item_count())
+            .filter_map(|position| self.path_at(position))
+            .filter(|path| wanted.contains(path))
+            .collect();
+        if marked != *self.imp().marked.borrow() {
+            self.imp().marked.replace(marked);
+            self.marks_changed();
+        }
+    }
+
     /// Unmarks every item.
     pub fn clear_marks(&self) {
         if !self.imp().marked.borrow().is_empty() {

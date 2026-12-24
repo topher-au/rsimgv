@@ -552,6 +552,15 @@ impl MediaControls {
         Some(target)
     }
 
+    /// Goes to 'micros' from the start of the video, within the video, and returns where it goes to, or
+    /// 'None' when there is no video.
+    pub fn seek_to_position(&self, micros: i64) -> Option<i64> {
+        let media = self.imp().media.borrow().clone()?;
+        let target = seek_target(0, micros, media.duration());
+        media.seek(target);
+        Some(target)
+    }
+
     /// `seconds` moved onto the chapter start within reach of it, when the pointer is holding the slider.
     fn snap_to_chapter(&self, seconds: f64) -> f64 {
         let imp = self.imp();

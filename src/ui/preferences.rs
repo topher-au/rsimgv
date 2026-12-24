@@ -44,7 +44,7 @@ mod imp {
         #[template_child]
         pub thumbnail_bar_pinned_row: TemplateChild<adw::SwitchRow>,
         #[template_child]
-        pub thumbnail_bar_names_row: TemplateChild<adw::SwitchRow>,
+        pub thumbnail_bar_names_row: TemplateChild<adw::ComboRow>,
         #[template_child]
         pub thumbnail_bar_size_row: TemplateChild<adw::SpinRow>,
         #[template_child]
@@ -79,6 +79,18 @@ mod imp {
         pub ipc_http_row: TemplateChild<adw::SpinRow>,
         #[template_child]
         pub ipc_external_row: TemplateChild<adw::SwitchRow>,
+        #[template_child]
+        pub mcp_enabled_row: TemplateChild<adw::SwitchRow>,
+        #[template_child]
+        pub mcp_port_row: TemplateChild<adw::SpinRow>,
+        #[template_child]
+        pub mcp_bind_row: TemplateChild<adw::EntryRow>,
+        #[template_child]
+        pub mcp_token_row: TemplateChild<adw::EntryRow>,
+        #[template_child]
+        pub mcp_read_only_row: TemplateChild<adw::SwitchRow>,
+        #[template_child]
+        pub mcp_allow_raw_row: TemplateChild<adw::SwitchRow>,
         #[template_child]
         pub collapse_on_navigate_row: TemplateChild<adw::SwitchRow>,
         #[template_child]
@@ -491,6 +503,31 @@ impl PreferencesDialog {
                 let _ = settings.set_string("remote.socket.path", &row.text());
             }
         });
+
+        // The MCP server's rows: the rest mean nothing while it is off, and its address and token
+        // are saved when applied, a blank address meaning loopback.
+        settings.bind("remote.mcp.enabled", &*imp.mcp_enabled_row, "active").build();
+        for row in [
+            imp.mcp_port_row.upcast_ref::<gtk::Widget>(),
+            imp.mcp_bind_row.upcast_ref::<gtk::Widget>(),
+            imp.mcp_token_row.upcast_ref::<gtk::Widget>(),
+            imp.mcp_read_only_row.upcast_ref::<gtk::Widget>(),
+            imp.mcp_allow_raw_row.upcast_ref::<gtk::Widget>(),
+        ] {
+            settings.bind("remote.mcp.enabled", row, "sensitive").get_only().build();
+        }
+        bind_port(settings, &imp.mcp_port_row, "remote.mcp.port");
+        settings.bind("remote.mcp.read-only", &*imp.mcp_read_only_row, "active").build();
+        settings.bind("remote.mcp.allow-raw-methods", &*imp.mcp_allow_raw_row, "active").build();
+        for (row, key) in [(&*imp.mcp_bind_row, "remote.mcp.bind-address"), (&*imp.mcp_token_row, "remote.mcp.token")] {
+            row.set_text(&settings.string(key));
+            row.connect_apply({
+                let settings = settings.clone();
+                move |row| {
+                    let _ = settings.set_string(key, &row.text());
+                }
+            });
+        }
     }
 
     pub fn new(settings: &Settings) -> Self {
@@ -1285,7 +1322,6 @@ fn bind_switches(settings: &Settings, imp: &imp::PreferencesDialog) {
         ("viewer.thumbnail-bar.shown", &imp.thumbnail_bar_shown_row),
         ("viewer.thumbnail-bar.overlay", &imp.thumbnail_bar_overlay_row),
         ("viewer.thumbnail-bar.pinned", &imp.thumbnail_bar_pinned_row),
-        ("viewer.thumbnail-bar.names", &imp.thumbnail_bar_names_row),
         ("browse.badge-background", &imp.badge_background_row),
         ("browse.remote-titles", &imp.remote_titles_row),
         ("thumbnails.crop-video", &imp.thumbnail_crop_video_row),
@@ -1317,7 +1353,7 @@ const BADGE_LAYOUTS: [&str; 2] = ["line", "stack"];
 const MOUSE_ACTIONS: &[&str] = &["none", "play-pause", "mute", "fullscreen", "context-menu", "seek-back", "seek-forward", "previous-chapter", "next-chapter", "previous", "next", "back", "forward", "up"];
 
 fn bind_choices(settings: &Settings, imp: &imp::PreferencesDialog) {
-    let combos: [(&str, &glib::Object, &[&str]); 39] = [
+    let combos: [(&str, &glib::Object, &[&str]); 40] = [
         ("browse.tree-monitoring", imp.tree_monitoring_row.upcast_ref(), &["off", "expanded", "visible"]),
         ("browse.video-frame-previews", imp.video_frame_previews_row.upcast_ref(), &["none", "frames", "embedded"]),
         ("thumbnails.aggression", imp.thumbnail_aggression_row.upcast_ref(), &["low", "standard", "increased", "high", "extreme"]),
@@ -1342,6 +1378,7 @@ fn bind_choices(settings: &Settings, imp: &imp::PreferencesDialog) {
         ("mouse.drag-window-modifier", imp.drag_window_modifier_row.upcast_ref(), &["none", "ctrl", "shift", "alt", "super"]),
         ("video.backend", imp.video_backend_row.upcast_ref(), &["mpv", "gtk"]),
         ("viewer.thumbnail-bar.side", imp.thumbnail_bar_row.upcast_ref(), &["top", "left", "bottom", "right"]),
+        ("viewer.thumbnail-bar.names", imp.thumbnail_bar_names_row.upcast_ref(), &["none", "filename", "title"]),
         ("start.location", imp.start_location_row.upcast_ref(), &["last", "root", "home", "specific"]),
         ("browse.filename-display", imp.filename_row.upcast_ref(), &["off", "wrapped", "ellipsized"]),
         ("browse.show-directories", imp.show_directories_row.upcast_ref(), &["none", "first-last", "inline"]),
@@ -1607,6 +1644,13 @@ pub(crate) mod tests {
         }
         dialog.show_section("keybindings");
         assert_eq!(imp.section_stack.visible_child_name().as_deref(), Some("keybindings"), "the keybindings action still finds its section");
+        // A target naming a tab, or a preference in one, finds its section and tab likewise.
+        dialog.show_target("browsing/Folders/Contents/Show hidden files and folders");
+        assert_eq!(imp.section_stack.visible_child_name().as_deref(), Some("browsing"), "a named preference finds its section");
+        assert_eq!(dialog.current_target(), "browsing/Folders", "and stands on the preference's tab");
+        dialog.show_target("viewer/Display");
+        assert_eq!(imp.section_stack.visible_child_name().as_deref(), Some("viewer"), "a named tab finds its section");
+        assert_eq!(dialog.current_target(), "viewer/Display");
         dialog.show_section("general");
 
         // Every page with groups stacks them with no gap.
@@ -1820,6 +1864,67 @@ impl PreferencesDialog {
         let row = imp.section_list.row_at_index(index as i32);
         imp.section_list.select_row(row.as_ref());
     }
+
+    /// Shows what `target` names, as a Settings action binding chooses it (see `show_section` for a section
+    /// alone): a tab in a section, named `section/tab`, or a preference in a tab, named
+    /// `section/tab/group/item` -- an empty group, or none where the path has three parts, for a row in no
+    /// group. The preference is scrolled to and highlighted for a few seconds.
+    pub fn show_target(&self, target: &str) {
+        let parts: Vec<&str> = target.splitn(4, '/').collect();
+        let Some(section) = parts.first().copied() else { return };
+        self.show_section(section);
+        let Some(tab) = parts.get(1) else { return };
+        let imp = self.imp();
+        let Some(stack) = imp.section_stack.child_by_name(section).and_downcast::<adw::ViewStack>() else { return };
+        let mut tab_page = None;
+        for page in stack.pages().iter::<adw::ViewStackPage>().flatten() {
+            let child = page.child();
+            if child.downcast_ref::<adw::PreferencesPage>().is_some_and(|preferences| preferences.title() == *tab) {
+                tab_page = Some(child);
+                break;
+            }
+        }
+        let Some(tab_page) = tab_page else { return };
+        stack.set_visible_child(&tab_page);
+        let Some(item) = parts.get(2) else { return };
+        let (group, item) = if parts.len() == 3 { ("", *item) } else { (parts[2], parts[3]) };
+        if let Some(row) = find_row(&tab_page, group, item) {
+            row.add_css_class(PREFERENCE_HIGHLIGHT);
+            let highlighted = row.clone();
+            glib::timeout_add_local_once(std::time::Duration::from_millis(3000), move || {
+                highlighted.remove_css_class(PREFERENCE_HIGHLIGHT);
+            });
+            glib::idle_add_local_once(move || scroll_to_row(&row));
+        }
+    }
+
+    /// Where the dialog stands now, as a target names it: its section, and its tab where the section has more
+    /// than one to choose between. A search in progress stands at the section behind it, which the sidebar
+    /// still has selected.
+    pub fn current_target(&self) -> String {
+        let imp = self.imp();
+        let section = imp
+            .section_stack
+            .visible_child_name()
+            .as_deref()
+            .filter(|name| *name != SEARCH_PAGE)
+            .map(str::to_owned)
+            .or_else(|| {
+                imp.section_list
+                    .selected_row()
+                    .and_then(|row| SECTIONS.get(row.index() as usize))
+                    .map(|(name, _, _)| (*name).to_owned())
+            });
+        let Some(section) = section else { return String::new() };
+        if let Some(stack) = imp.section_stack.child_by_name(&section).and_downcast::<adw::ViewStack>() {
+            if stack.pages().n_items() > 1 {
+                if let Some(page) = stack.visible_child().and_then(|child| child.downcast::<adw::PreferencesPage>().ok()) {
+                    return format!("{section}/{}", page.title());
+                }
+            }
+        }
+        section
+    }
 }
 
 /// The box inside each preferences page under `widget` that holds the page's groups.
@@ -1891,6 +1996,9 @@ const MAX_RESULTS: usize = 50;
 
 /// The stack page that lists the search results in place of a section.
 const SEARCH_PAGE: &str = "search";
+
+/// The class a preference opened by name wears while it is highlighted.
+const PREFERENCE_HIGHLIGHT: &str = "preference-highlight";
 
 /// One preference in the search: where it lives, and how to reach it.
 struct SearchEntry {
@@ -2110,6 +2218,33 @@ fn fuzzy_score(query: &str, text: &str) -> Option<i32> {
 }
 
 /// Scrolls the page holding `row` so the row sits near the top, and focuses it.
+/// The preference row called `title` in group `group` under `widget`, if there is one. An empty `group`
+/// matches a row in any group.
+fn find_row(widget: &gtk::Widget, group: &str, title: &str) -> Option<gtk::Widget> {
+    fn search(widget: &gtk::Widget, group: &str, title: &str, in_group: &str) -> Option<gtk::Widget> {
+        let own_group;
+        let in_group = if let Some(preferences_group) = widget.downcast_ref::<adw::PreferencesGroup>() {
+            own_group = preferences_group.title().to_string();
+            &own_group
+        } else {
+            in_group
+        };
+        if (group.is_empty() || in_group == group)
+            && widget.downcast_ref::<adw::PreferencesRow>().is_some_and(|row| row.title().to_string() == title)
+        {
+            return Some(widget.clone());
+        }
+        let mut child = widget.first_child();
+        while let Some(next) = child {
+            if let Some(found) = search(&next, group, title, in_group) {
+                return Some(found);
+            }
+            child = next.next_sibling();
+        }
+        None
+    }
+    search(widget, group, title, "")
+}
 fn scroll_to_row(row: &gtk::Widget) {
     let Some(scrolled) = row.ancestor(gtk::ScrolledWindow::static_type()).and_then(|w| w.downcast::<gtk::ScrolledWindow>().ok()) else {
         return;

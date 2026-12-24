@@ -75,7 +75,7 @@
 <tr><td><code>viewer.thumbnail-bar.overlay</code><br><span class="muted">overlay</span></td><td>on</td><td>on or off</td><td>Float the thumbnail bar over the picture, rather than beside it</td></tr>
 <tr><td><code>viewer.thumbnail-bar.pinned</code><br><span class="muted">pinned</span></td><td>off</td><td>on or off</td><td>Keep the floating thumbnail bar shown, rather than only while the pointer is near it</td></tr>
 <tr><td><code>viewer.thumbnail-bar.size</code><br><span class="muted">size</span></td><td><code>80</code></td><td>24 to 256</td><td>The size of the thumbnails in the viewer&#x27;s thumbnail bar, in pixels</td></tr>
-<tr><td><code>viewer.thumbnail-bar.names</code><br><span class="muted">names</span></td><td>off</td><td>on or off</td><td>Show each file&#x27;s name under its thumbnail in the viewer&#x27;s thumbnail bar, shortened to fit</td></tr>
+<tr><td><code>viewer.thumbnail-bar.names</code><br><span class="muted">names</span></td><td><code>none</code></td><td><code>none</code>, <code>filename</code>, <code>title</code></td><td>What is shown under each thumbnail in the viewer&#x27;s thumbnail bar: nothing, the file&#x27;s name, or the title another system knows it by where it has one, shortened to fit</td></tr>
 <tr><td><code>screenshot.directory</code><br><span class="muted">directory</span></td><td><code>&quot;&quot;</code></td><td>text</td><td>The folder screenshots are saved in; while empty, the Pictures folder</td></tr>
 <tr><td><code>screenshot.filename</code><br><span class="muted">filename</span></td><td><code>${name}_${date}_${time}</code></td><td>text</td><td>A template for the screenshot&#x27;s file name, without the extension: ${name} is the item&#x27;s name, ${date} and ${time} are when it is taken, and ${timestamp} is both in one</td></tr>
 </tbody></table></div>
@@ -215,6 +215,12 @@
 <tr><td><code>remote.tcp.port</code><br><span class="muted">port</span></td><td><code>9700</code></td><td>1 to 65535</td><td>The TCP port the JSON IPC is served on, when TCP is enabled</td></tr>
 <tr><td><code>remote.http.enabled</code><br><span class="muted">enabled</span></td><td>off</td><td>on or off</td><td>Serve the JSON IPC over HTTP</td></tr>
 <tr><td><code>remote.http.port</code><br><span class="muted">port</span></td><td><code>9780</code></td><td>1 to 65535</td><td>The HTTP port the JSON IPC is served on, when HTTP is enabled</td></tr>
+<tr><td><code>remote.mcp.enabled</code><br><span class="muted">enabled</span></td><td>off</td><td>on or off</td><td>Serve the Model Context Protocol over HTTP for MCP clients such as Claude</td></tr>
+<tr><td><code>remote.mcp.port</code><br><span class="muted">port</span></td><td><code>8765</code></td><td>1024 to 65535</td><td>The port the MCP server listens on, when enabled</td></tr>
+<tr><td><code>remote.mcp.bind-address</code><br><span class="muted">bind-address</span></td><td><code>127.0.0.1</code></td><td>text</td><td>The address the MCP server listens on; a non-loopback address needs a token</td></tr>
+<tr><td><code>remote.mcp.token</code><br><span class="muted">token</span></td><td><span class="muted">empty</span></td><td>text</td><td>The bearer token MCP clients must present; required for a non-loopback listen address</td></tr>
+<tr><td><code>remote.mcp.read-only</code><br><span class="muted">read-only</span></td><td>off</td><td>on or off</td><td>Offer only the MCP tools that look, not those that navigate, run actions or change settings</td></tr>
+<tr><td><code>remote.mcp.allow-raw-methods</code><br><span class="muted">allow-raw-methods</span></td><td>off</td><td>on or off</td><td>Offer the MCP call_method tool, which reaches any host method and bypasses the limits the other tools apply</td></tr>
 </tbody></table></div>
 <h2 id="scripts">Scripts</h2>
 <div class="table-wrap"><table>

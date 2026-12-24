@@ -11,8 +11,9 @@
 //!   actions.run     {"name", "value"?, "target"?} -> {}   value and target are passed to an action that takes them
 //!                   win.notify takes {"message", "level"?, "seconds"?} instead: it shows the message over the window
 //!                   (level is info, success, warning, error or plain; seconds is 4 by default).
-//!   window.info     {}                       -> {"current_path", "selected_file", "show_sidebar"}
+//!   window.info     {}                       -> {"current_path", "selected_file", "show_sidebar", "playlist_shown"}
 //!   window.set_show_sidebar {"show"}         -> {}
+//!   window.set_playlist_shown {"show"}       -> {}
 //!   tabs.list       {}                       -> {"tabs": [{"id", "index", "path", "active"}, ...]}
 //!   tabs.current    {}                       -> {"id", "index"}   both null when no tab is open
 //!   tabs.open       {"path", "activate"?}    -> {"id", "index"}   activate defaults to false
@@ -56,6 +57,28 @@
 //!                   otherwise. format is png or jpeg; quality (1 to 100, 85 by default) applies to jpeg; max_size limits the longest side, never enlarging; crop is {"x", "y", "width", "height"}
 //!                   as fractions (0 to 1) of the full picture, made before max_size. width and height are those of
 //!                   the result and source_width and source_height those of the picture before cropping.
+//!   view.screenshot_full {"format"?, "quality"?, "max_size"?} -> as view.screenshot
+//!                   The picture or video frame whole, with none of the viewer's filters applied (no crop,
+//!                   scale, pan, turn or mirror, zoom or interpolation): for a picture the picture as the file
+//!                   has it, for a video the frame as decoded and turned upright. jpeg is the default format here.
+//!   view.screenshot_cropped {"bounds", "format"?, "quality"?, "max_size"?} -> as view.screenshot, plus "bounds"
+//!                   The whole picture cropped to bounds, {"top", "right", "bottom", "left"} (or the fields, or
+//!                   [top, right, bottom, left]) as the pixels cropped from each side of the whole picture:
+//!                   the part kept is the width less left and right, by the height less top and bottom, made
+//!                   before max_size. The answer's bounds are those kept.
+//!   view.set_crop_bounds {"top", "right", "bottom", "left"} or {"bounds": [top, right, bottom, left]}
+//!                                            -> {"bounds", "source_width", "source_height"}
+//!                   Crops the video shown by exactly those amounts from each side, in pixels of the video turned
+//!                   upright, and keeps the crop with the file. The kept rectangle's edges are rounded to even
+//!                   pixels, as the crop filter needs. Fails when the viewer is closed or shows a picture.
+//!   view.screenshots_at {"timestamps", "format"?, "quality"?, "max_size"?}
+//!                                            -> {"screenshots": [{"timestamp", "actual_timestamp", "format", "mime_type", "width", "height",
+//!                                                "source_width", "source_height", "data"} or {"timestamp", "error"}, ...], "total"}
+//!                   The video shown captured at each timestamp (seconds from its start, at most 12), on a
+//!                   separate player, so the video in the viewer is not seeked or paused: each frame is the
+//!                   whole frame as decoded and turned upright, with none of the viewer's filters applied,
+//!                   encoded as view.screenshot_full encodes. A timestamp past the end captures the last
+//!                   frame; one whose frame cannot be captured gives its error in its place.
 //!   view.info       {}                       -> {"directory", "filename", "position", "duration", "width", "height",
 //!                                                "fps", "speed", "mime_type", "favourite", "playing", "volume", "muted", "repeat",
 //!                                                "slideshow", "rotation", "mirrored", "zoom", "fit", "scale"}
@@ -111,6 +134,11 @@
 //!                   Sets what is given and leaves the rest. A null rating takes the rating away. Setting views,
 //!                   watched_seconds or plays replaces the file's whole history, the one not given keeping its value.
 //!   history.list    {}                       -> {"history": [{"path", "hash", "rating", "views", "watched_seconds", "plays"}, ...]}
+//!   view.seek_to    {"seconds"}              -> {"position"}
+//!                   Goes to an absolute position in the video in the viewer, in seconds from its start
+//!                   (clamped to the video), unlike the video.seek action, which moves by seconds from the
+//!                   current position. position is where it lands, in seconds. Fails when the viewer is
+//!                   closed or shows a picture.
 //!                   The history of every file that has been watched, at the path it was last seen at, newest first.
 //!                   A file that was rated but never watched is not in it, as it has no path on record.
 //!   settings.list   {}                       -> {"settings": {key: value, ...}}
@@ -140,7 +168,8 @@ use crate::storage::bookmarks;
 use crate::storage::favourites::{is_favourite, Favourites};
 use crate::storage::file_settings::FileSettings;
 use crate::storage::watch_history::WatchHistory;
-use crate::services::image_encode::{self, Options};
+use crate::mpv::CropRect;
+use crate::services::image_encode::{self, Format, Options, PixelBounds};
 use crate::services::ipc::{Call as IpcCall, Error};
 use crate::keybindings::actions::{
     all, find, renamed_from, target_info, value_info, Scope, DEFAULT_NOTIFICATION_SECONDS, NOTIFICATION_LEVELS,
@@ -275,17 +304,82 @@ pub fn handle(window: &Window, method: &str, params: &Value) -> Result<Value, Er
             let Some(texture) = window.viewer_screenshot() else {
                 return Err(Error::new("no_media", "the viewer is not showing a picture or a video frame"));
             };
-            let png = texture.save_to_png_bytes();
-            let picture = image_encode::transcode(&png, &options)?;
-            Ok(json!({
-                "format": picture.format.name(),
-                "mime_type": picture.format.mime_type(),
-                "width": picture.width,
-                "height": picture.height,
-                "source_width": texture.width(),
-                "source_height": texture.height(),
-                "data": glib::base64_encode(&picture.bytes).as_str(),
-            }))
+            screenshot_result(&texture, &options)
+        }
+        "view.screenshot_full" => {
+            let options = Options::from_params_with_default_format(params, Format::Jpeg)?;
+            let Some(texture) = window.viewer_screenshot_full() else {
+                return Err(Error::new("no_media", "the viewer is not showing a picture or a video frame"));
+            };
+            screenshot_result(&texture, &options)
+        }
+        "view.screenshot_cropped" => {
+            let bounds = bounds_param(params)?;
+            let options = Options::from_params_with_default_format(params, Format::Jpeg)?.with_pixel_bounds(bounds);
+            let Some(texture) = window.viewer_screenshot_full() else {
+                return Err(Error::new("no_media", "the viewer is not showing a picture or a video frame"));
+            };
+            let mut result = screenshot_result(&texture, &options)?;
+            result["bounds"] = bounds.json();
+            Ok(result)
+        }
+        "view.set_crop_bounds" => {
+            let bounds = bounds_param(params)?;
+            if window.viewer_item().is_none() {
+                return Err(Error::new("no_media", "the viewer is not open"));
+            }
+            let Some((width, height)) = window.viewer_source_size() else {
+                return Err(Error::new("no_video", "the viewer is not showing a video"));
+            };
+            let invalid = |message: String| Error::new("invalid_params", message);
+            if bounds.top < 0 || bounds.left < 0 || bounds.right < 0 || bounds.bottom < 0 || bounds.left + bounds.right >= width || bounds.top + bounds.bottom >= height {
+                return Err(invalid(format!(
+                    "the bounds must each be 0 or more pixels cropped from a side and together crop less than the {width} by {height} video"
+                )));
+            }
+            // The crop filter needs even offsets and sizes, so the kept rectangle's edges are rounded down
+            // to even pixels and the bounds kept are the amounts those edges crop from each side.
+            let (left, top) = (bounds.left & !1, bounds.top & !1);
+            let (right_edge, bottom_edge) = ((width - bounds.right) & !1, (height - bounds.bottom) & !1);
+            if right_edge - left < 2 || bottom_edge - top < 2 {
+                return Err(invalid("the bounds leave too little of the video once rounded to even pixels".to_owned()));
+            }
+            let applied = PixelBounds { top, right: width - right_edge, bottom: height - bottom_edge, left };
+            let rect = CropRect { width: right_edge - left, height: bottom_edge - top, left, top };
+            if !window.viewer_set_crop_bounds(rect) {
+                return Err(Error::new("no_video", "the viewer is not showing a video"));
+            }
+            Ok(json!({"bounds": applied.json(), "source_width": width, "source_height": height}))
+        }
+        "view.screenshots_at" => {
+            let timestamps = timestamps_param(params)?;
+            let options = Options::from_params_with_default_format(params, Format::Jpeg)?;
+            if window.viewer_item().is_none() {
+                return Err(Error::new("no_media", "the viewer is not open"));
+            }
+            if window.viewer_source_size().is_none() {
+                return Err(Error::new("no_video", "the viewer is not showing a video"));
+            }
+            let micros: Vec<i64> = timestamps.iter().map(|seconds| (seconds * 1_000_000.0) as i64).collect();
+            let Some(captures) = window.viewer_screenshots_at(&micros) else {
+                return Err(Error::new("capture_failed", "the video's frames could not be captured"));
+            };
+            let screenshots: Vec<Value> = timestamps
+                .iter()
+                .zip(captures)
+                .map(|(requested, capture)| match capture {
+                    Some((texture, actual)) => match screenshot_result(&texture, &options) {
+                        Ok(mut shot) => {
+                            shot["timestamp"] = json!(requested);
+                            shot["actual_timestamp"] = actual.map_or(Value::Null, |micros| json!(micros as f64 / 1_000_000.0));
+                            shot
+                        }
+                        Err(err) => json!({"timestamp": requested, "error": err.message}),
+                    },
+                    None => json!({"timestamp": requested, "error": "no frame could be captured at this timestamp"}),
+                })
+                .collect();
+            Ok(json!({"screenshots": screenshots, "total": screenshots.len()}))
         }
         "upscaled.path" => {
             let original = match optional_text(params, "path")? {
@@ -302,6 +396,20 @@ pub fn handle(window: &Window, method: &str, params: &Value) -> Result<Value, Er
         "view.reload" => {
             window.reload_viewer();
             Ok(json!({}))
+        }
+        "view.seek_to" => {
+            let seconds = params
+                .get("seconds")
+                .and_then(Value::as_f64)
+                .filter(|seconds| seconds.is_finite() && *seconds >= 0.0)
+                .ok_or_else(|| Error::new("invalid_params", "the parameter seconds must be a number of 0 or more"))?;
+            if window.viewer_item().is_none() {
+                return Err(Error::new("no_media", "the viewer is not open"));
+            }
+            window
+                .seek_viewer_to((seconds * 1_000_000.0) as i64)
+                .map(|target| json!({"position": target as f64 / 1_000_000.0}))
+                .ok_or_else(|| Error::new("no_media", "the viewer is not showing a video"))
         }
         "thumbnails.get" => {
             let size = match params.get("max_size").filter(|size| !size.is_null()) {
@@ -534,10 +642,16 @@ pub fn handle(window: &Window, method: &str, params: &Value) -> Result<Value, Er
             "current_path": window.current_path().map(|path| path.to_stored()),
             "selected_file": window.selected_file(),
             "show_sidebar": window.show_sidebar(),
+            "playlist_shown": window.playlist_shown(),
         })),
         "window.set_show_sidebar" => {
             let shown = bool_param(params, "show")?;
             window.set_show_sidebar(shown);
+            Ok(json!({}))
+        }
+        "window.set_playlist_shown" => {
+            let shown = bool_param(params, "show")?;
+            window.set_playlist_shown(shown);
             Ok(json!({}))
         }
         "tabs.list" => {
@@ -656,6 +770,11 @@ pub fn handle(window: &Window, method: &str, params: &Value) -> Result<Value, Er
             let paths: Vec<String> = window.marked_paths().iter().map(|path| path.to_stored()).collect();
             Ok(json!({"paths": paths}))
         }
+        "files.set_marked" => {
+            let paths: Vec<Location> = path_list_param(params)?.into_iter().map(location).collect();
+            let marked = window.set_marked_paths(&paths);
+            Ok(json!({"marked": marked.iter().map(|path| path.to_stored()).collect::<Vec<_>>()}))
+        }
         "files.search" => search_files(window, params),
         "playlist.get" => Ok(crate::playlist::with(|playlist| {
             let items: Vec<Value> = playlist
@@ -677,6 +796,57 @@ pub fn handle(window: &Window, method: &str, params: &Value) -> Result<Value, Er
                 "items": items,
             })
         })),
+        "playlist.add" => {
+            let paths: Vec<Location> = path_list_param(params)?.into_iter().map(location).collect();
+            let added = window.playlist_add(paths);
+            Ok(json!({"added": added, "total": crate::playlist::with(|list| list.len())}))
+        }
+        "playlist.remove" => {
+            let paths: Vec<Location> = path_list_param(params)?.into_iter().map(location).collect();
+            let removed = window.playlist_remove(&paths);
+            Ok(json!({"removed": removed, "total": crate::playlist::with(|list| list.len())}))
+        }
+        "playlist.remove_at" => {
+            let index = params
+                .get("index")
+                .and_then(Value::as_i64)
+                .ok_or_else(|| Error::new("invalid_params", "the parameter index must be a whole number"))?;
+            let total = crate::playlist::with(|list| list.len());
+            let index = if index < 0 { total as i64 + index } else { index };
+            let removed = (index >= 0).then(|| window.playlist_remove_at(index as usize)).flatten();
+            Ok(json!({
+                "removed": removed.is_some(),
+                "path": removed.as_ref().map(|path| path.to_stored()),
+                "total": crate::playlist::with(|list| list.len()),
+            }))
+        }
+        "playlist.clear" => {
+            let removed = window.playlist_clear();
+            Ok(json!({"removed": removed, "total": 0}))
+        }
+        "playlist.load" => {
+            let path = location_param(params, "path")?;
+            let replace = optional_bool(params, "replace")?.unwrap_or(false);
+            match window.playlist_load_file(path.clone(), replace) {
+                Ok((loaded, skipped)) => Ok(json!({
+                    "loaded": loaded,
+                    "skipped": skipped,
+                    "total": crate::playlist::with(|list| list.len()),
+                    "path": path.to_stored(),
+                })),
+                Err(err) => Err(Error::new("file_error", err)),
+            }
+        }
+        "playlist.save" => {
+            let path = location_param(params, "path")?;
+            match window.save_playlist_to(path) {
+                Ok(saved) => Ok(json!({
+                    "path": saved.to_stored(),
+                    "total": crate::playlist::with(|list| list.len()),
+                })),
+                Err(err) => Err(Error::new("file_error", err)),
+            }
+        }
         "files.select_index" => {
             let index = params
                 .get("index")
@@ -1588,6 +1758,84 @@ fn set_setting(settings: &Settings, key: &str, value: &Value) -> Result<Value, E
 
 fn no_setting(key: &str) -> Error {
     Error::new("no_such_setting", format!("no setting named {key}"))
+}
+
+/// A viewer screenshot encoded as `options` ask, with the size of the picture it was made from.
+fn screenshot_result(texture: &gtk::gdk::Texture, options: &Options) -> Result<Value, Error> {
+    let png = texture.save_to_png_bytes();
+    let picture = image_encode::transcode(&png, options)?;
+    Ok(json!({
+        "format": picture.format.name(),
+        "mime_type": picture.format.mime_type(),
+        "width": picture.width,
+        "height": picture.height,
+        "source_width": texture.width(),
+        "source_height": texture.height(),
+        "data": glib::base64_encode(&picture.bytes).as_str(),
+    }))
+}
+
+/// A whole number in `value`, or `None` for anything else. A number written with a fraction that is
+/// whole (3.0) counts.
+fn int_value(value: &Value) -> Option<i32> {
+    if value.is_boolean() {
+        return None;
+    }
+    if let Some(number) = value.as_i64() {
+        return i32::try_from(number).ok();
+    }
+    let number = value.as_f64()?;
+    (number.fract() == 0.0 && number >= f64::from(i32::MIN) && number <= f64::from(i32::MAX)).then_some(number as i32)
+}
+
+/// The crop bounds in `params`, as the pixels cropped from each side of a picture: `bounds` as
+/// [top, right, bottom, left] or as {"top", "right", "bottom", "left"}, or those four fields at the top level.
+fn bounds_param(params: &Value) -> Result<PixelBounds, Error> {
+    let shape = || Error::new("invalid_params", "the bounds must be given as top, right, bottom and left in pixels, or as a bounds list [top, right, bottom, left]");
+    let from_object = |source: &Value| -> Result<PixelBounds, Error> {
+        let edge = |key: &str| {
+            source
+                .get(key)
+                .and_then(int_value)
+                .ok_or_else(|| Error::new("invalid_params", format!("the bounds need a whole number for {key}")))
+        };
+        Ok(PixelBounds { top: edge("top")?, right: edge("right")?, bottom: edge("bottom")?, left: edge("left")? })
+    };
+    match params.get("bounds").filter(|bounds| !bounds.is_null()) {
+        Some(Value::Array(items)) => {
+            if items.len() != 4 {
+                return Err(shape());
+            }
+            let edge = |index: usize| items[index].clone();
+            let whole = |index: usize| int_value(&edge(index)).ok_or_else(shape);
+            Ok(PixelBounds { top: whole(0)?, right: whole(1)?, bottom: whole(2)?, left: whole(3)? })
+        }
+        Some(source) => from_object(source),
+        None => from_object(params),
+    }
+}
+
+/// The timestamps in `params`, in seconds from the start of the video: at most twelve, each 0 or more.
+fn timestamps_param(params: &Value) -> Result<Vec<f64>, Error> {
+    let invalid = |message: &str| Error::new("invalid_params", message.to_owned());
+    let Some(values) = params.get("timestamps").and_then(Value::as_array) else {
+        return Err(invalid("the parameter timestamps must be a list of positions in seconds from the start of the video"));
+    };
+    if values.is_empty() {
+        return Err(invalid("timestamps must name at least one position"));
+    }
+    if values.len() > 12 {
+        return Err(invalid("at most 12 timestamps per call"));
+    }
+    values
+        .iter()
+        .map(|value| {
+            value
+                .as_f64()
+                .filter(|seconds| !value.is_boolean() && seconds.is_finite() && *seconds >= 0.0)
+                .ok_or_else(|| invalid("each timestamp must be a number of seconds, 0 or more"))
+        })
+        .collect()
 }
 
 fn text_param<'a>(params: &'a Value, key: &str) -> Result<&'a str, Error> {

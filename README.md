@@ -94,7 +94,7 @@ Playback via libmpv (or GTK/GStreamer): play/pause, seek by time, frame or chapt
 - Off until enabled in **Preferences → Plugins**, where their settings live; reloading while developing is
   opt-in under the **Advanced** tab.
 - Bundled plugins open archives, browse and sync Stash, describe and upscale pictures, chat about them with
-  voice, serve the SVP socket and provide an MCP server — see the table under
+  voice and serve the SVP socket — see the table under
   [Plugins and automation](#plugins-and-automation).
 - Around them, shell scripts run on the current item, and remote control over Unix socket, TCP or HTTP with
   an Open WebUI tool in [`clients/open-webui`](clients/open-webui) lets other programs drive the app.
@@ -211,6 +211,9 @@ The [settings reference](https://topher-au.github.io/rsimgv/docs/settings.html) 
 
 Plugins are off until enabled in **Preferences → Plugins** (see [Features](#features) for what the bundled
 ones do); discovery, the manifest and the Python API are in [docs/PLUGINS.md](docs/PLUGINS.md).
+
+The built-in MCP server is off until enabled under **Preferences → Integration → MCP server**; it then serves `http://127.0.0.1:8765/mcp` to MCP clients such as Claude Code (see
+[docs/MCP.md](docs/MCP.md)).
 
 The remote control interface is off by default. Enable a Unix socket, TCP or HTTP transport under
 **Preferences → Integration → Remote control**; the [remote control reference](https://topher-au.github.io/rsimgv/docs/remote-control.html)

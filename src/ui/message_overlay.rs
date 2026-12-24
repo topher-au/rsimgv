@@ -26,6 +26,8 @@ const FADE: Duration = Duration::from_millis(200);
 const SPACING: i32 = 6;
 /// The widest a message's text goes before it wraps, in characters.
 const WRAP_WIDTH: i32 = 60;
+/// The widest a message's detail line goes before it is ellipsized in the middle, in characters.
+const DETAIL_WIDTH: i32 = 100;
 
 /// Names a message that is up, for changing or dismissing it.
 pub type MessageId = u64;
@@ -127,6 +129,8 @@ pub enum Lifetime {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Message {
     pub text: String,
+    /// A second line under the text, kept on one line and ellipsized in the middle if it is too long.
+    pub detail: Option<String>,
     pub level: Level,
     /// Where it sits, or `None` for where the notification element says.
     pub position: Option<Slot>,
@@ -140,11 +144,19 @@ impl Message {
     pub fn notification(text: impl Into<String>) -> Self {
         Self {
             text: text.into(),
+            detail: None,
             level: Level::Info,
             position: None,
             lifetime: Lifetime::Temporary(DEFAULT_DURATION),
             dismissible: false,
         }
+    }
+
+    /// Sets the second line shown under the message's text, such as a path, kept on one line and ellipsized in the
+    /// middle when it does not fit.
+    pub fn detail(mut self, detail: impl Into<String>) -> Self {
+        self.detail = Some(detail.into());
+        self
     }
 
     /// A message that stays until it is dismissed, which its close button does.
@@ -355,12 +367,24 @@ impl MessageOverlay {
         if let Some(look) = self.inner.look.borrow().as_ref() {
             card.add_css_class(&look.class);
         }
+        let content = gtk::Box::new(gtk::Orientation::Vertical, 2);
+        content.set_hexpand(true);
         let label = gtk::Label::new(Some(&message.text));
         label.set_wrap(true);
         label.set_max_width_chars(WRAP_WIDTH);
         align_label(&label, align);
         label.set_hexpand(true);
-        card.append(&label);
+        content.append(&label);
+        if let Some(detail) = &message.detail {
+            let detail_label = gtk::Label::new(Some(detail));
+            detail_label.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
+            detail_label.set_max_width_chars(DETAIL_WIDTH);
+            detail_label.set_tooltip_text(Some(detail));
+            align_label(&detail_label, align);
+            detail_label.set_hexpand(true);
+            content.append(&detail_label);
+        }
+        card.append(&content);
         if message.dismissible {
             let close = gtk::Button::from_icon_name("window-close-symbolic");
             close.add_css_class("flat");

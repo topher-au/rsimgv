@@ -1017,9 +1017,18 @@
                                   </object>
                                 </child>
                                 <child>
-                                  <object class="AdwSwitchRow" id="thumbnail_bar_names_row">
-                                    <property name="title">Show file names</property>
+                                  <object class="AdwComboRow" id="thumbnail_bar_names_row">
+                                    <property name="title">Show filenames</property>
                                     <property name="subtitle">Under each thumbnail, shortened to fit its width</property>
+                                    <property name="model">
+                                      <object class="GtkStringList">
+                                        <items>
+                                          <item>Do not show</item>
+                                          <item>Display as filename</item>
+                                          <item>Display as title</item>
+                                        </items>
+                                      </object>
+                                    </property>
                                   </object>
                                 </child>
                               </object>
@@ -2095,6 +2104,59 @@
                                   <object class="AdwSwitchRow" id="ipc_external_row">
                                     <property name="title">Allow other machines to control rsimgv</property>
                                     <property name="subtitle">Applies to the TCP and HTTP ports, which otherwise accept only localhost. Anyone who can reach them can control rsimgv.</property>
+                                  </object>
+                                </child>
+                              </object>
+                            </child>
+                          </object>
+                        </child>
+                        <child>
+                          <object class="AdwPreferencesPage">
+                            <property name="title">MCP server</property>
+                            <property name="icon-name">network-workgroup-symbolic</property>
+                            <child>
+                              <object class="AdwPreferencesGroup">
+                                <property name="description">Lets MCP clients such as Claude control rsimgv over http://127.0.0.1:8765/mcp: browse folders, drive the viewer and change settings. Plain HTTP, so set a token if other people or machines can reach it. Clients must send it as a bearer token; a token is required for a non-loopback listen address.</property>
+                                <child>
+                                  <object class="AdwSwitchRow" id="mcp_enabled_row">
+                                    <property name="title">MCP server</property>
+                                    <property name="subtitle">Accepts commands from MCP clients on this computer</property>
+                                  </object>
+                                </child>
+                                <child>
+                                  <object class="AdwSpinRow" id="mcp_port_row">
+                                    <property name="title">Port</property>
+                                    <property name="adjustment">
+                                      <object class="GtkAdjustment">
+                                        <property name="lower">1024</property>
+                                        <property name="upper">65535</property>
+                                        <property name="step-increment">1</property>
+                                      </object>
+                                    </property>
+                                  </object>
+                                </child>
+                                <child>
+                                  <object class="AdwEntryRow" id="mcp_bind_row">
+                                    <property name="title">Listen address, blank for 127.0.0.1</property>
+                                    <property name="show-apply-button">true</property>
+                                  </object>
+                                </child>
+                                <child>
+                                  <object class="AdwEntryRow" id="mcp_token_row">
+                                    <property name="title">Access token</property>
+                                    <property name="show-apply-button">true</property>
+                                  </object>
+                                </child>
+                                <child>
+                                  <object class="AdwSwitchRow" id="mcp_read_only_row">
+                                    <property name="title">Read-only</property>
+                                    <property name="subtitle">Offer only the tools that look, not those that navigate, run actions or change settings</property>
+                                  </object>
+                                </child>
+                                <child>
+                                  <object class="AdwSwitchRow" id="mcp_allow_raw_row">
+                                    <property name="title">Allow raw host methods</property>
+                                    <property name="subtitle">Offer the call_method tool, which reaches any host method and bypasses the limits the other tools apply</property>
                                   </object>
                                 </child>
                               </object>

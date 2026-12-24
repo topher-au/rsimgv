@@ -246,6 +246,8 @@ SECTIONS = [
     ("Remote control", [
         "remote.socket.enabled", "remote.socket.path", "remote.external-access",
         "remote.tcp.enabled", "remote.tcp.port", "remote.http.enabled", "remote.http.port",
+        "remote.mcp.enabled", "remote.mcp.port", "remote.mcp.bind-address", "remote.mcp.token",
+        "remote.mcp.read-only", "remote.mcp.allow-raw-methods",
     ]),
     ("Scripts", ["scripts.list"]),
     ("Plugins", ["plugins.enabled", "plugins.extra-directories", "plugins.allow-reloading", "plugins.auto-reload", "plugins.allow-individual-reload"]),

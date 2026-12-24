@@ -118,7 +118,7 @@
     </key>
     <key name="remote-titles" type="b">
       <default>true</default>
-      <summary>Show the title another system, such as Stash, knows a file by in place of its file name, in the browse view, the playlist and the viewer's thumbnail bar</summary>
+      <summary>Show the title another system, such as Stash, knows a file by in place of its file name, in the browse view and the playlist</summary>
     </key>
     <key name="collapse-on-navigate" type="b">
       <default>false</default>
@@ -498,9 +498,14 @@
       <default>80</default>
       <summary>The size of the thumbnails in the viewer's thumbnail bar, in pixels</summary>
     </key>
-    <key name="names" type="b">
-      <default>false</default>
-      <summary>Show each file's name under its thumbnail in the viewer's thumbnail bar, shortened to fit</summary>
+    <key name="names" type="s">
+      <choices>
+        <choice value="none"/>
+        <choice value="filename"/>
+        <choice value="title"/>
+      </choices>
+      <default>'none'</default>
+      <summary>What is shown under each thumbnail in the viewer's thumbnail bar: nothing, the file's name, or the title another system knows it by where it has one, shortened to fit</summary>
     </key>
   </schema>
   <schema id="au.topher.rsimgv.image" path="/au/topher/rsimgv/image/">
@@ -1115,6 +1120,7 @@
     <child name="socket" schema="au.topher.rsimgv.remote.socket"/>
     <child name="tcp" schema="au.topher.rsimgv.remote.tcp"/>
     <child name="http" schema="au.topher.rsimgv.remote.http"/>
+    <child name="mcp" schema="au.topher.rsimgv.remote.mcp"/>
     <key name="external-access" type="b">
       <default>false</default>
       <summary>Let other machines reach the TCP and HTTP IPC ports, rather than only localhost</summary>
@@ -1140,6 +1146,33 @@
       <default>9780</default>
       <range min="1" max="65535"/>
       <summary>The HTTP port the JSON IPC is served on, when HTTP is enabled</summary>
+    </key>
+  </schema>
+  <schema id="au.topher.rsimgv.remote.mcp" path="/au/topher/rsimgv/remote/mcp/">
+    <key name="enabled" type="b">
+      <default>false</default>
+      <summary>Serve the Model Context Protocol over HTTP for MCP clients such as Claude</summary>
+    </key>
+    <key name="port" type="i">
+      <default>8765</default>
+      <range min="1024" max="65535"/>
+      <summary>The port the MCP server listens on, when enabled</summary>
+    </key>
+    <key name="bind-address" type="s">
+      <default>'127.0.0.1'</default>
+      <summary>The address the MCP server listens on; a non-loopback address needs a token</summary>
+    </key>
+    <key name="token" type="s">
+      <default>''</default>
+      <summary>The bearer token MCP clients must present; required for a non-loopback listen address</summary>
+    </key>
+    <key name="read-only" type="b">
+      <default>false</default>
+      <summary>Offer only the MCP tools that look, not those that navigate, run actions or change settings</summary>
+    </key>
+    <key name="allow-raw-methods" type="b">
+      <default>false</default>
+      <summary>Offer the MCP call_method tool, which reaches any host method and bypasses the limits the other tools apply</summary>
     </key>
   </schema>
   <schema id="au.topher.rsimgv.scripts" path="/au/topher/rsimgv/scripts/">

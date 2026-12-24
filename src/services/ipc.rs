@@ -35,7 +35,7 @@ const ANSWER_TIMEOUT: Duration = Duration::from_secs(180);
 /// The largest HTTP body accepted, in bytes.
 const MAX_BODY: usize = 1 << 20;
 /// The largest line accepted on the line transports and as an HTTP request line, in bytes.
-const MAX_LINE: usize = 1 << 20;
+pub(crate) const MAX_LINE: usize = 1 << 20;
 /// The most HTTP headers accepted, and the most bytes of headers in one request.
 const MAX_HEADERS: usize = 100;
 const MAX_HEADER_BYTES: usize = 64 * 1024;
@@ -57,6 +57,13 @@ pub struct Call {
 }
 
 impl Call {
+    /// A call to 'method' with 'params', and the receiver its answer comes back on.
+    pub fn new(method: String, params: Value) -> (Self, mpsc::Receiver<Result<Value, Error>>) {
+        let (reply, answer) = mpsc::channel();
+        let call = Self { method, params, reply, cancelled: Arc::new(AtomicBool::new(false)) };
+        (call, answer)
+    }
+
     pub fn respond(self, answer: Result<Value, Error>) {
         // The transport may have timed out and gone; there is nobody left to tell.
         let _ = self.reply.send(answer);
@@ -134,7 +141,7 @@ pub fn ipc_token() -> Option<String> {
 }
 
 /// Whether `given` is `expected`, compared without short-circuiting on the first differing byte.
-fn token_matches(given: &str, expected: &str) -> bool {
+pub(crate) fn token_matches(given: &str, expected: &str) -> bool {
     let (given, expected) = (given.as_bytes(), expected.as_bytes());
     let mut diff = (given.len() ^ expected.len()) as u32;
     for index in 0..given.len().max(expected.len()) {
@@ -487,12 +494,12 @@ fn serve_tcp(
 }
 
 /// The `Authorization: Bearer <token>` a client presents, on TCP's first line and as an HTTP header.
-fn bearer_token(line: &str) -> Option<&str> {
+pub(crate) fn bearer_token(line: &str) -> Option<&str> {
     line.trim().strip_prefix("Authorization: Bearer ").map(str::trim)
 }
 
 /// One capped line read: the line, the end of the stream, or a line past the size limit.
-enum LineRead {
+pub(crate) enum LineRead {
     Line(String),
     End,
     TooLong,
@@ -500,7 +507,7 @@ enum LineRead {
 
 /// Reads one line of at most `limit` bytes (newline included when present) without ever buffering more
 /// than the limit, however long the sender's line is. A final line without a newline still counts.
-fn read_line_capped<R: BufRead>(reader: &mut R, limit: usize) -> io::Result<LineRead> {
+pub(crate) fn read_line_capped<R: BufRead>(reader: &mut R, limit: usize) -> io::Result<LineRead> {
     let mut bytes: Vec<u8> = Vec::new();
     loop {
         let available = reader.fill_buf()?;
@@ -642,6 +649,23 @@ fn serve_http_request<S: Read + Write>(stream: S, calls: &mpsc::Sender<Call>, to
     reader.get_mut().write_all(response.as_bytes())
 }
 
+/// Sends one call to whoever carries calls out on the GTK thread, and waits for its answer. A call no
+/// answer reaches within 'timeout' is marked cancelled, so it is dropped rather than run late (see 'Call').
+pub fn request(calls: &mpsc::Sender<Call>, method: &str, params: Value, timeout: Duration) -> Result<Value, Error> {
+    let (call, answer) = Call::new(method.to_owned(), params);
+    let cancelled = call.cancelled.clone();
+    if calls.send(call).is_err() {
+        return Err(Error::new("not_running", "rsimgv is not running"));
+    }
+    match answer.recv_timeout(timeout) {
+        Ok(answer) => answer,
+        Err(_) => {
+            cancelled.store(true, Ordering::SeqCst);
+            Err(Error::new("timeout", "rsimgv did not answer in time"))
+        }
+    }
+}
+
 /// Carries out one request's JSON text and returns the response to send back.
 fn answer(text: &str, calls: &mpsc::Sender<Call>) -> Value {
     let message: Value = match serde_json::from_str(text) {
@@ -654,20 +678,9 @@ fn answer(text: &str, calls: &mpsc::Sender<Call>) -> Value {
     };
     let params = message.get("params").cloned().unwrap_or_else(|| json!({}));
 
-    let (reply, answer) = mpsc::channel();
-    let cancelled = Arc::new(AtomicBool::new(false));
-    let call = Call { method: method.to_owned(), params, reply, cancelled: cancelled.clone() };
-    if calls.send(call).is_err() {
-        return failure(id, "not_running", "rsimgv is not running");
-    }
-    match answer.recv_timeout(ANSWER_TIMEOUT) {
-        Ok(Ok(result)) => json!({"id": id, "result": result}),
-        Ok(Err(error)) => json!({"id": id, "error": {"code": error.code, "message": error.message}}),
-        Err(_) => {
-            // Whoever is holding the call now must not run it later; see `Call::cancelled`.
-            cancelled.store(true, Ordering::SeqCst);
-            failure(id, "timeout", "rsimgv did not answer in time")
-        }
+    match request(calls, method, params, ANSWER_TIMEOUT) {
+        Ok(result) => json!({"id": id, "result": result}),
+        Err(error) => failure(id, error.code, error.message),
     }
 }
 

@@ -6,6 +6,7 @@
 //! see `keybindings`.
 
 use std::cell::{Cell, OnceCell, RefCell};
+use std::rc::Rc;
 
 use gtk::glib::prelude::StaticType;
 use gtk::glib::subclass::Signal;
@@ -31,7 +32,7 @@ use crate::mpv::framing::{CropRect, Framing};
 use super::backdrop::Backdrop;
 use super::media_overlay::{clock, fraction, Frame, MediaOverlay};
 use crate::overlay::{Layout, Trigger, TRIGGERS};
-use super::thumbnail_bar::ThumbnailBar;
+use super::thumbnail_bar::{LabelDisplay, ThumbnailBar};
 use crate::vfs::{self, Location};
 
 mod timed_settings;
@@ -135,11 +136,13 @@ impl Default for ControlsLayout {
     }
 }
 
-/// How wide the controls are in a frame `frame_width` wide, when they need `natural` pixels.
-fn controls_width(frame_width: f64, natural: f64, layout: &ControlsLayout) -> f64 {
+/// How wide the controls are in a frame `frame_width` wide, when they need `natural` pixels and at least `minimum`:
+/// never narrower than the minimum the content needs (a dragged-in width below it would squeeze the buttons), and
+/// never wider than the room the frame leaves, which is the minimum itself when even that does not fit.
+fn controls_width(frame_width: f64, minimum: f64, natural: f64, layout: &ControlsLayout) -> f64 {
     let room = (frame_width - 2.0 * CONTROLS_EDGE).max(1.0);
     let width = if layout.width > 0.0 { frame_width * layout.width } else { natural };
-    width.min(room)
+    width.max(minimum.min(room)).min(room)
 }
 
 /// The left and top of controls `size` big in a frame `frame` big, centred where the layout says and kept within the frame.
@@ -170,6 +173,14 @@ const HEAT_MAX: f64 = 100.0;
 const SKIP_PEEK: std::time::Duration = std::time::Duration::from_millis(2000);
 /// How long the playback speed has to stay put before SVP is rebuilt for it, as each rebuild holds up the video.
 const SVP_SPEED_SETTLE: std::time::Duration = std::time::Duration::from_millis(300);
+/// How long a screenshot may wait for the player before it gives up, as its reply should come with the next frame.
+const SCREENSHOT_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+/// How long one capture at a timestamp may wait for its seek to land and its frame to come back.
+const TIMESTAMP_STEP_WAIT: std::time::Duration = std::time::Duration::from_secs(20);
+/// How long every capture at a timestamp together may take.
+const TIMESTAMP_ALL_WAIT: std::time::Duration = std::time::Duration::from_secs(110);
+/// How long a temporary stream may take to load its file before its captures are given up.
+const TIMESTAMP_LOAD_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
 /// How long, in milliseconds, a video waits to start by default after the viewer steps to it.
 const DEFAULT_VIDEO_START_DELAY: u64 = 150;
 
@@ -681,6 +692,8 @@ mod imp {
         pub(super) watch_rating: Cell<Option<u8>>,
         /// What another system knows of the item shown, looked up through its filesystem, if it was asked.
         pub(super) enrichment: RefCell<Option<vfs::Enrichment>>,
+        /// The title another system knows the item shown by, from its metadata or its enrichment, for the overlay's `title`.
+        pub(super) status_title: RefCell<Option<String>>,
         /// Where the video controls sit, and the drag that is moving them, with the layout and width it started from.
         pub(super) controls_layout: Cell<ControlsLayout>,
         pub(super) controls_drag: Cell<Option<(ControlsDrag, ControlsLayout, f64)>>,
@@ -991,6 +1004,97 @@ glib::wrapper! {
         @implements gtk::Accessible, gtk::Buildable, gtk::ConstraintTarget, gtk::Orientable;
 }
 
+/// The captures `MediaViewer::screenshots_at` is working through on its temporary stream: the positions
+/// asked for, in microseconds from the video's start, and the frames captured at them so far, each with
+/// the position its frame is at. `generation` counts the captures asked for, so a reply that comes in
+/// after its capture timed out finds a different count and is let go.
+struct TimestampCaptures {
+    stream: Option<crate::mpv::MpvStream>,
+    timestamps: Vec<i64>,
+    index: usize,
+    results: Vec<Option<(gdk::Texture, Option<i64>)>>,
+    generation: u64,
+    started: bool,
+    finished: bool,
+    asked_at: std::time::Instant,
+    timer: Option<glib::SourceId>,
+    poll_timer: Option<glib::SourceId>,
+}
+
+impl TimestampCaptures {
+    fn take_timer(&mut self) {
+        if let Some(timer) = self.timer.take() {
+            timer.remove();
+        }
+    }
+}
+
+/// Records `capture` for the timestamp in flight and goes on to the next, or ends the captures when there
+/// are none left.
+fn timestamp_record(state: &Rc<RefCell<TimestampCaptures>>, loop_: &glib::MainLoop, capture: Option<(gdk::Texture, Option<i64>)>) {
+    {
+        let mut state = state.borrow_mut();
+        if state.finished {
+            return;
+        }
+        state.take_timer();
+        state.results.push(capture);
+        state.index += 1;
+        state.generation += 1;
+    }
+    timestamp_next(state, loop_);
+}
+
+/// Asks the temporary stream for the next timestamp's frame, once it has loaded its file: it seeks there
+/// (on its own player, so the video in the viewer is not disturbed) and captures the frame the seek lands
+/// on, held until the seek lands as `screenshot_async` holds captures asked for mid-seek. A capture the
+/// player does not answer within TIMESTAMP_STEP_WAIT is recorded as missing and the next timestamp follows.
+fn timestamp_next(state: &Rc<RefCell<TimestampCaptures>>, loop_: &glib::MainLoop) {
+    let (stream, target, generation) = {
+        let mut state = state.borrow_mut();
+        if state.finished {
+            return;
+        }
+        let Some(stream) = state.stream.clone() else { return };
+        if !state.started {
+            if !stream.is_prepared() {
+                return;
+            }
+            state.started = true;
+        }
+        if state.index >= state.timestamps.len() {
+            drop(state);
+            loop_.quit();
+            return;
+        }
+        state.take_timer();
+        state.generation += 1;
+        (stream, state.timestamps[state.index], state.generation)
+    };
+    let (timer_state, timer_loop) = (Rc::downgrade(state), loop_.clone());
+    let timer = glib::timeout_add_local_once(TIMESTAMP_STEP_WAIT, move || {
+        if let Some(state) = timer_state.upgrade() {
+            if state.borrow().generation == generation {
+                // This timer is firing, so its id is let go rather than removed: removing a source that
+                // is already gone panics in glib.
+                state.borrow_mut().timer.take();
+                timestamp_record(&state, &timer_loop, None);
+            }
+        }
+    });
+    state.borrow_mut().timer = Some(timer);
+    stream.upcast_ref::<gtk::MediaStream>().seek(target);
+    let (answer_state, answer_loop) = (state.clone(), loop_.clone());
+    let answer_stream = stream.clone();
+    stream.screenshot_async(move |texture| {
+        if answer_state.borrow().generation != generation {
+            return;
+        }
+        let actual = texture.as_ref().map(|_| answer_stream.timestamp());
+        timestamp_record(&answer_state, &answer_loop, texture.map(|frame| (frame, actual)));
+    });
+}
+
 impl MediaViewer {
     /// The split view around the picture, whose sidebar holds the playlist while the viewer is shown.
     pub fn playlist_split(&self) -> OverlaySplitView {
@@ -1125,14 +1229,9 @@ impl MediaViewer {
         self.imp().thumbnail_bar.set_thumbnail_size(size);
     }
 
-    /// Shows the file name under each thumbnail, or not.
-    pub fn set_thumbnail_names(&self, shown: bool) {
-        self.imp().thumbnail_bar.set_names(shown);
-    }
-
-    /// Names each thumbnail by the title another system knows its file by where it has one, or by its file name.
-    pub fn set_remote_titles(&self, shown: bool) {
-        self.imp().thumbnail_bar.set_remote_titles(shown);
+    /// Shows `display` under each thumbnail in the thumbnail bar: nothing, the file name, or its title.
+    pub fn set_thumbnail_label_display(&self, display: LabelDisplay) {
+        self.imp().thumbnail_bar.set_names(display);
     }
 
     /// Shows the thumbnail bar for a moment, then leaves it to the pointer.
@@ -2384,6 +2483,28 @@ impl MediaViewer {
         }
     }
 
+    /// Goes to 'micros' from the start of the video, and shows how far it has got.
+    pub fn seek_to(&self, micros: i64) -> Option<i64> {
+        let imp = self.imp();
+        // Where the position stands now, counting a skip still on its way as already made: which way the
+        // overlay's direction arrow points after the move.
+        let seeking = imp.media.borrow().as_ref().is_some_and(|media| media.is_seeking());
+        let current = imp
+            .seek_landing
+            .get()
+            .filter(|_| seeking)
+            .map(|(target, _)| target)
+            .unwrap_or_else(|| imp.media.borrow().as_ref().map_or(0, |media| media.timestamp()));
+        let target = imp.controls.seek_to_position(micros)?;
+        let now = std::time::Instant::now();
+        imp.seek_landing.set(Some((target, now)));
+        self.note_change(Trigger::Seek);
+        self.peek_controls();
+        imp.seek_forward.set(target >= current);
+        self.refresh_overlay();
+        Some(target)
+    }
+
     /// Brings the video controls up for a moment, so the position slider shows where a skip went.
     fn peek_controls(&self) {
         let imp = self.imp();
@@ -2527,15 +2648,16 @@ impl MediaViewer {
             "performers",
             imp.status_performers.label().to_string().strip_prefix("Performers: ").unwrap_or_default().to_owned(),
         );
+        if let Some(title) = imp.status_title.borrow().as_ref().filter(|title| !title.is_empty()) {
+            values.insert("title", title.clone());
+        }
         let (views, watched) = self.watch_totals();
         values.insert("views", views.to_string());
-        values.insert(
-            "rating",
-            imp.watch_rating
-                .get()
-                .or_else(|| imp.enrichment.borrow().as_ref().and_then(|enriched| enriched.rating))
-                .map_or_else(String::new, rating_text),
-        );
+        let rating = imp.watch_rating.get().or_else(|| imp.enrichment.borrow().as_ref().and_then(|enriched| enriched.rating));
+        values.insert("rating", rating.map_or_else(String::new, rating_text));
+        if let Some(rating) = rating {
+            values.insert("rating-percent", rating.to_string());
+        }
         values.insert("watch-time", format_duration(watched));
         // The history as the widget shows it, each part left out while the settings do not count it, or it is empty.
         let history = imp.history.get();
@@ -2555,9 +2677,6 @@ impl MediaViewer {
             if !parts.is_empty() {
                 values.insert("history", parts.join("  "));
             }
-        }
-        if let Some(rating) = imp.watch_rating.get() {
-            values.insert("rating-percent", rating.to_string());
         }
         if is_favourite(&path) {
             values.insert("favourite", "yes".to_owned());
@@ -2810,7 +2929,11 @@ impl MediaViewer {
                     ControlsDrag::ResizeLeft | ControlsDrag::ResizeRight => {
                         // The controls grow around their centre, so the edge moves half as far as the width changes.
                         let grow = if matches!(mode, ControlsDrag::ResizeRight) { 2.0 * dx } else { -2.0 * dx };
-                        layout.width = ((start_width + grow) / frame_width).clamp(CONTROLS_MIN_WIDTH, 1.0);
+                        // No narrower than the content needs, when the frame has room for that; `controls_width` keeps it so.
+                        let (minimum, _, _, _) = imp.controls.measure(gtk::Orientation::Horizontal, -1);
+                        let room = (frame_width - 2.0 * CONTROLS_EDGE).max(1.0);
+                        let floor_share = if f64::from(minimum) <= room { (f64::from(minimum) / frame_width).max(CONTROLS_MIN_WIDTH) } else { CONTROLS_MIN_WIDTH };
+                        layout.width = ((start_width + grow) / frame_width).clamp(floor_share, 1.0);
                     }
                 }
                 imp.controls_layout.set(layout);
@@ -2884,9 +3007,12 @@ impl MediaViewer {
             return None;
         }
         let layout = imp.controls_layout.get();
-        let (_, natural, _, _) = imp.controls.measure(gtk::Orientation::Horizontal, -1);
-        let width = controls_width(frame.0, f64::from(natural), &layout);
-        let (_, height, _, _) = imp.controls.measure(gtk::Orientation::Vertical, width.ceil() as i32);
+        let (minimum, natural, _, _) = imp.controls.measure(gtk::Orientation::Horizontal, -1);
+        let width = controls_width(frame.0, f64::from(minimum), f64::from(natural), &layout);
+        // Measuring for a width below the minimum GTK warns about and clamps to the minimum anyway, so ask at the
+        // minimum when the frame itself is narrower than the controls need.
+        let height_width = width.max(f64::from(minimum)).ceil() as i32;
+        let (_, height, _, _) = imp.controls.measure(gtk::Orientation::Vertical, height_width);
         let height = f64::from(height);
         let (x, y) = controls_origin(frame, (width, height), &layout);
         Some((x, y, width, height))
@@ -2915,15 +3041,71 @@ impl MediaViewer {
     pub fn screenshot(&self) -> Option<gdk::Texture> {
         let imp = self.imp();
         let Some(media) = imp.media.borrow().clone() else { return imp.canvas.texture() };
-        // mpv captures the frame itself, at the video's own size.
         if let Some(stream) = media.downcast_ref::<crate::mpv::MpvStream>() {
-            return stream.screenshot();
+            return Self::captured_from(stream, false);
         }
+        self.frame_texture(&media)
+    }
+
+    /// The item shown whole, at its own size, with none of the viewer's filters applied: for a picture, the
+    /// picture as the file has it, which is what `screenshot` already gives; for a video, the frame as it is
+    /// decoded and turned upright, without the framing crop, aspect, turn, zoom, interpolation or backdrop
+    /// filters. `None` when nothing is shown, or a video has no frame yet.
+    pub fn screenshot_full(&self) -> Option<gdk::Texture> {
+        let imp = self.imp();
+        let Some(media) = imp.media.borrow().clone() else { return imp.canvas.texture() };
+        if let Some(stream) = media.downcast_ref::<crate::mpv::MpvStream>() {
+            return Self::captured_from(stream, true);
+        }
+        self.frame_texture(&media)
+    }
+
+    /// Waits for mpv to capture the stream's current frame, whole (`full`) or as shown. The capture is asked
+    /// for without waiting and waited for in a nested loop instead, so the events it waits behind (a seek
+    /// landing, the frame after it) keep being read while it is outstanding: waiting on the player outright
+    /// here froze the whole application after a seek, as the player could not finish the capture until this
+    /// thread had read those events and let the frame be rendered.
+    fn captured_from(stream: &crate::mpv::MpvStream, full: bool) -> Option<gdk::Texture> {
+        let loop_ = glib::MainLoop::new(None, false);
+        let captured = std::rc::Rc::new(RefCell::new(None::<Option<gdk::Texture>>));
+        let timeout_loop = loop_.clone();
+        let timeout = glib::timeout_add_local_once(SCREENSHOT_WAIT, move || {
+            timeout_loop.quit();
+        });
+        let (done_loop, done) = (loop_.clone(), captured.clone());
+        let answer = move |texture| {
+            *done.borrow_mut() = Some(texture);
+            done_loop.quit();
+        };
+        if full {
+            stream.screenshot_full_async(answer);
+        } else {
+            stream.screenshot_async(answer);
+        }
+        if captured.borrow().is_none() {
+            // Let go of the GIL while waiting, if this thread holds it (a plugin asking over the
+            // idle pump does): the player's VapourSynth filter runs Python in this same interpreter,
+            // and a seek landing can need it at once, so holding it here would leave the seek -- and
+            // this capture behind it -- waiting on this thread itself.
+            #[cfg(feature = "python")]
+            if pyo3::Python::try_attach(|py| py.detach(|| loop_.run())).is_none() {
+                loop_.run();
+            }
+            #[cfg(not(feature = "python"))]
+            loop_.run();
+        }
+        unsafe { glib::ffi::g_source_remove(timeout.as_raw()) };
+        let texture = captured.borrow_mut().take().flatten();
+        texture
+    }
+
+    /// A frame of a stream mpv is not playing, at its own size. Any other frame than a texture is drawn at
+    /// its own size and rendered to a texture by the window's renderer.
+    fn frame_texture(&self, media: &gtk::MediaStream) -> Option<gdk::Texture> {
         let frame = media.current_image();
         if let Ok(texture) = frame.clone().downcast::<gdk::Texture>() {
             return Some(texture);
         }
-        // Any other frame is drawn at its own size and rendered to a texture by the window's renderer.
         let (width, height) = (frame.intrinsic_width(), frame.intrinsic_height());
         if width <= 0 || height <= 0 {
             return None;
@@ -2933,6 +3115,121 @@ impl MediaViewer {
         let node = snapshot.to_node()?;
         let renderer = self.native()?.renderer()?;
         Some(renderer.render_texture(node, Some(&gtk::graphene::Rect::new(0.0, 0.0, width as f32, height as f32))))
+    }
+
+    /// The video shown at its own size, turned upright and before any crop, if it is known.
+    pub fn video_source_size(&self) -> Option<(i32, i32)> {
+        let media = self.imp().media.borrow().clone()?;
+        media.downcast_ref::<crate::mpv::MpvStream>()?.source_size()
+    }
+
+    /// Crops the video shown to exactly `rect`, holding the crop so it is not looked for again, and keeps
+    /// it with the file as a dragged crop is kept. `false` when no video played by mpv is shown.
+    pub fn set_crop_bounds(&self, rect: CropRect) -> bool {
+        let imp = self.imp();
+        let Some(stream) = imp.media.borrow().as_ref().and_then(|media| media.downcast_ref::<crate::mpv::MpvStream>()).cloned() else {
+            return false;
+        };
+        stream.begin_crop_preview(rect);
+        stream.lock_crop(Some(rect));
+        // A crop set exactly is exact, so the standard shape is let go, as a dragged crop lets it go.
+        let _ = crate::settings::app_settings().set_string("video.crop.ratio", "auto");
+        self.save_crop_lock(Some(rect), true);
+        self.announce("Crop set", false);
+        true
+    }
+
+    /// Captures the video shown at each of `timestamps` (microseconds from its start), on a temporary
+    /// stream through this window's preview player, so the video in the viewer is not seeked, paused or
+    /// otherwise disturbed. Each frame is the whole frame as decoded and turned upright, with none of
+    /// the viewer's filters applied, and the position it is at; a timestamp past the end captures the
+    /// last frame. A timestamp whose frame cannot be captured in time gives `None` in its place, as does
+    /// every timestamp when the temporary stream's file never loads. `None` when no video played by mpv
+    /// is shown, or its temporary stream cannot be made.
+    pub fn screenshots_at(&self, timestamps: &[i64]) -> Option<Vec<Option<(gdk::Texture, Option<i64>)>>> {
+        let imp = self.imp();
+        let viewer = imp
+            .media
+            .borrow()
+            .as_ref()
+            .and_then(|media| media.downcast_ref::<crate::mpv::MpvStream>())
+            .cloned()?;
+        let path = viewer.path();
+        if path.as_os_str().is_empty() {
+            return None;
+        }
+        let preview = match self.root().map(|root| root.upcast::<glib::Object>()) {
+            Some(owner) => crate::mpv::MpvStream::for_preview_in(&owner, &path, &imp.mpv_options.borrow()),
+            None => crate::mpv::MpvStream::for_preview(&path, &imp.mpv_options.borrow()),
+        }?;
+        let state = Rc::new(RefCell::new(TimestampCaptures {
+            stream: Some(preview),
+            timestamps: timestamps.to_vec(),
+            index: 0,
+            results: Vec::new(),
+            generation: 0,
+            started: false,
+            finished: false,
+            asked_at: std::time::Instant::now(),
+            timer: None,
+            poll_timer: None,
+        }));
+        let loop_ = glib::MainLoop::new(None, false);
+        let overall_loop = loop_.clone();
+        let overall = glib::timeout_add_local_once(TIMESTAMP_ALL_WAIT, move || {
+            overall_loop.quit();
+        });
+        // Until the temporary stream has loaded its file, ask again shortly whether it has; a file that
+        // never loads ends the captures at TIMESTAMP_LOAD_WAIT instead of waiting for a first frame.
+        let (poll_state, poll_loop) = (Rc::downgrade(&state), loop_.clone());
+        let poll = glib::timeout_add_local(std::time::Duration::from_millis(100), move || {
+            let Some(state) = poll_state.upgrade() else { return glib::ControlFlow::Break };
+            let (started, elapsed) = {
+                let state = state.borrow();
+                (state.started, state.asked_at.elapsed())
+            };
+            if started {
+                state.borrow_mut().poll_timer.take();
+                return glib::ControlFlow::Break;
+            }
+            if elapsed >= TIMESTAMP_LOAD_WAIT {
+                state.borrow_mut().poll_timer.take();
+                poll_loop.quit();
+                return glib::ControlFlow::Break;
+            }
+            timestamp_next(&state, &poll_loop);
+            if state.borrow().started {
+                state.borrow_mut().poll_timer.take();
+                glib::ControlFlow::Break
+            } else {
+                glib::ControlFlow::Continue
+            }
+        });
+        state.borrow_mut().poll_timer = Some(poll);
+        // Wait in a nested loop, as capturing one frame does, so the temporary stream's events (its file
+        // loading, its seeks landing) keep being read while the captures are outstanding.
+        #[cfg(feature = "python")]
+        if pyo3::Python::try_attach(|py| py.detach(|| loop_.run())).is_none() {
+            loop_.run();
+        }
+        #[cfg(not(feature = "python"))]
+        loop_.run();
+        unsafe { glib::ffi::g_source_remove(overall.as_raw()) };
+        let (stream, mut results) = {
+            let mut state = state.borrow_mut();
+            state.finished = true;
+            state.generation += 1;
+            state.take_timer();
+            if let Some(timer) = state.poll_timer.take() {
+                timer.remove();
+            }
+            (state.stream.take(), std::mem::take(&mut state.results))
+        };
+        if let Some(stream) = stream {
+            stream.stop();
+        }
+        results.resize_with(timestamps.len(), || None);
+        Some(results)
     }
 
     /// Whether the item shown is a video.
@@ -3353,21 +3650,30 @@ impl MediaViewer {
         imp.status_performers.set_label("");
         imp.status_performers.set_visible(false);
         *imp.enrichment.borrow_mut() = None;
+        *imp.status_title.borrow_mut() = None;
         // The file is read on a worker, so a slow or remote file does not hold up the viewer. What another
         // system knows of it is looked up there too, by what the file is: a local file Stash also has is found
         // by its hash, and its tags, performers, rating and watching there fill in what rsimgv does not hold.
         let stat_path = path.clone();
         let weak = self.downgrade();
         glib::spawn_future_local(async move {
-            let stat = vfs::stat(&stat_path).await.map(|file| (file.size, file.modified.unwrap_or_default(), file.tags, file.performers));
+            let stat = vfs::stat(&stat_path).await.map(|file| (file.size, file.modified.unwrap_or_default(), file.tags, file.performers, file.title));
             let enriched = vfs::enrich(&stat_path).await;
             let Some(viewer) = weak.upgrade() else { return };
             if viewer.shown_path().as_ref() != Some(&path) {
                 return;
             }
             *viewer.imp().enrichment.borrow_mut() = enriched.clone();
+            *viewer.imp().status_title.borrow_mut() = enriched
+                .as_ref()
+                .and_then(|enriched| enriched.title.clone())
+                .map(|title| title.trim().to_owned())
+                .filter(|title| !title.is_empty());
             // The file is only shown if it is still the one shown when its stat returns.
-            if let Ok((size, mtime, tags, performers)) = stat {
+            if let Ok((size, mtime, tags, performers, title)) = stat {
+                if let Some(title) = title.map(|title| title.trim().to_owned()).filter(|title| !title.is_empty()) {
+                    *viewer.imp().status_title.borrow_mut() = Some(title);
+                }
                 let tags = if tags.is_empty() {
                     enriched.as_ref().map_or_else(Vec::new, |enriched| enriched.tags.clone())
                 } else {
@@ -3847,6 +4153,7 @@ impl MediaViewer {
         imp.watch_hash.take();
         imp.watch_rating.set(None);
         imp.enrichment.borrow_mut().take();
+        imp.status_title.borrow_mut().take();
         imp.watch_stored.set((0, 0.0));
         imp.watch_session.set(WatchSession::default());
         imp.watch_last_tick.set(None);

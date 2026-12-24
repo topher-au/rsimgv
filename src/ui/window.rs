@@ -28,6 +28,7 @@ use super::{CursorMove, Level, Message};
 use super::message_overlay::MessageId;
 use super::keybinds_overlay::KeybindsOverlay;
 use super::playlist_panel::{stamp, PlaylistPanel, SortColumn};
+use super::thumbnail_bar::LabelDisplay;
 use crate::media::zoom::ZOOM_STEP;
 use crate::media::orientation::Orientation;
 use crate::fs::caches::{self, Cache};
@@ -181,6 +182,9 @@ mod imp {
         /// The preferences dialog while it is open, so activating Preferences again raises it instead of
         /// building (and leaking the settings handlers of) a second one.
         pub(super) preferences_dialog: RefCell<Option<glib::WeakRef<PreferencesDialog>>>,
+        /// Where the preferences dialog last stood (a section, or a section and tab in it), reopened there
+        /// by default.
+        pub(super) preferences_target: RefCell<Option<String>>,
         /// The search bar under the header, which filters the browse view of the tab shown.
         pub(super) browse_search: std::cell::OnceCell<BrowseSearch>,
     }
@@ -523,7 +527,7 @@ impl Window {
                     settings.boolean("viewer.thumbnail-bar.pinned"),
                 );
                 window.imp().viewer.set_thumbnail_size(settings.int("viewer.thumbnail-bar.size"));
-                window.imp().viewer.set_thumbnail_names(settings.boolean("viewer.thumbnail-bar.names"));
+                window.imp().viewer.set_thumbnail_label_display(LabelDisplay::from_name(&settings.string("viewer.thumbnail-bar.names")));
             }
         };
         apply_thumbnail_bar(settings, "viewer.thumbnail-bar.side");
@@ -537,16 +541,13 @@ impl Window {
         ] {
             handlers.borrow_mut().push(settings.connect_changed(key, apply_thumbnail_bar.clone()));
         }
-        // Remote titles are shown in the browse view through its bound property, and here in the playlist
-        // and the viewer's thumbnail bar, which have no such property.
-        imp.viewer.set_remote_titles(settings.boolean("browse.remote-titles"));
+        // Remote titles are shown in the browse view through its bound property, and here in the playlist,
+        // which has no such property. The thumbnail bar has its own choice, under Show filenames.
         handlers.borrow_mut().push(settings.connect_changed("browse.remote-titles", {
             let weak = window.downgrade();
-            move |settings, _| {
+            move |_settings, _| {
                 let Some(window) = weak.upgrade() else { return };
-                let on = settings.boolean("browse.remote-titles");
                 for other in window.app_windows() {
-                    other.imp().viewer.set_remote_titles(on);
                     if let Some(panel) = other.imp().playlist_panel.get() {
                         panel.refresh();
                     }
@@ -1449,7 +1450,10 @@ impl Window {
             "app.quit" => {
                 let _ = WidgetExt::activate_action(self, "app.quit", None);
             }
-            "win.settings" => self.present_preferences((target == "keybindings").then_some("keybindings")),
+            "win.settings" | "win.settings-option" => {
+                let unspecified = name == "win.settings" && call.target.is_none();
+                self.present_preferences(if unspecified { None } else { Some(target) })
+            }
             "win.toggle-fullscreen" => {
                 if self.is_fullscreen() {
                     self.unfullscreen();
@@ -1548,6 +1552,8 @@ impl Window {
             "view.toggle-thumbnail-bar-overlay" => self.toggle_setting("viewer.thumbnail-bar.overlay"),
             "view.toggle-status-bar" => self.toggle_setting("viewer.status-bar.shown"),
             "view.save-screenshot" => self.save_screenshot(),
+            "view.copy-screenshot" => self.copy_screenshot(),
+            "view.open-screenshot" => self.open_screenshot_in_new_tab(),
             "view.toggle-slideshow" => viewer.toggle_auto_advance(),
             "view.toggle-slideshow-shuffle" => self.toggle_slideshow_shuffle(),
             "view.rotate" => {
@@ -2771,8 +2777,9 @@ impl Window {
         adw::prelude::AdwDialogExt::present(&dialog, Some(self));
     }
 
-    /// Makes the playlist what was loaded, or adds it to the end, and says how that went.
-    fn take_loaded_playlist(&self, loaded: format::Parsed, replace: bool, source: Option<Location>) {
+    /// Makes the playlist what was loaded, or adds it to the end. Gives how many items the playlist then
+    /// held from it and how many entries were left out. The caller says how it went and shows the change.
+    fn apply_loaded_playlist(&self, loaded: format::Parsed, replace: bool, source: Option<Location>) -> (usize, usize) {
         let format::Parsed { paths, titles, durations, skipped, state } = loaded;
         let saved = paths.clone();
         let entries = paths.into_iter().zip(titles);
@@ -2795,6 +2802,12 @@ impl Window {
             }
             count
         });
+        (count, skipped)
+    }
+
+    /// Makes the playlist what was loaded, or adds it to the end, and says how that went.
+    fn take_loaded_playlist(&self, loaded: format::Parsed, replace: bool, source: Option<Location>) {
+        let (count, skipped) = self.apply_loaded_playlist(loaded, replace, source);
         let mut text = format!("Loaded {count} {}", if count == 1 { "item" } else { "items" });
         if skipped > 0 {
             text.push_str(&format!(", leaving out {skipped} that {} not a picture or video on this computer", if skipped == 1 { "is" } else { "are" }));
@@ -3977,29 +3990,96 @@ impl Window {
         self.imp().viewer.screenshot()
     }
 
-    /// Saves the viewer's picture or video frame as a PNG in the screenshot folder, and says where it went.
-    fn save_screenshot(&self) {
+    /// The media the viewer shows whole, at its own size and with none of the viewer's filters applied, while
+    /// it is open. See the viewer's screenshot_full.
+    pub fn viewer_screenshot_full(&self) -> Option<gdk::Texture> {
+        if !self.viewer_is_open() {
+            return None;
+        }
+        self.imp().viewer.screenshot_full()
+    }
+
+    /// The video the viewer shows at its own size, turned upright and before any crop, while it is open.
+    pub fn viewer_source_size(&self) -> Option<(i32, i32)> {
+        if !self.viewer_is_open() {
+            return None;
+        }
+        self.imp().viewer.video_source_size()
+    }
+
+    /// Crops the video the viewer shows to exactly rect, holding and keeping the crop. Whether a video was shown.
+    pub fn viewer_set_crop_bounds(&self, rect: crate::mpv::CropRect) -> bool {
+        if !self.viewer_is_open() {
+            return false;
+        }
+        self.imp().viewer.set_crop_bounds(rect)
+    }
+
+    /// Captures the video the viewer shows at each of `timestamps` (microseconds from its start) on a
+    /// temporary preview stream, leaving the video shown undisturbed. Each capture is the frame and the
+    /// position it is at, or `None` where no frame could be captured. `None` when the viewer is closed or
+    /// shows no video played by mpv.
+    pub fn viewer_screenshots_at(&self, timestamps: &[i64]) -> Option<Vec<Option<(gtk::gdk::Texture, Option<i64>)>>> {
+        if !self.viewer_is_open() {
+            return None;
+        }
+        self.imp().viewer.screenshots_at(timestamps)
+    }
+
+    /// Writes the viewer's picture or video frame as a new PNG in the screenshot folder, with the name the
+    /// screenshot template makes, and returns the path it was written to.
+    fn write_screenshot(&self) -> Result<std::path::PathBuf, String> {
         use crate::services::screenshot;
         let (Some(texture), Some(item)) = (self.viewer_screenshot(), self.viewer_item()) else {
-            self.notify_error("There is no picture or video frame to save");
-            return;
+            return Err("There is no picture or video frame to save".to_owned());
         };
         let settings = crate::settings::app_settings();
         let name = item.path.file_name().map(|name| std::path::Path::new(&name).file_stem().unwrap_or(&name).to_string_lossy().into_owned()).unwrap_or_default();
-        let now = match glib::DateTime::now_local() {
-            Ok(now) => now,
-            Err(_) => {
-                self.notify_error("Cannot save the screenshot: the local time is unavailable");
-                return;
-            }
-        };
+        let now = glib::DateTime::now_local().map_err(|_| "Cannot save the screenshot: the local time is unavailable".to_owned())?;
         let stem = screenshot::file_stem(&settings.string("screenshot.filename"), &name, &now);
         let folder = screenshot::folder(&settings.string("screenshot.directory"));
         let path = screenshot::free_path(&folder, &stem);
-        let saved = std::fs::create_dir_all(&folder).and_then(|()| std::fs::write(&path, texture.save_to_png_bytes()));
-        match saved {
-            Ok(()) => self.notify(&format!("Saved screenshot {}", path.display())),
-            Err(err) => self.notify_error(&format!("Cannot save the screenshot to {}: {err}", path.display())),
+        std::fs::create_dir_all(&folder)
+            .and_then(|()| std::fs::write(&path, texture.save_to_png_bytes()))
+            .map_err(|err| format!("Cannot save the screenshot to {}: {err}", path.display()))?;
+        Ok(path)
+    }
+
+    /// Says that the screenshot was saved to the file at `path`, on a second line kept to one line.
+    fn notify_screenshot_saved(&self, path: &std::path::Path) {
+        let detail = path.display().to_string();
+        self.messages().show(Message::notification("Saved screenshot to file:").detail(detail));
+    }
+
+    /// Saves the viewer's picture or video frame as a PNG in the screenshot folder, and says where it went.
+    fn save_screenshot(&self) {
+        match self.write_screenshot() {
+            Ok(path) => self.notify_screenshot_saved(&path),
+            Err(err) => self.notify_error(&err),
+        }
+    }
+
+    /// Copies the viewer's picture or video frame to the clipboard as an image.
+    fn copy_screenshot(&self) {
+        let Some(texture) = self.viewer_screenshot() else {
+            self.notify_error("There is no picture or video frame to copy");
+            return;
+        };
+        self.clipboard().set_texture(&texture);
+        self.notify("Saved screenshot to clipboard");
+    }
+
+    /// Saves the viewer's picture or video frame as a PNG in the screenshot folder and opens it in a new tab.
+    fn open_screenshot_in_new_tab(&self) {
+        match self.write_screenshot() {
+            Ok(path) => {
+                if !self.open_path(&Location::local(&path), Destination::NewTab { activate: true }, false) {
+                    self.notify_error(&format!("Cannot open the screenshot {}", path.display()));
+                    return;
+                }
+                self.notify_screenshot_saved(&path);
+            }
+            Err(err) => self.notify_error(&err),
         }
     }
 
@@ -4036,6 +4116,15 @@ impl Window {
         if self.viewer_is_open() {
             self.imp().viewer.reload();
         }
+    }
+
+    /// Goes to an absolute position in the video the viewer shows, 'micros' from its start, and gives where
+    /// it lands; 'None' when the viewer is closed or shows a picture.
+    pub fn seek_viewer_to(&self, micros: i64) -> Option<i64> {
+        if !self.viewer_is_open() {
+            return None;
+        }
+        self.imp().viewer.seek_to(micros)
     }
 
     /// The overlay that shows messages over the window.
@@ -4422,6 +4511,120 @@ impl Window {
     /// The items marked in the selected tab's browse view.
     pub fn marked_paths(&self) -> Vec<Location> {
         self.active_browse().map(|browse| browse.marked_paths()).unwrap_or_default()
+    }
+
+    /// Marks exactly the listed items among `paths` in the selected tab's browse view, and unmarks the rest.
+    /// Returns the marked items afterwards, in listed order.
+    pub fn set_marked_paths(&self, paths: &[Location]) -> Vec<Location> {
+        let Some(browse) = self.active_browse() else { return Vec::new() };
+        browse.set_marked_paths(paths);
+        browse.marked_paths()
+    }
+
+    /// Whether the playlist panel is shown beside the page or in its own window.
+    pub fn playlist_shown(&self) -> bool {
+        self.imp().playlist_shown.get() || self.imp().playlist_window.borrow().is_some()
+    }
+
+    /// Shows or hides the playlist panel beside the page. While the playlist is in its own window it is
+    /// already shown there, so asking to show it does nothing; asking to hide it puts it back beside the
+    /// page, hidden.
+    pub fn set_playlist_shown(&self, shown: bool) {
+        if self.imp().playlist_window.borrow().is_some() {
+            if !shown {
+                let settings = crate::settings::app_settings();
+                self.attach_playlist(&settings);
+                self.active_playlist_split().set_show_sidebar(false);
+            }
+            return;
+        }
+        self.active_playlist_split().set_show_sidebar(shown);
+    }
+
+    /// Adds the pictures and videos among `targets`, and those in and under the ones that are folders, to
+    /// the playlist's end, skipping ones already there. Returns how many were added.
+    pub fn playlist_add(&self, targets: Vec<Location>) -> usize {
+        let files = media_among(&targets, self.show_hidden());
+        if files.is_empty() {
+            return 0;
+        }
+        let added = playlist::with(|list| list.add(files.iter().cloned()));
+        if added > 0 {
+            self.playlist_changed();
+        }
+        added
+    }
+
+    /// Removes `paths` from the playlist, and whatever is under those that are folders. Returns how many went.
+    pub fn playlist_remove(&self, paths: &[Location]) -> usize {
+        let removed = playlist::with(|list| list.remove_under(paths));
+        if removed > 0 {
+            self.playlist_changed();
+        }
+        removed
+    }
+
+    /// Removes the item at `index` in the order the playlist shows, if there is one, and gives its path back.
+    pub fn playlist_remove_at(&self, index: usize) -> Option<Location> {
+        let path = playlist::with(|list| list.order().get(index).cloned())?;
+        playlist::with(|list| list.remove_at(index)).then(|| {
+            self.playlist_changed();
+            path
+        })
+    }
+
+    /// Takes every item off the playlist. Returns how many there were.
+    pub fn playlist_clear(&self) -> usize {
+        let removed = playlist::with(|list| list.len());
+        if removed > 0 {
+            playlist::with(|list| list.clear());
+            self.playlist_changed();
+        }
+        removed
+    }
+
+    /// Reads the playlist file `path` and makes the playlist what it holds (`replace`), or adds it to the
+    /// end. Reading waits on the file, which is small. Gives how many items it held and how many entries
+    /// were left out for not being a picture or video on this computer.
+    pub fn playlist_load_file(&self, path: Location, replace: bool) -> Result<(usize, usize), String> {
+        let name = path.name();
+        let loaded = read_playlist_file(&path).map_err(|err| format!("could not read {name}: {err}"))?;
+        if loaded.paths.is_empty() {
+            return Err(format!("{name} has no pictures or videos on this computer"));
+        }
+        let (count, skipped) = self.apply_loaded_playlist(loaded, replace, replace.then_some(path));
+        self.playlist_changed();
+        Ok((count, skipped))
+    }
+
+    /// Writes the playlist to `path`, in the format its extension names (a name without one becomes an
+    /// XSPF file), and remembers it as the playlist's file. Gives the file written. Unlike
+    /// `write_playlist_file`, which answers the dialog's choice later, this writes here and reports back.
+    pub fn save_playlist_to(&self, path: Location) -> Result<Location, String> {
+        if !path.is_local() {
+            return Err("a playlist can only be saved to a file on this computer".to_owned());
+        }
+        let (path, file_format) = match Format::from_path(&path) {
+            Some(file_format) => (path, file_format),
+            None => {
+                let mut name = path.file_name().unwrap_or_default();
+                name.push(".xspf");
+                let folder = path.parent().unwrap_or_else(|| path.clone());
+                (folder.join(name), Format::Xspf)
+            }
+        };
+        self.cache_playlist_durations();
+        let (entries, state) = playlist::with(|list| {
+            let order = if file_format == Format::Xspf { list.items() } else { list.order() };
+            let entries: Vec<format::Item> = order.iter().map(|path| (path.clone(), list.title(path), list.duration(path))).collect();
+            let state = if file_format == Format::Xspf { list.state() } else { list.export_state() };
+            (entries, state)
+        });
+        let text = format::write(file_format, &entries, &state);
+        let file = path.as_local_path().ok_or_else(|| "a playlist can only be saved to a file on this computer".to_owned())?;
+        crate::storage::atomic_file::write(file, text.as_bytes()).map_err(|err| format!("could not save {}: {err}", path.name()))?;
+        playlist::with(|list| list.set_source(Some(path.clone())));
+        Ok(path)
     }
 
     pub fn show_sidebar(&self) -> bool {
@@ -5117,10 +5320,12 @@ impl Window {
         }
     }
 
-    /// Opens the preferences dialog on the page named `page`, or on the first page. While one is already
+    /// Opens the preferences dialog where `target` names -- a page, a tab in it, or a preference row in a tab
+    /// to highlight -- where it last stood where it names none, or on the first page where it never stood.
+    /// While one is already
     /// open it is raised instead of building another: each dialog wires its own settings handlers, so a
     /// second one would stack a duplicate set on the shared `Settings`.
-    fn present_preferences(&self, page: Option<&str>) {
+    fn present_preferences(&self, target: Option<&str>) {
         if let Some(settings) = self.imp().settings.get() {
             // Bound first: a `borrow()` temporary in the match scrutinee would live across the arms and
             // panic on the `borrow_mut()` that records a newly built dialog.
@@ -5131,11 +5336,19 @@ impl Window {
                     let dialog = PreferencesDialog::new(settings);
                     *self.imp().preferences_dialog.borrow_mut() = Some(dialog.downgrade());
                     dialog.close_on_outside_click(self.upcast_ref());
+                    let window = self.downgrade();
+                    adw::prelude::AdwDialogExt::connect_closed(&dialog, move |dialog| {
+                        if let Some(window) = window.upgrade() {
+                            *window.imp().preferences_target.borrow_mut() = Some(dialog.current_target());
+                        }
+                    });
                     dialog
                 }
             };
-            if let Some(page) = page {
-                dialog.show_section(page);
+            let target = target.filter(|target| *target != "default");
+            let last = self.imp().preferences_target.borrow().clone();
+            if let Some(target) = target.or(last.as_deref()) {
+                dialog.show_target(target);
             }
             adw::prelude::AdwDialogExt::present(&dialog, Some(self));
         }

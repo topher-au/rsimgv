@@ -19,7 +19,7 @@ use crate::settings::Settings;
 use crate::vfs::Location;
 
 use adw::prelude::*;
-use services::{ipc, remote};
+use services::{ipc, mcp, remote};
 use storage::bookmarks;
 use gtk::{gdk, gio};
 use gio::prelude::ApplicationCommandLineExt;
@@ -63,6 +63,16 @@ const IPC_KEYS: [&str; 7] = [
     "remote.http.enabled",
     "remote.http.port",
     "remote.external-access",
+];
+
+/// The settings that decide whether and how the MCP server runs.
+const MCP_KEYS: [&str; 6] = [
+    "remote.mcp.enabled",
+    "remote.mcp.port",
+    "remote.mcp.bind-address",
+    "remote.mcp.token",
+    "remote.mcp.read-only",
+    "remote.mcp.allow-raw-methods",
 ];
 
 const APP_ID: &str = "au.topher.rsimgv";
@@ -169,7 +179,8 @@ fn main() -> glib::ExitCode {
         ControlFlow::Continue(())
     });
     let (calls, receiver) = mpsc::channel();
-    let ipc_server = Rc::new(RefCell::new(ipc::Server::new(calls)));
+    let ipc_server = Rc::new(RefCell::new(ipc::Server::new(calls.clone())));
+    let mcp_server = Rc::new(RefCell::new(mcp::Server::new(calls)));
     serve_ipc(&app, receiver);
     for key in IPC_KEYS {
         settings.connect_changed(key, {
@@ -178,10 +189,18 @@ fn main() -> glib::ExitCode {
             move |_, _| ipc_server.borrow_mut().apply(&ipc_config(&settings))
         });
     }
+    for key in MCP_KEYS {
+        settings.connect_changed(key, {
+            let settings = settings.clone();
+            let mcp_server = mcp_server.clone();
+            move |_, _| mcp_server.borrow_mut().apply(&mcp_config(&settings))
+        });
+    }
     for key in THUMBNAIL_KEYS {
         settings.connect_changed(key, |settings, _| apply_thumbnail_settings(settings));
     }
     let shutdown_server = ipc_server.clone();
+    let startup_mcp_server = mcp_server.clone();
     let startup_settings = settings.clone();
     app.connect_startup(move |app| {
         // GTK init (inside `run`) calls setlocale(LC_ALL, ""), restoring LC_NUMERIC from the environment
@@ -195,6 +214,7 @@ fn main() -> glib::ExitCode {
         bookmarks::load();
         playlist::load();
         ipc_server.borrow_mut().apply(&ipc_config(&startup_settings));
+        startup_mcp_server.borrow_mut().apply(&mcp_config(&startup_settings));
         apply_thumbnail_settings(&startup_settings);
         plugins::start(app, &startup_settings);
 
@@ -297,9 +317,11 @@ fn main() -> glib::ExitCode {
         status
     });
     app.connect_activate(move |app| gtk::prelude::GtkWindowExt::present(&ui::Window::new(app, &settings)));
+    let shutdown_mcp_server = mcp_server.clone();
     app.connect_shutdown(move |_| {
         plugins::shutdown();
         shutdown_server.borrow_mut().stop();
+        shutdown_mcp_server.borrow_mut().stop();
     });
     mpv::remove_stale_sockets();
     app.run()
@@ -323,6 +345,18 @@ fn ipc_config(settings: &Settings) -> ipc::Config {
         external: settings.boolean("remote.external-access"),
         // The token file is generated the first time a token transport is enabled, not before.
         token: (tcp_port != 0 || http_port != 0).then(ipc::ipc_token).flatten(),
+    }
+}
+
+/// The MCP server the settings ask for.
+fn mcp_config(settings: &Settings) -> mcp::Config {
+    mcp::Config {
+        enabled: settings.boolean("remote.mcp.enabled"),
+        port: settings.int("remote.mcp.port").clamp(1, 65_535) as u16,
+        bind_address: settings.string("remote.mcp.bind-address").to_string(),
+        token: settings.string("remote.mcp.token").to_string(),
+        read_only: settings.boolean("remote.mcp.read-only"),
+        allow_raw_methods: settings.boolean("remote.mcp.allow-raw-methods"),
     }
 }
 

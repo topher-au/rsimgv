@@ -3,7 +3,7 @@ desc: Drive a running rsimgv from other programs with its JSON interface over a 
 ---
 <p class="lead">A running rsimgv can be driven by other programs. Anything you can do with a key, you can do with a request: run an action, open a tab, select a file, ask what the viewer is showing, take a screenshot of it, read file metadata and thumbnails, change settings, or put a message on screen.</p>
 
-<p>Two ready-made clients sit on top of it. The bundled <a href="plugins.html#the-bundled-mcp-server-plugin">MCP Server plugin</a> exposes rsimgv as tools to MCP clients such as Claude Code, and <code>clients/open-webui/</code> in the repository holds an Open WebUI tool that browses, plays and captions media through the HTTP transport.</p>
+<p>Two ready-made clients sit on top of it. The built-in <a href="plugins.html#the-built-in-mcp-server">MCP server</a> exposes rsimgv as tools to MCP clients such as Claude Code, and <code>clients/open-webui/</code> in the repository holds an Open WebUI tool that browses, plays and captions media through the HTTP transport.</p>
 
 <p>A <code>path</code> parameter takes a local path or a URI, such as <code>sftp://host/folder</code>. Results give local files as paths and everything else as URIs.</p>
 
@@ -70,8 +70,9 @@ print(call("view.info"))</code></pre>
 
 <h2>Window</h2>
 <dl>
-  <dt><code>window.info</code></dt><dd>Returns <code>current_path</code>, <code>selected_file</code> and <code>show_sidebar</code>.</dd>
+  <dt><code>window.info</code></dt><dd>Returns <code>current_path</code>, <code>selected_file</code>, <code>show_sidebar</code> and <code>playlist_shown</code>.</dd>
   <dt><code>window.set_show_sidebar</code> <code>{"show"}</code></dt><dd>Shows or hides the sidebar.</dd>
+  <dt><code>window.set_playlist_shown</code> <code>{"show"}</code></dt><dd>Shows or hides the playlist panel beside the page. While the playlist is in its own window it is already shown there, so showing it does nothing and hiding it puts it back beside the page, hidden.</dd>
 </dl>
 
 <h2 id="tabs">Tabs</h2>
@@ -100,6 +101,8 @@ print(call("view.info"))</code></pre>
   <dt><code>files.select</code> <code>{"file"}</code></dt><dd>Selects a file in the selected tab, by name.</dd>
   <dt><code>files.select_index</code> <code>{"index"}</code></dt><dd>Selects by position; a negative index counts from the end.</dd>
   <dt><code>files.selected</code></dt><dd>Returns the selected file's <code>name</code> and <code>index</code>, or null when nothing is selected.</dd>
+  <dt><code>files.marked</code></dt><dd>Returns <code>paths</code>: the items marked in the selected tab's browse view, in the order they are listed.</dd>
+  <dt><code>files.set_marked</code> <code>{"paths"}</code></dt><dd>Marks exactly the listed items among <code>paths</code> in the selected tab's browse view (an empty list unmarks everything) and returns <code>marked</code>, the marks afterwards.</dd>
 </dl>
 
 <h2>Bookmarks</h2>
@@ -121,6 +124,10 @@ print(call("view.info"))</code></pre>
 <dl>
   <dt><code>view.info</code></dt><dd>Describes the item the viewer shows: <code>directory</code>, <code>filename</code>, <code>mime_type</code>, <code>width</code> and <code>height</code> in pixels, and for videos <code>position</code> and <code>duration</code> in seconds, <code>fps</code> and <code>speed</code>. The playback values are null for a picture, and duration, fps and speed are null when a video does not report them yet.</dd>
   <dt><code>view.screenshot</code></dt><dd>Returns the picture or video frame the viewer shows, at its own size, as base64-encoded PNG in <code>data</code>, with its <code>format</code>, <code>width</code> and <code>height</code>.</dd>
+  <dt><code>view.screenshot_full</code> <code>{"format"?, "quality"?, "max_size"?}</code></dt><dd>Returns the picture or video frame whole, with none of the viewer's filters applied (no crop, scale, pan, turn, zoom or interpolation): for a video, the frame as decoded and turned upright. As <code>view.screenshot</code>, but jpeg by default.</dd>
+  <dt><code>view.screenshot_cropped</code> <code>{"bounds", "format"?, "quality"?, "max_size"?}</code></dt><dd>Returns the whole picture cropped to <code>bounds</code>, <code>[top, right, bottom, left]</code> as the pixels cropped from each side of the whole picture (the part kept is the width less left and right, by the height less top and bottom), made before <code>max_size</code>. The answer also gives the <code>bounds</code> kept.</dd>
+  <dt><code>view.set_crop_bounds</code> <code>{"top", "right", "bottom", "left"}</code></dt><dd>Crops the video shown by exactly those amounts from each side, in pixels of the whole frame, and keeps the crop with the file. The kept rectangle's edges are rounded to even pixels. Fails when the viewer shows a picture.</dd>
+  <dt><code>view.screenshots_at</code> <code>{"timestamps", "format"?, "quality"?, "max_size"?}</code></dt><dd>Captures the video shown at each timestamp (seconds from its start, at most 12) on a separate player, so the video in the viewer is not seeked or paused. Each frame is whole, as decoded and turned upright, encoded as <code>view.screenshot_full</code> encodes, with its requested and actual timestamps; one whose frame cannot be captured gives its error in its place.</dd>
 </dl>
 <pre><code>import base64
 shot = call("view.screenshot")
@@ -145,6 +152,17 @@ open("frame.png", "wb").write(base64.b64decode(shot["data"]))</code></pre>
   <dt><code>history.get</code> <code>{"path"}</code></dt><dd>Returns what rsimgv keeps of how a file has been watched, by its content hash: <code>path</code>, <code>hash</code>, <code>rating</code> (1 to 100, or null when not rated), <code>views</code>, <code>watched_seconds</code>, <code>plays</code>, the time of each counted view in seconds since the Unix epoch, oldest first, and <code>heat</code> and <code>heat_part_seconds</code>. For a video, <code>heat</code> is the seconds of video played in each part of its length, first part first, or empty when none is recorded, and <code>heat_part_seconds</code> is how long each part is, from 5 to 30 seconds. A part only gets time from a visit that watched at least a quarter of it, at any speed.</dd>
   <dt><code>history.set</code> <code>{"path", "rating"?, "views"?, "watched_seconds"?, "plays"?}</code></dt><dd>Sets what is given and gives the history afterwards. A null <code>rating</code> takes the rating away. Giving any of <code>views</code>, <code>watched_seconds</code> or <code>plays</code> replaces the file's history, keeping the ones left out as they were. The <code>item.rate</code> action rates the item the viewer shows.</dd>
   <dt><code>history.list</code> <code>{}</code></dt><dd>Returns <code>history</code>: the history of every file that has been watched, at the path it was last seen at, newest first. Each entry has <code>path</code>, <code>hash</code>, <code>rating</code>, <code>views</code>, <code>watched_seconds</code> and <code>plays</code>, as <code>history.get</code> answers, minus the heat. A file that was rated but never watched is not in it, as it has no path on record.</dd>
+</dl>
+
+<h2 id="playlist">Playlist</h2>
+<dl>
+  <dt><code>playlist.get</code></dt><dd>Returns <code>total</code>, <code>current</code> (the shown position of the item last shown, or null), <code>shuffled</code> and <code>items</code>: each item's <code>path</code>, <code>title</code>, whether it has <code>played</code>, and its <code>duration</code> in seconds where known, in the order the playlist shows.</dd>
+  <dt><code>playlist.add</code> <code>{"paths"}</code></dt><dd>Adds the pictures and videos among <code>paths</code>, and those in and under the ones that are folders, to the end of the playlist, skipping ones already there. Returns how many were <code>added</code> and the new <code>total</code>.</dd>
+  <dt><code>playlist.remove</code> <code>{"paths"}</code></dt><dd>Removes <code>paths</code> from the playlist, and whatever is under those that are folders. Returns how many were <code>removed</code> and the new <code>total</code>.</dd>
+  <dt><code>playlist.remove_at</code> <code>{"index"}</code></dt><dd>Removes the item at <code>index</code> in the order the playlist shows; a negative index counts from the end. Returns <code>removed</code>, its <code>path</code> where it went, and the new <code>total</code>.</dd>
+  <dt><code>playlist.clear</code></dt><dd>Takes every item off the playlist. Returns how many there were.</dd>
+  <dt><code>playlist.load</code> <code>{"path", "replace"?}</code></dt><dd>Reads a playlist file (m3u, m3u8, pls or xspf). With <code>replace</code> true the current playlist is discarded first; otherwise its items are added to the end. Returns how many it <code>loaded</code>, how many entries were <code>skipped</code> for not being a picture or video, the new <code>total</code> and the <code>path</code>.</dd>
+  <dt><code>playlist.save</code> <code>{"path"}</code></dt><dd>Writes the playlist to a local file, in the format its extension names (a name without one becomes an .xspf file). Returns the <code>path</code> written and the <code>total</code>.</dd>
 </dl>
 
 <h2 id="settings">Settings</h2>
