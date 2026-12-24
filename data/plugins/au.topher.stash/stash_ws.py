@@ -135,6 +135,10 @@ class Connection:
         self.address = address
         self.id = secrets.token_hex(8)
         self.client = {}
+        # Whether this client's Stash tab is on screen, and when it last was: a command from
+        # rsimgv goes to the visible client first (see pick_target).
+        self.visible = False
+        self.seen_visible = 0.0
         self.last_seen = time.monotonic()
         self.last_ping = 0.0
         self.send_lock = threading.Lock()
@@ -345,12 +349,33 @@ class StashWebSocketServer:
         """Tells every connected Stash what the viewer did, as the plugin's events arrive."""
         self.broadcast({"type": "notification", "event": name, "data": data})
 
+    def pick_target(self):
+        """The connection a command goes to. Several Stash clients may be connected: the
+        command goes to the one whose Stash is on screen -- the most recently seen visible
+        among them -- and to the most recently connected client when none is visible. With a
+        single client that is simply the one client."""
+        with self.lock:
+            connections = [c for c in self.connections if not c.closed]
+
+        def rank(pair):
+            index, connection = pair
+            # Visible first; then the most recently seen visible; connection order breaks
+            # every tie (a later connection ranks higher), so this is deterministic.
+            return (connection.visible, connection.seen_visible, index)
+
+        return max(enumerate(connections), key=rank)[1] if connections else None
+
     def send_command(self, command, params):
-        """Sends a command rsimgv wants Stash to act on, to every connected Stash. Returns how many were reached."""
+        """Sends a command rsimgv wants Stash to act on, to the one client that should act:
+        the visible Stash first, else the most recently connected (pick_target). Returns
+        whether a client was reached."""
         with self.lock:
             self.command_count += 1
             ident = "cmd-" + str(self.command_count)
-        return self.broadcast({"type": "command", "id": ident, "command": command, "params": params})
+        target = self.pick_target()
+        if target is None:
+            return 0
+        return 1 if target.send({"type": "command", "id": ident, "command": command, "params": params}) else 0
 
     def send_open_media(self, media, timestamp=None, playlist=None):
         """Tells Stash to open its page for media, the description the plugin built of the file in the viewer,
@@ -557,7 +582,15 @@ class StashWebSocketServer:
         elif kind == "response":
             self.response_from(connection, message)
         elif kind == "notification":
-            rsimgv.host.log("info", "Stash websocket: " + str(message.get("event")) + ": " + str(message.get("data")))
+            if message.get("event") == "visibility":
+                # Which Stash tab is on screen, as that changes: keeps pick_target current.
+                data = message.get("data")
+                visible = bool(isinstance(data, dict) and data.get("visible"))
+                connection.visible = visible
+                if visible:
+                    connection.seen_visible = time.monotonic()
+            else:
+                rsimgv.host.log("info", "Stash websocket: " + str(message.get("event")) + ": " + str(message.get("data")))
         elif kind == "command":
             threading.Thread(target=self.inbound_command, args=(connection, message), daemon=True).start()
         elif "method" in message and "id" in message:
@@ -575,6 +608,9 @@ class StashWebSocketServer:
             return
         client = message.get("client")
         connection.client = client if isinstance(client, dict) else {"name": message.get("name", "Stash")}
+        if isinstance(client, dict) and client.get("visible"):
+            connection.visible = True
+            connection.seen_visible = time.monotonic()
         if message.get("name") and "name" not in connection.client:
             connection.client["name"] = message.get("name")
         connection.send({

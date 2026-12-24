@@ -19,9 +19,11 @@ a given timestamp.
   notifications (what the viewer shows) and commands (things rsimgv wants Stash to do, such as
   opening the media in the viewer) and Stash answers those. `open_media` also runs the other
   way: Stash sends the same command and rsimgv opens (and seeks) in its viewer and answers.
-- **Several Stash clients may connect at once.** Notifications and rsimgv's commands are
-  broadcast to all of them. A request, and a command Stash sends, is answered only to the client
-  that sent it.
+- **Several Stash clients may connect at once.** Notifications are broadcast to all of them.
+  rsimgv's commands go to one client: the Stash whose tab is on screen -- the most recently seen
+  visible one -- else the most recently connected. A client says it is on screen with `visible`
+  in its hello, and sends a `visibility` notification as that changes. A request, and a command
+  Stash sends, is answered only to the client that sent it.
 - Presence is the connection itself: while the socket is open rsimgv considers Stash connected
   (it logs connect/disconnect), its `hello` message is the announcement, and a dropped socket is
   a disconnected Stash. See [Heartbeats and reconnecting](#heartbeats-and-reconnecting).
@@ -108,7 +110,7 @@ Standard RFC 6455, with these expectations on Stash:
 | `request` | Stash -> rsimgv | An RPC or MCP call Stash wants run. Answered by `response`. |
 | `command` | both | Something the sender wants the other side to do (`open_media` today). Answered by `response`. |
 | `response` | both | Correlates by `id` to a `request` or a `command`. |
-| `notification` | both | Fire-and-forget. rsimgv -> Stash carries viewer events; Stash -> rsimgv is logged only. |
+| `notification` | both | Fire-and-forget. rsimgv -> Stash carries viewer events; Stash -> rsimgv carries `visibility` (command routing), the rest is logged. |
 
 ## The hello exchange
 
@@ -143,7 +145,7 @@ Stash should then identify itself:
 
 ```json
 { "type": "hello", "protocol": 1,
-  "client": { "name": "stash", "version": "0.29.0" } }
+  "client": { "name": "stash", "version": "0.29.0", "visible": true } }
 ```
 
 (`name`/`version` at the top level are also accepted.) rsimgv answers:
