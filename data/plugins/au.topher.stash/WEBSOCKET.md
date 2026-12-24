@@ -2,11 +2,13 @@
 
 This document is the contract for the websocket between the rsimgv **Stash plugin**
 (`au.topher.stash`, `stash_ws.py` in this directory) and a Stash server that wants to talk to a
-running rsimgv. It is written so the Stash side can be implemented from it alone: the rsimgv side
-is implemented and described here; where a behaviour is Stash's to choose, this file says what
-rsimgv expects back.
+running rsimgv. It is written so the Stash side can be implemented from it alone: where a
+behaviour is Stash's to choose, this file says what rsimgv expects back.
 
-Protocol version **1**. Everything is JSON text frames over RFC 6455 WebSocket.
+Protocol version **1**. Everything is JSON text frames over RFC 6455 WebSocket. The `open_media`
+command below is **locator-based and runs in both directions**: either side can tell the other to
+open a media file identified by its Stash kind/id, by oshash, or by absolute path, optionally at
+a given timestamp.
 
 ## Roles and shape
 
@@ -15,9 +17,11 @@ Protocol version **1**. Everything is JSON text frames over RFC 6455 WebSocket.
   of the usual Stash-client arrangement, so do not assume Stash is the listening side.)
 - The connection is **bidirectional**: Stash sends requests and rsimgv answers them; rsimgv sends
   notifications (what the viewer shows) and commands (things rsimgv wants Stash to do, such as
-  opening the media in the viewer) and Stash answers those.
-- **Several Stash clients may connect at once.** Notifications and commands are broadcast to all
-  of them. A request is answered only to the client that sent it.
+  opening the media in the viewer) and Stash answers those. `open_media` also runs the other
+  way: Stash sends the same command and rsimgv opens (and seeks) in its viewer and answers.
+- **Several Stash clients may connect at once.** Notifications and rsimgv's commands are
+  broadcast to all of them. A request, and a command Stash sends, is answered only to the client
+  that sent it.
 - Presence is the connection itself: while the socket is open rsimgv considers Stash connected
   (it logs connect/disconnect), its `hello` message is the announcement, and a dropped socket is
   a disconnected Stash. See [Heartbeats and reconnecting](#heartbeats-and-reconnecting).
@@ -34,6 +38,8 @@ rsimgv (plugin)                                   Stash
         |------------ notification (viewer) ------>|
         |------------ command open_media --------->|
         |<----------- response (command) ---------|
+        |<----------- command open_media ----------|
+        |------------ response (command) --------->|
         |<-> websocket ping/pong, app ping/pong <->|
 ```
 
@@ -100,7 +106,7 @@ Standard RFC 6455, with these expectations on Stash:
 | `hello_ack` | rsimgv -> Stash | Answers the client's `hello`. |
 | `ping` / `pong` | both | Application-level liveness, with an echoed `id`. |
 | `request` | Stash -> rsimgv | An RPC or MCP call Stash wants run. Answered by `response`. |
-| `command` | rsimgv -> Stash | Something rsimgv wants Stash to do. Answered by `response`. |
+| `command` | both | Something the sender wants the other side to do (`open_media` today). Answered by `response`. |
 | `response` | both | Correlates by `id` to a `request` or a `command`. |
 | `notification` | both | Fire-and-forget. rsimgv -> Stash carries viewer events; Stash -> rsimgv is logged only. |
 
@@ -154,9 +160,10 @@ If Stash's hello announces a `protocol` other than `1`, rsimgv closes the connec
 before `hello_ack`; send the client hello right after connecting. Stash is expected to include
 its version so rsimgv's log lines name what is connected.
 
-## Media objects
+## Media objects and locators
 
-Both `current_media` and the `open_media` command describe the file the same way:
+Both `current_media` and the `open_media` command describe the file the same way. Every field is
+always present; an unknown value is `null`:
 
 ```json
 {
@@ -164,6 +171,8 @@ Both `current_media` and the `open_media` command describe the file the same way
   "uri": "stash:///Scenes/Some Title [s12].mp4",
   "kind": "scene",
   "id": "12",
+  "oshash": "0123abcd4567ef89",
+  "size": 1234567,
   "filename": "Some Title [s12].mp4",
   "suggested_path": "/scenes/12"
 }
@@ -171,12 +180,38 @@ Both `current_media` and the `open_media` command describe the file the same way
 
 | Field | Meaning |
 | --- | --- |
-| `path` | The file's path on rsimgv's machine, or `null` when it has none (a `stash://` file read from the server). |
-| `uri` | The file's address in rsimgv: a `stash:///...` address for a Stash item, otherwise a `file://` or other scheme address. |
-| `kind` | `"scene"` or `"image"` when the file *is* that Stash item (its address named it); otherwise `null` -- a file on this computer that Stash may or may not hold. |
-| `id` | That scene's or image's id in Stash, as a string; `null` with `kind`. |
-| `filename` | The file's name as rsimgv shows it. |
+| `path` | The file's **absolute** path on rsimgv's machine, or `null` when it has none (a `stash://` file read from the server). |
+| `uri` | The file's address in rsimgv: a `stash:///...` address for a Stash item, otherwise a `file://` or other scheme address. Informational for Stash; rsimgv's own addressing. |
+| `kind` | `"scene"` or `"image"` when the file *is* that Stash item; otherwise `null` -- a file on this computer that Stash may or may not hold. |
+| `id` | That scene's or image's id in Stash, as a string; `null` with `kind`. `kind` and `id` are only ever set together. |
+| `oshash` | The file's oshash as 16 lowercase hex characters (what Stash's GraphQL oshash filter takes), or `null` when unknown. In `current_media` it may be `null` even for a local file (filling it costs file IO); in an `open_media` command the sender fills it in wherever it can. |
+| `size` | The file's size in bytes, or `null`. A disambiguator, never an identifier on its own. |
+| `filename` | The file's name as rsimgv shows it. Informational, as `uri`. |
 | `suggested_path` | When `kind` is known, that item's page path in Stash's web interface, `/scenes/<id>` or `/images/<id>`, relative to `stash_url`. A suggestion: Stash decides how to open it. |
+
+### Identifying media: locator precedence
+
+An `open_media` command identifies its media by whichever of these the sender knows. The
+receiver resolves them in this order, in both directions:
+
+1. **`kind` + `id`** -- authoritative. Open that scene/image; do not re-match it by path or hash.
+   A `kind` with no `id` (or the reverse) is not this case: it is malformed (see below).
+2. **`oshash`** -- portable across machines, containers and renames. Find the item(s) with that
+   oshash; if several match, narrow by `path`, then by `size`. Still several: ambiguous.
+3. **`path`** -- an absolute path. Exact on the machine that path belongs to. Narrow path
+   candidates by `size` where the receiver holds both.
+
+At least one of (1), (2) or (3) must be present and well-formed, or the command is answered
+`invalid_params`. `uri`, `filename`, `suggested_path` and `size` never identify on their own.
+An identifier that is present but malformed -- a non-hex or wrong-length `oshash`, a `kind` other
+than `"scene"`/`"image"`, a relative `path` -- also makes the command `invalid_params` rather
+than being silently skipped: the sender named something it cannot mean.
+
+Where the receiver looks each one up is its own side's business: Stash matches oshash/path
+against its library (by file path, oshash, and MD5 where it must tell same-hash files apart);
+rsimgv matches a path on its own disk first and otherwise asks its configured Stash server by
+oshash or by path+size, opening the local copy of a match where the file is on this computer
+and the streamed `stash://` item otherwise.
 
 ## Requests: RPC and MCP calls from Stash
 
@@ -275,6 +310,7 @@ not a fork in the protocol.
 | `timeout` | The call did not answer within 130 s and was dropped, not run late. |
 | `mcp_unavailable` | The built-in MCP server could not be reached (see above). |
 | `mcp_error` | The MCP server answered a JSON-RPC error; numeric code in `mcp_code`. |
+| `unsupported_command` | A `command` named something the receiver does not implement (commands only). |
 
 ## Notifications: what the viewer is doing
 
@@ -296,51 +332,90 @@ There is no replay beyond the `hello`'s `current_media`: a Stash that connects m
 the current item from `hello`, then follows the notifications. Stash may also send
 `notification` messages of its own; rsimgv logs them and does nothing with them.
 
-## Commands: what rsimgv wants Stash to do
+## Commands: opening media in both directions
+
+Commands are how either side asks the other to act. `open_media` is the only command today,
+and it runs both ways with the same shape:
 
 ```json
 { "type": "command", "id": "cmd-3", "command": "open_media",
-  "params": { "media": { "...": "a media object, above" },
-              "suggested_path": "/scenes/12" } }
+  "params": { "media": { "path": "/media/clip.mp4", "uri": "stash:///Scenes/Some Title [s12].mp4",
+                          "kind": "scene", "id": "12", "oshash": "0123abcd4567ef89",
+                          "size": 1234567, "filename": "Some Title [s12].mp4",
+                          "suggested_path": "/scenes/12" },
+              "timestamp": 94.5 } }
 ```
 
-Stash **must answer** every command with a `response` carrying the command's `id` (rsimgv logs
-the answer; an unanswered command is invisible to the user, so answer even to decline):
+- `params.media` is the locator above: sender fills in every identifier it knows, the receiver
+  resolves by the precedence there (kind/id, then oshash, then absolute path).
+- `params.timestamp` is a position in seconds from the start of the media (a float, 0 or more),
+  or `null`/absent for "wherever it opens". A negative or non-numeric timestamp is
+  `invalid_params`. `params` may grow further fields later; receivers ignore ones they do not
+  know. Today `timestamp` is the only defined playback parameter.
+- The command's `id` correlates the answer exactly as a request's does. rsimgv names its own
+  command ids `cmd-1`, `cmd-2`, ...; a sender's ids are echoed verbatim either way.
+
+**Whoever receives a command must answer it** with a `response` carrying its `id`, even to
+decline -- an unanswered command is invisible to the user:
 
 ```json
 { "type": "response", "id": "cmd-3", "kind": "command",
-  "result": { "opened": true, "kind": "scene", "id": "12" } }
+  "result": { "opened": true, "kind": "scene", "id": "12",
+              "path": "/media/clip.mp4", "timestamp_applied": true } }
 ```
 
-or with an `error` object when it could not do it at all. Commands today:
+| Result field | Meaning |
+| --- | --- |
+| `opened` | Whether the media was opened. |
+| `kind`, `id` | What was opened, when the receiver identified it as a scene/image. Echo the sender's when they named it; report the matched item's when they matched by oshash/path. |
+| `path`, `uri` | Where the receiver opened it from, when it knows: its local `path` and/or its own `uri` for the item. Either may be absent/`null`. |
+| `timestamp_applied` | Whether a requested `timestamp` was actually sought to. `false` when none was requested, the media is a picture, or the seek failed/was clamped away -- `opened` stays `true` regardless. A timestamp past the end is the receiver's player to clamp; report what happened. |
+| `reason` | Present when `opened` is `false`: `"no-match"` (no item answers to the locator), `"ambiguous"` (several do and narrowing by path/size did not settle it), or `"not-found"` (a kind/id was named that the receiver does not have -- a stale id). **Do not guess** between candidates; `opened: false` is a normal outcome, answered as a result, not an error. |
 
-### `open_media`
+An `error` response is for a command that could not be carried out at all or was malformed:
+`invalid_params` (no usable identifier, a malformed one, a bad `timestamp`) and
+`unsupported_command` for a command name the receiver does not know. The connection stays up
+either way.
+
+### `open_media` from rsimgv to Stash
 
 Sent when the user runs the plugin's **Open in Stash** action
 (`plugin.au.topher.stash.open-in-stash`, also runnable via `actions.run` over RPC) while a media
-file is in the viewer (or selected while browsing). `params.media` is the media object above,
-`params.suggested_path` repeats `media.suggested_path`. What Stash does with it, by case:
+file is in the viewer (or selected while browsing). rsimgv fills the locator as fully as it can:
 
-- **`media.kind` is `"scene"` or `"image"` (an `id` is present):** open that item. The item is
-  identified -- trust `kind`/`id`, do not re-match it by path. `suggested_path` is its page in
-  the web interface; resolving it against the server's own base address (or navigating its UI
-  to the item) is Stash's choice. Answer `{opened: true, kind, id}` once opened (or as good as:
-  queued/shown), echoing the kind and id used.
-- **`media.kind` is `null` (a file on rsimgv's computer):** Stash has only `path`, `uri` and
-  `filename`. Match it the way the plugin's sync matches files to scenes: by the file's path on
-  this computer, then by oshash (and MD5 to tell same-hash files apart) where the hashes are
-  available. If exactly one scene/image matches, open it and answer as above with its kind/id.
-  If none matches -- or several do and it cannot tell them apart -- **do not guess**: answer
-  `{opened: false, reason: "no-match"}` (or `"ambiguous"`), as a result, not an error. rsimgv
-  treats `opened: false` as a normal outcome and only logs it.
-- An answer about a command for a scene the server does not have (stale id) is an `error`
-  response; there is no other command-specific error vocabulary.
+- a `stash://` file carries its `kind`/`id` (and `suggested_path`), so Stash opens that item
+  directly -- resolving it against the server's own base address, or navigating its UI to it,
+  is Stash's choice;
+- a file on this computer carries its absolute `path`, `size`, and `oshash`, for Stash to match
+  against its library (oshash first, narrowing by path/size, MD5 where hashes collide);
+- `timestamp` is the viewer's current position for a video, `null` for a picture, so Stash can
+  open the same moment the user is watching.
 
-Unknown future commands: answer an error response (`unsupported_command` is a sensible code) and
-carry on; the connection stays up. Commands are broadcast: if two Stash instances are connected,
-both receive `open_media` and both should act (that is also how a mismatch of `stash_url` in
-the hello can be avoided -- only the Stash whose address the plugin names should act, and it can
-tell from the hello it was sent).
+These commands are broadcast: if two Stash instances are connected, both receive `open_media`.
+Only the Stash whose address the plugin names (compare `server.stash_url` from the hello) should
+act on it; the other should still answer, with `{opened: false, reason: "no-match"}` being the
+honest answer for an item it does not hold.
+
+### `open_media` from Stash to rsimgv
+
+Stash sends the same command to have rsimgv open the media in its viewer -- say, from a scene
+page's "watch in rsimgv" button. Only the connection it was sent on is answered; nothing is
+broadcast. rsimgv resolves the locator in the same precedence:
+
+- **`kind`/`id`:** opens that scene/image from the Stash server the plugin is configured with.
+  An id that server does not have answers `{opened: false, reason: "not-found"}`.
+- **`oshash`:** asks that server for the item by oshash (narrowing by `path`/`size`), then opens
+  the file's local copy when the same file is on this computer, else the streamed item.
+- **`path`:** opens the absolute path if it exists on this machine; otherwise asks the server
+  by path (and `size`) and opens a match as above. Neither: `{opened: false, reason: "no-match"}`.
+- **`timestamp`:** after opening, rsimgv seeks the viewer to it and reports
+  `timestamp_applied` honestly (a picture never applies).
+
+This grants Stash nothing RPC does not: over `kind: "rpc"` it could already navigate, select,
+toggle the viewer and seek step by step. The command is the single-call form of that, and the
+form to prefer. It is under the same authentication as everything else on this socket: whoever
+can connect (loopback, token when set) can ask rsimgv to open files -- see the security notes
+at the top.
 
 ## Heartbeats and reconnecting
 
@@ -375,8 +450,11 @@ Stash -> {"type":"request","id":2,"kind":"mcp","method":"tools/list","params":{}
 rsimgv -> {"type":"response","id":2,"kind":"mcp","result":{"tools":[…]}}
 rsimgv -> {"type":"notification","event":"viewer.item_changed","data":{"path":null,"uri":"stash:///Scenes/… [s13].mp4"}}
 (user runs Open in Stash)
-rsimgv -> {"type":"command","id":"cmd-1","command":"open_media","params":{"media":{…,"kind":"scene","id":"13",…},"suggested_path":"/scenes/13"}}
-Stash -> {"type":"response","id":"cmd-1","kind":"command","result":{"opened":true,"kind":"scene","id":"13"}}
+rsimgv -> {"type":"command","id":"cmd-1","command":"open_media","params":{"media":{…,"kind":"scene","id":"13","oshash":"0123…","size":…,"suggested_path":"/scenes/13"},"timestamp":610.5}}
+Stash -> {"type":"response","id":"cmd-1","kind":"command","result":{"opened":true,"kind":"scene","id":"13","timestamp_applied":true}}
+(user clicks "watch in rsimgv" on scene 12 at 1:34)
+Stash -> {"type":"command","id":"open-1","command":"open_media","params":{"media":{"kind":"scene","id":"12","oshash":"89ab…","path":null},"timestamp":94}}
+rsimgv -> {"type":"response","id":"open-1","kind":"command","result":{"opened":true,"kind":"scene","id":"12","uri":"stash:///… [s12].mp4","timestamp_applied":true}}
 ```
 
 ## Checklist for the Stash side
@@ -390,10 +468,15 @@ Stash -> {"type":"response","id":"cmd-1","kind":"command","result":{"opened":tru
 4. Answer websocket pings (library default); optionally app-ping to monitor. Never send binary;
    keep messages under 1 MiB.
 5. `request` is the only kind Stash sends for calls; use `kind: "rpc"` for host methods and
-   `kind: "mcp"` for tools, or the bare shapes where a stock client demands them.
-6. On `command`: implement `open_media` (above), always answer with a `response` -- including
-   `{opened: false, reason: …}` for a local file Stash cannot match -- and ignore/decline
-   unknown commands without dropping the connection.
+   `kind: "mcp"` for tools, or the bare shapes where a stock client demands them. Stash sends
+   `command` only for `open_media` (below).
+6. Implement `open_media` both ways: receiving it, resolve the locator by kind/id, then
+   oshash (narrowed by path/size), then absolute path -- never guess between candidates --
+   seek to `timestamp` when one is given, and always answer with a `response` reporting
+   `opened`, the kind/id opened, `timestamp_applied`, and a `reason` (`no-match`,
+   `ambiguous`, `not-found`) when nothing was opened. Sending it, fill in every identifier
+   you know. Decline unknown commands with `unsupported_command` without dropping the
+   connection.
 7. Surface connection state in Stash's UI from the socket itself: connected after `hello`,
    disconnected on close. That is the monitoring this connection exists for.
 
