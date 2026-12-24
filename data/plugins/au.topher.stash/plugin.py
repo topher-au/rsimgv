@@ -1288,5 +1288,324 @@ class Plugin:
         rsimgv.notify(f"Stash: told Stash to open {label}")
         done({"sent": sent, "media": media, "timestamp": timestamp})
 
+    # ---- Commands from Stash over the websocket
+
+    def handle_ws_command(self, command, params):
+        """Runs a command Stash sent over the websocket, on a connection thread, and answers it. open_media
+        is the only one: open the media it names in the viewer, at its timestamp when one is given."""
+        if command != "open_media":
+            raise stash_ws.CommandError("unsupported_command", f"no command named {command}")
+        return self.open_media_from_stash(params)
+
+    def open_media_from_stash(self, params):
+        """Opens the media params name -- by kind/id, else oshash, else absolute path -- in rsimgv's viewer,
+        seeking to params' timestamp when there is one. Runs on a websocket connection thread: resolving a
+        locator may ask the Stash server, and opening hops to the main thread. The returned dict is the
+        command answer's result."""
+        locator, timestamp = self._locator_from(params)
+        target, reason = self._resolve_locator(locator)
+        if target is None:
+            return {"opened": False, "reason": reason, "timestamp_applied": False,
+                    "kind": locator.get("kind"), "id": locator.get("id")}
+        outcome = self.ws.run_on_main_async(
+            lambda finish: self._open_attempts(target, timestamp, finish), timeout=30)
+        result = {
+            "opened": bool(outcome.get("opened")),
+            "timestamp_applied": bool(outcome.get("timestamp_applied")),
+            "kind": target.get("kind"),
+            "id": target.get("id"),
+            "path": target.get("path"),
+            "uri": target.get("uri"),
+        }
+        if not result["opened"]:
+            result["reason"] = outcome.get("reason") or target.get("fail_reason") or "no-match"
+        return result
+
+    @staticmethod
+    def _locator_from(params):
+        """The identifying fields of an open_media command's media, and its timestamp, as a locator dict and
+        a float or None. Raises CommandError(invalid_params) for anything malformed: a media that names
+        nothing, a kind without its id, a non-hex oshash, a relative path, a bad timestamp."""
+        def bad(text):
+            raise stash_ws.CommandError("invalid_params", text)
+
+        media = params.get("media") if isinstance(params, dict) else None
+        if not isinstance(media, dict):
+            bad("open_media params hold a media object")
+        timestamp = params.get("timestamp")
+        if timestamp is not None:
+            if isinstance(timestamp, bool) or not isinstance(timestamp, (int, float)) or not timestamp >= 0:
+                bad("timestamp is a number of seconds, 0 or more")
+            timestamp = float(timestamp)
+        kind, ident = media.get("kind"), media.get("id")
+        if (kind is None) != (ident is None):
+            bad("kind and id come together")
+        if kind is not None:
+            if kind not in ("scene", "image"):
+                bad(f"kind is scene or image, not {kind!r}")
+            if isinstance(ident, bool) or not str(ident).isdecimal():
+                bad(f"id is {ident!r}, not a Stash id")
+            ident = str(ident)
+        oshash = media.get("oshash")
+        if oshash is not None:
+            if (not isinstance(oshash, str) or len(oshash) != 16
+                    or any(char not in "0123456789abcdefABCDEF" for char in oshash)):
+                bad("oshash is 16 hex characters")
+            oshash = oshash.lower()
+        path = media.get("path")
+        if path is not None and (not isinstance(path, str) or not os.path.isabs(path)):
+            bad("path is an absolute path")
+        size = media.get("size")
+        if isinstance(size, float) and size.is_integer():
+            size = int(size)
+        if size is not None and (isinstance(size, bool) or not isinstance(size, int) or size < 0):
+            bad("size is a number of bytes, 0 or more")
+        if kind is None and oshash is None and path is None:
+            bad("media names no kind/id, oshash or path")
+        return {"kind": kind, "id": ident, "oshash": oshash, "path": path, "size": size}, timestamp
+
+    def _resolve_locator(self, locator):
+        """Where a locator's media is opened from -- a target dict with folder, name, kind, id, path and uri
+        -- or (None, reason) when nothing answers to it. Runs on a worker thread: it may ask the server.
+        Kind/id wins outright; oshash and path are tried in order, an oshash with no match falling through
+        to the path."""
+        kind, ident = locator.get("kind"), locator.get("id")
+        if kind is not None:
+            letter = "s" if kind == "scene" else "i"
+            if self.filesystem is None:
+                raise RuntimeError("the Stash plugin is not running")
+            try:
+                entry = self.filesystem.entry(letter, ident)
+            except FileNotFoundError:
+                return None, "not-found"
+            local = self.filesystem.on_this_computer(entry)
+            return self._target(kind, ident, local, entry), None
+        if locator.get("oshash"):
+            pool = self._narrow(self._items_by_oshash(locator["oshash"]), locator)
+            target, reason = self._one_of(pool, locator)
+            if target is not None or reason == "ambiguous":
+                return target, reason
+        if locator.get("path"):
+            path = locator["path"]
+            if os.path.isfile(path):
+                return self._local_target(path, kind, ident), None
+            pool = self._items_by_path(path, locator.get("size"))
+            return self._one_of(pool, locator)
+        return None, "no-match"
+
+    def _one_of(self, pool, locator):
+        """The one target a candidate pool settles on, or why not: (target, None), (None, "ambiguous") for
+        several, (None, "no-match") for none."""
+        unique = {}
+        for letter, item, held in pool:
+            unique.setdefault((letter, str(item.get("id"))), (letter, item, held))
+        if len(unique) == 1:
+            letter, item, held = next(iter(unique.values()))
+            return self._candidate_target(letter, item, held), None
+        if len(unique) > 1:
+            return None, "ambiguous"
+        return None, "no-match"
+
+    @staticmethod
+    def _narrow(pool, locator):
+        """Narrows candidates by the locator's path, then its size, each only where it still leaves some:
+        a candidate the hash found is not thrown away for disagreeing about its path."""
+        if locator.get("path"):
+            narrowed = [candidate for candidate in pool if candidate[2].get("path") == locator["path"]]
+            if narrowed:
+                pool = narrowed
+        if locator.get("size") is not None:
+            narrowed = [candidate for candidate in pool if candidate[2].get("size") == locator["size"]]
+            if narrowed:
+                pool = narrowed
+        return pool
+
+    def _items_by_oshash(self, oshash):
+        """The server's (kind letter, item, file) triples whose file has this oshash, scenes and images.
+        Empty when the server cannot be asked: an oshash nobody can check matches nothing here."""
+        found = []
+        criterion = {"oshash": {"value": oshash, "modifier": "EQUALS"}}
+        try:
+            scenes = self.sync.scenes(criterion) if self.sync is not None else []
+        except Exception:
+            scenes = []
+        for item in scenes:
+            for held in item.get("files") or []:
+                if any(str(print_.get("value") or "").lower() == oshash
+                       for print_ in held.get("fingerprints") or []):
+                    found.append(("s", item, held))
+        try:
+            result = self.filesystem.server.query(
+                f"query($filter: FindFilterType, $criteria: ImageFilterType) {{ findImages(filter: $filter, "
+                f"image_filter: $criteria) {{ images {{ {IMAGE_FIELDS} }} }} }}",
+                {"filter": {"per_page": 25}, "criteria": criterion})
+            images = result["findImages"]["images"]
+        except Exception:
+            images = []
+        for item in images:
+            for held in item.get("visual_files") or []:
+                if any(str(print_.get("value") or "").lower() == oshash
+                       for print_ in held.get("fingerprints") or []):
+                    found.append(("i", item, held))
+        return found
+
+    def _items_by_path(self, path, size):
+        """The server's scenes and images with a file at ``path`` (and of ``size`` when given)."""
+        found = []
+        criterion = {"path": {"value": path, "modifier": "EQUALS"}}
+        try:
+            scenes = self.sync.scenes(criterion) if self.sync is not None else []
+        except Exception:
+            scenes = []
+        pools = [("s", item, held) for item in scenes for held in item.get("files") or []
+                 if held.get("path") == path and (size is None or held.get("size") == size)]
+        try:
+            result = self.filesystem.server.query(
+                f"query($filter: FindFilterType, $criteria: ImageFilterType) {{ findImages(filter: $filter, "
+                f"image_filter: $criteria) {{ images {{ {IMAGE_FIELDS} }} }} }}",
+                {"filter": {"per_page": 25}, "criteria": criterion})
+            images = result["findImages"]["images"]
+        except Exception:
+            images = []
+        pools += [("i", item, held) for item in images for held in item.get("visual_files") or []
+                  if held.get("path") == path and (size is None or held.get("size") == size)]
+        return pools
+
+    @staticmethod
+    def _local_target(path, kind=None, ident=None):
+        return {
+            "folder": os.path.dirname(path) or "/",
+            "name": os.path.basename(path),
+            "kind": kind,
+            "id": ident,
+            "path": path,
+            "uri": "file://" + urllib.parse.quote(path),
+            "fail_reason": "no-match",
+        }
+
+    def _target(self, kind, ident, local, entry):
+        """Where an identified-by-id item is opened from: its copy on this computer when it has one, else
+        its address in the Stash tree (whose folder is its category, and whose name the entry gives)."""
+        if local:
+            return self._local_target(local, kind, ident)
+        letter = "s" if kind == "scene" else "i"
+        category = "Scenes" if letter == "s" else "Images"
+        name = entry.get("name") or f"[{letter}{ident}]"
+        target = {
+            "folder": SCHEME_ROOT + category,
+            "name": name,
+            "kind": kind,
+            "id": ident,
+            "path": None,
+            "uri": SCHEME_ROOT + category + "/" + urllib.parse.quote(name),
+            "fail_reason": "not-found",
+        }
+        return target
+
+    def _candidate_target(self, letter, item, held):
+        """Where a server match is opened from: the file's local path when that file is on this computer,
+        else the item's address in the Stash tree, named as the filesystem names it."""
+        kind = "scene" if letter == "s" else "image"
+        ident = str(item.get("id"))
+        server_path = held.get("path")
+        if server_path and os.path.isfile(server_path):
+            return self._local_target(server_path, kind, ident)
+        entry = file_entry(letter, item)
+        return self._target(kind, ident, None, entry or {"name": f"[{letter}{ident}]"})
+
+    def _open_attempts(self, target, timestamp, finish):
+        """Opens ``target`` in the viewer and seeks to ``timestamp``, on the main thread, finishing with
+        the outcome. A folder still listing is retried for a while; the viewer is shown the selected item
+        with win.toggle-viewer while it is closed and with cursor.activate while it is showing something
+        else (toggle-viewer would only hide it)."""
+        folder, name = target["folder"], target["name"]
+        state = {"attempts": 0, "navigated": False, "toggled": False, "activated": False,
+                 "seek_tries": 0, "finished": False}
+
+        def done(result):
+            if not state["finished"]:
+                state["finished"] = True
+                finish(result)
+
+        def result(opened, applied=False, reason=None):
+            return {"opened": opened, "timestamp_applied": applied,
+                    "reason": reason or target.get("fail_reason") or "no-match"}
+
+        def view_info():
+            try:
+                return rsimgv.host.call("view.info") or {}
+            except Exception:
+                return {}
+
+        def schedule():
+            try:
+                from gi.repository import GLib
+                GLib.timeout_add(200, attempt)
+            except Exception:
+                rsimgv.ui.idle_add(attempt)
+
+        def retry():
+            if state["attempts"] >= 75:
+                done(result(False))
+            else:
+                schedule()
+
+        def attempt():
+            if self.ws is None or self.ws.stopped:
+                done(result(False))
+                return False
+            state["attempts"] += 1
+            try:
+                info = view_info()
+                if info.get("filename") == name:
+                    if timestamp is None:
+                        done(result(True))
+                        return False
+                    state["seek_tries"] += 1
+                    try:
+                        rsimgv.host.call("view.seek_to", {"seconds": timestamp})
+                        done(result(True, applied=True))
+                    except Exception:
+                        if state["seek_tries"] < 15:
+                            schedule()
+                        else:
+                            done(result(True))
+                    return False
+                if not state["navigated"]:
+                    rsimgv.host.call("navigate.to", {"path": folder})
+                    state["navigated"] = True
+                try:
+                    rsimgv.host.call("files.select", {"file": name})
+                except Exception:
+                    retry()
+                    return False
+                info = view_info()
+                if info.get("filename") == name:
+                    schedule()
+                elif info and not state["activated"]:
+                    state["activated"] = True
+                    params = {"name": "cursor.activate"}
+                    if timestamp is not None:
+                        params["target"] = "from-start"
+                    try:
+                        rsimgv.host.call("actions.run", params)
+                    except Exception:
+                        pass
+                    schedule()
+                elif not info and not state["toggled"]:
+                    state["toggled"] = True
+                    try:
+                        rsimgv.host.call("actions.run", {"name": "win.toggle-viewer"})
+                    except Exception:
+                        pass
+                    schedule()
+                else:
+                    schedule()
+            except Exception:
+                retry()
+            return False
+
+        attempt()
+
     def create_filesystem(self, scheme):
         return self.filesystem
