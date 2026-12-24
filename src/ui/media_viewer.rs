@@ -435,6 +435,20 @@ fn saved_crop(settings: &FileSettings) -> Option<Option<crate::mpv::framing::Cro
     Some(rect)
 }
 
+/// Whether a click is the second of a double click within the system's double-click time.
+fn is_double_click(last: &Cell<Option<std::time::Instant>>) -> bool {
+    let now = std::time::Instant::now();
+    let millis = gtk::Settings::default().map_or(400, |settings| settings.gtk_double_click_time().max(1));
+    let within = std::time::Duration::from_millis(u64::try_from(millis).unwrap_or(400));
+    match last.replace(Some(now)) {
+        Some(previous) if now.duration_since(previous) <= within => {
+            last.set(None);
+            true
+        }
+        _ => false,
+    }
+}
+
 /// The path a Save As writes to: `destination` itself, with the original picture's extension (or `.png`) when
 /// it has none. Only formats the editor can write are accepted.
 fn save_as_target(destination: &std::path::Path, original: Option<&std::path::Path>) -> Result<std::path::PathBuf, String> {
@@ -573,8 +587,6 @@ mod imp {
         pub edit_crop_button: TemplateChild<gtk::Button>,
         #[template_child]
         pub edit_resize_button: TemplateChild<gtk::Button>,
-        #[template_child]
-        pub edit_cancel_button: TemplateChild<gtk::Button>,
         #[template_child]
         pub edit_save_as_button: TemplateChild<gtk::Button>,
         #[template_child]
@@ -1224,27 +1236,27 @@ mod imp {
                     }
                 }
             });
-            self.edit_cancel_button.connect_clicked({
-                let weak = weak.clone();
-                move |_| {
-                    if let Some(viewer) = weak.upgrade() {
-                        viewer.cancel_image_edit();
-                    }
-                }
-            });
+            let save_as_clicks = Rc::new(Cell::new(None));
             self.edit_save_as_button.connect_clicked({
                 let weak = weak.clone();
+                let clicks = save_as_clicks.clone();
                 move |_| {
                     if let Some(viewer) = weak.upgrade() {
-                        viewer.save_image_edit_as();
+                        if is_double_click(&clicks) {
+                            viewer.save_image_edit_as();
+                        }
                     }
                 }
             });
+            let save_clicks = Rc::new(Cell::new(None));
             self.edit_save_button.connect_clicked({
                 let weak = weak.clone();
+                let clicks = save_clicks.clone();
                 move |_| {
                     if let Some(viewer) = weak.upgrade() {
-                        viewer.save_image_edit();
+                        if is_double_click(&clicks) {
+                            viewer.save_image_edit();
+                        }
                     }
                 }
             });
@@ -2411,7 +2423,6 @@ impl MediaViewer {
             button.set_sensitive(enabled);
         }
         imp.edit_crop_button.set_sensitive(!busy);
-        imp.edit_cancel_button.set_sensitive(!busy);
         let can_save = !busy && !cropping && imp.edit_state.borrow().as_ref().is_some_and(|state| state.dirty);
         imp.edit_save_button.set_sensitive(can_save);
         imp.edit_save_as_button.set_sensitive(can_save);
