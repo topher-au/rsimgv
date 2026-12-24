@@ -1435,8 +1435,11 @@ class Plugin:
     def open_media_from_stash(self, params):
         """Opens the media params name -- by kind/id, else oshash, else absolute path -- in rsimgv's viewer,
         seeking to params' timestamp when there is one, and beginning to play it. When params carry a
-        playlist, rsimgv's playlist becomes that queue (items that resolve here, in order, with the opened
-        item among them) and playing starts from the opened item. Runs on a websocket connection thread:
+        playlist, rsimgv's playlist becomes that queue where it differs from the one it holds (items
+        that resolve here, in order, with the opened item among them; no queue leaves it alone) and
+        playing starts from the opened item; where the opened item is already showing it is
+        linked to the queue without being loaded again, so the viewer's steps follow the playlist.
+        Runs on a websocket connection thread:
         resolving locators may ask the Stash server, and opening hops to the main thread. The returned dict
         is the command answer's result."""
         locator, timestamp, playlist = self._locator_from(params)
@@ -1458,7 +1461,8 @@ class Plugin:
         }
         if plan is not None:
             result["playlist"] = {"count": len(plan["paths"]), "current": plan["current"],
-                                  "skipped": plan["skipped"]}
+                                  "skipped": plan["skipped"],
+                                  "changed": bool(outcome.get("playlist_changed"))}
         if not result["opened"]:
             result["reason"] = outcome.get("reason") or target.get("fail_reason") or "no-match"
         return result
@@ -1785,8 +1789,12 @@ class Plugin:
         folder (a Stash category above all) can take a minute to list. Without a playlist the viewer is
         shown the selected item with win.toggle-viewer while it is closed and with cursor.activate while
         it is showing something else (toggle-viewer would only hide it); with one, rsimgv's playlist is
-        replaced by the command's queue and playing starts from the opened item (playlist.play, then
-        stepping to it). A video that is paused is set playing. The seek is verified: a player still
+        made the command's queue -- only where the queue differs from the playlist it holds, the
+        playlist is left alone where it does not -- and playing starts from the opened item
+        (playlist.play, then stepping to it). Where the opened item is already showing, it is not
+        loaded again: a changed queue is linked to it (playlist.play on its place in the queue, so
+        the viewer's steps follow the playlist) and a timestamp seeks it where it stands. A video
+        that is paused is set playing. The seek is verified: a player still
         loading can drop an early seek and start from the beginning (or a saved position) instead, so
         seeking waits until the duration is known and is reissued until the position actually reaches
         the timestamp."""
@@ -1798,8 +1806,8 @@ class Plugin:
                 candidates.append(extra)
         state = {"attempts": 0, "navigated": False, "toggled": False, "activated": False,
                  "seek_tries": 0, "play_tries": 0, "seek_issued": False, "seek_seen": 0,
-                 "last_position": None, "playlist_set": False, "played": False,
-                 "finished": False}
+                 "last_position": None, "playlist_set": False, "playlist_changed": False,
+                 "played": False, "finished": False}
 
         def done(result):
             if not state["finished"]:
@@ -1808,6 +1816,7 @@ class Plugin:
 
         def result(opened, applied=False, playing=None, reason=None):
             return {"opened": opened, "timestamp_applied": applied, "playing": playing,
+                    "playlist_changed": state["playlist_changed"],
                     "reason": reason or target.get("fail_reason") or "no-match"}
 
         # Stash told rsimgv to open this file: take focus, so the file opens where the user is
@@ -1906,9 +1915,24 @@ class Plugin:
                 pass
             schedule()
 
+        def showing_target(info):
+            """Whether the viewer already shows the opened item: the same file name in the same
+            folder (its directory, where the viewer names one), so another file that merely
+            shares the name elsewhere is not taken for it."""
+            if not info or info.get("filename") != name:
+                return False
+            directory = info.get("directory")
+            if directory and folder:
+                return str(directory).rstrip("/") == str(folder).rstrip("/")
+            return True
+
         def playlist_stage():
             """Starts the command's queue playing from the opened item: playlist.play once, then step to
-            its place while the viewer is not showing it yet."""
+            its place while the viewer is not showing it yet. Only for an item the viewer does not
+            show yet; one it shows is linked to the queue in attempt, without being loaded again."""
+            if state["attempts"] >= 300:
+                done(result(False))
+                return
             if not state["played"]:
                 state["played"] = True
                 try:
@@ -1930,33 +1954,78 @@ class Plugin:
                     pass
             schedule()
 
+        def playlist_apply(info):
+            """Makes the command's queue the playlist, once: where the playlist already holds those
+            items in that order it is left exactly as it is (only its current item aligned to the
+            opened item, where that item is already showing, so the viewer's steps name it);
+            where it differs it is replaced in one change, which keeps whatever is showing loaded
+            at its new place. No queue in the command never reaches here, so the playlist is then
+            left alone."""
+            try:
+                held = rsimgv.host.call("playlist.get") or {}
+                current_paths = [item.get("path") for item in held.get("items") or []
+                                 if isinstance(item, dict)]
+            except Exception:
+                current_paths = None
+            if current_paths == playlist["paths"]:
+                if showing_target(info):
+                    try:
+                        rsimgv.host.call("playlist.set_current", {"index": playlist["current"]})
+                    except Exception:
+                        pass
+            else:
+                try:
+                    rsimgv.host.call("playlist.replace",
+                                     {"paths": playlist["paths"], "current": playlist["current"]})
+                except Exception:
+                    # An rsimgv without playlist.replace: clear and re-add, then put the
+                    # playlist on the opened item.
+                    rsimgv.host.call("playlist.clear", {})
+                    rsimgv.host.call("playlist.add", {"paths": playlist["paths"]})
+                    try:
+                        rsimgv.host.call("playlist.set_current", {"index": playlist["current"]})
+                    except Exception:
+                        pass
+                state["playlist_changed"] = True
+            state["playlist_set"] = True
+
         def attempt():
+            if state["finished"]:
+                return False
             if self.ws is None or self.ws.stopped:
                 done(result(False))
                 return False
             state["attempts"] += 1
             try:
+                info = view_info()
+                already = showing_target(info)
                 if playlist and not state["playlist_set"]:
                     try:
-                        rsimgv.host.call("playlist.clear", {})
-                        rsimgv.host.call("playlist.add", {"paths": playlist["paths"]})
-                        state["playlist_set"] = True
+                        playlist_apply(info)
                     except Exception:
                         retry()
                         return False
                     schedule()
                     return False
-                info = view_info()
-                if playlist and not state["played"]:
-                    # The viewer must show the playlist, not the folder the file happens to sit in:
-                    # play the playlist first, even when the viewer already shows this file. Taking
-                    # the seek shortcut here would leave the folder's items under the viewer's step.
-                    playlist_stage()
-                    return False
-                if info.get("filename") == name:
+                if already:
+                    # The opened item is already showing, loaded and playing where it stands:
+                    # load nothing again. With a queue, link it to the playlist first
+                    # (playlist.play on its place there -- the playlist was aligned to it above,
+                    # or replaced with it current -- so the viewer's previous/next steps follow
+                    # the playlist's items, not the folder's); then a timestamp seeks it here.
+                    if playlist and not state["played"]:
+                        state["played"] = True
+                        try:
+                            rsimgv.host.call("actions.run", {"name": "playlist.play"})
+                        except Exception:
+                            pass
+                        schedule()
+                        return False
                     seek_stage(info)
                     return False
                 if playlist:
+                    # Not showing the opened item yet: the playlist takes the viewer over and
+                    # playing starts from its place in the queue.
                     playlist_stage()
                     return False
                 if not state["navigated"]:
@@ -1974,7 +2043,7 @@ class Plugin:
                     retry()
                     return False
                 info = view_info()
-                if info.get("filename") == name:
+                if showing_target(info):
                     schedule()
                 elif info and not state["activated"]:
                     state["activated"] = True

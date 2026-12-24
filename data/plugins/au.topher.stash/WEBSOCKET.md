@@ -390,7 +390,7 @@ decline -- an unanswered command is invisible to the user:
 | `path`, `uri` | Where the receiver opened it from, when it knows: its local `path` and/or its own `uri` for the item. Either may be absent/`null`. |
 | `timestamp_applied` | Whether a requested `timestamp` was actually sought to. `false` when none was requested, the media is a picture, or the seek failed/was clamped away -- `opened` stays `true` regardless. A timestamp past the end is the receiver's player to clamp; report what happened. |
 | `playing` | Whether the opened media is playing when the receiver answers: `true`/`false` for a video (the receiver begins playing a video it opens, unpausing one that was paused), `null` for a picture. |
-| `playlist` | Present when a `playlist` was sent: `{count, current, skipped}` -- the queue as the receiver set it: how many items it holds, the index playing started from, and how many sent items resolved nowhere and were dropped. |
+| `playlist` | Present when a `playlist` was sent: `{count, current, skipped, changed}` -- the queue as the receiver set it: how many items it holds, the index playing started from, how many sent items resolved nowhere and were dropped, and whether the receiver's playlist items were changed for it (where it already held that queue, they are not). |
 | `reason` | Present when `opened` is `false`: `"no-match"` (no item answers to the locator), `"ambiguous"` (several do and narrowing by path/size did not settle it), or `"not-found"` (a kind/id was named that the receiver does not have -- a stale id). **Do not guess** between candidates; `opened: false` is a normal outcome, answered as a result, not an error. |
 
 An `error` response is for a command that could not be carried out at all or was malformed:
@@ -437,10 +437,15 @@ broadcast. rsimgv resolves the locator in the same precedence:
   by path (and `size`) and opens a match as above. Neither: `{opened: false, reason: "no-match"}`.
 - **`timestamp`:** after opening, rsimgv seeks the viewer to it and reports
   `timestamp_applied` honestly (a picture never applies).
-- **`playlist`:** rsimgv's playlist is **replaced** by the resolved queue (its previous
-  contents are gone), playing begins from the opened item at its place in the queue, and the
-  reply's `playlist` reports `{count, current, skipped}`. With no `playlist`, the playlist is
-  left as it is.
+- **`playlist`:** where the resolved queue differs from rsimgv's playlist, the playlist is
+  **replaced** by it in one change (its previous contents are gone); where the queue is the
+  playlist it already holds, in that order, the playlist is left exactly as it is. Playing
+  begins from the opened item at its place in the queue, and the reply's `playlist` reports
+  `{count, current, skipped, changed}` (`changed` says whether the items were replaced). With
+  no `playlist`, the playlist is left as it is. Where the opened item is already the one
+  showing, it is not loaded again either way: it is linked to the queue at its place there --
+  so the viewer's previous/next steps follow the playlist's items, not the folder's -- and a
+  `timestamp` seeks it where it stands.
 - **playing and focus:** opening a video in rsimgv begins playing it (unpausing it if it was
   paused); the reply's `playing` says whether it is playing when rsimgv answers. rsimgv also
   presents its window as it opens, taking focus from Stash -- and Stash's player pauses as its

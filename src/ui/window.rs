@@ -6260,6 +6260,81 @@ pub(crate) mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
+    /// Replacing the playlist while the viewer shows one of its items, from the folder, leaves that
+    /// item loaded, and playing the playlist then links it without loading it again: the viewer's
+    /// own steps and the playlist's follow the playlist from there. Replacing it with the queue it
+    /// already holds changes nothing.
+    fn playlist_replace_links_the_showing_item(app: &adw::Application, settings: &Settings) {
+        let root = std::env::temp_dir().join(format!("rsimgv-playlist-replace-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let (alpha, gamma) = (root.join("alpha"), root.join("gamma"));
+        let pixbuf = gtk::gdk_pixbuf::Pixbuf::new(gtk::gdk_pixbuf::Colorspace::Rgb, false, 8, 8, 8).unwrap();
+        for folder in [&alpha, &gamma] {
+            fs::create_dir_all(folder).unwrap();
+            for name in ["one.png", "two.png"] {
+                pixbuf.savev(folder.join(name), "png", &[]).unwrap();
+            }
+        }
+        playlist::with(|list| list.clear());
+
+        let window = Window::new(app, settings);
+        let viewer = window.imp().viewer.clone();
+        window.navigate(&crate::vfs::Location::local(&alpha));
+        let browse = window.active_browse().unwrap();
+        wait_for("the folder to list", || browse.media_paths().len() == 2);
+        let shows = |path: &Path| viewer.shown_item().is_some_and(|item| item.path.as_local_path() == Some(path));
+        let current = || playlist::with(|list| list.current());
+        let loads = Rc::new(Cell::new(0));
+        viewer.connect_item_changed({
+            let loads = loads.clone();
+            move |_, _| loads.set(loads.get() + 1)
+        });
+
+        // The folder's item is showing, not the playlist's.
+        window.open_viewer(&browse, &crate::vfs::Location::local(&alpha.join("one.png")));
+        assert!(window.viewer_is_open() && !window.imp().playlist_playing.get());
+        wait_for("the folder's item", || shows(&alpha.join("one.png")));
+        let loaded = loads.get();
+
+        // A changed queue replaces the playlist in one change, aligned to the showing item, and
+        // leaves both the item and its loading alone.
+        let queue = || vec![
+            crate::vfs::Location::local(&gamma.join("two.png")),
+            crate::vfs::Location::local(&alpha.join("one.png")),
+            crate::vfs::Location::local(&gamma.join("one.png")),
+        ];
+        assert_eq!(window.playlist_replace(queue(), Some(1)), (3, Some(1), true));
+        assert!(shows(&alpha.join("one.png")), "the showing item stays");
+        assert_eq!(loads.get(), loaded, "replacing the playlist does not load anything");
+        assert!(!window.imp().playlist_playing.get(), "the folder's viewing is untouched until the playlist plays");
+
+        // Playing the playlist links the showing item to it without loading it again.
+        window.play_playlist();
+        assert!(window.viewer_is_open() && window.imp().playlist_playing.get());
+        assert!(shows(&alpha.join("one.png")));
+        assert_eq!(current(), Some(1));
+        assert_eq!(loads.get(), loaded, "linking the showing item does not load it again");
+
+        // The viewer's steps and the playlist's follow the playlist, not the folder.
+        viewer.step(true);
+        wait_for("the playlist's next item", || shows(&gamma.join("one.png")) && current() == Some(2));
+        window.step_playlist(false);
+        wait_for("the playlist's previous item", || shows(&alpha.join("one.png")) && current() == Some(1));
+
+        // The same queue again changes no item, and playing the playlist is still a no-op.
+        let loaded = loads.get();
+        assert_eq!(window.playlist_replace(queue(), Some(1)), (3, Some(1), false));
+        window.play_playlist();
+        assert!(shows(&alpha.join("one.png")));
+        assert_eq!(loads.get(), loaded);
+
+        playlist::with(|list| list.clear());
+        window.playlist_changed();
+        window.destroy();
+        let _ = fs::remove_file(playlist::file());
+        let _ = fs::remove_dir_all(&root);
+    }
+
     /// While folders remember their sorts the sort menu changes only the folder shown, and the others use the default.
     fn folders_remember_their_sorts(app: &adw::Application, settings: &Settings) {
         let root = std::env::temp_dir().join(format!("rsimgv-sorts-{}", std::process::id()));
@@ -6374,6 +6449,7 @@ pub(crate) mod tests {
         viewer_steps_between_folders(&app, &settings);
         viewer_toggle_keeps_the_item(&app, &settings);
         playlist_plays_apart_from_browsing(&app, &settings);
+        playlist_replace_links_the_showing_item(&app, &settings);
         playlist_menu_actions(&app, &settings);
         context_actions_work(&app, &settings);
         properties_open_for_the_selection(&app, &settings);
