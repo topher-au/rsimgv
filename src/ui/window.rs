@@ -4045,10 +4045,16 @@ impl Window {
         Ok(path)
     }
 
+    /// Says that the screenshot was saved to the file at `path`, on a second line kept to one line.
+    fn notify_screenshot_saved(&self, path: &std::path::Path) {
+        let detail = path.display().to_string();
+        self.messages().show(Message::notification("Saved screenshot to file:").detail(detail));
+    }
+
     /// Saves the viewer's picture or video frame as a PNG in the screenshot folder, and says where it went.
     fn save_screenshot(&self) {
         match self.write_screenshot() {
-            Ok(path) => self.notify(&format!("Saved screenshot {}", path.display())),
+            Ok(path) => self.notify_screenshot_saved(&path),
             Err(err) => self.notify_error(&err),
         }
     }
@@ -4060,7 +4066,7 @@ impl Window {
             return;
         };
         self.clipboard().set_texture(&texture);
-        self.notify("Copied screenshot to the clipboard");
+        self.notify("Saved screenshot to clipboard");
     }
 
     /// Saves the viewer's picture or video frame as a PNG in the screenshot folder and opens it in a new tab.
@@ -4069,7 +4075,9 @@ impl Window {
             Ok(path) => {
                 if !self.open_path(&Location::local(&path), Destination::NewTab { activate: true }, false) {
                     self.notify_error(&format!("Cannot open the screenshot {}", path.display()));
+                    return;
                 }
+                self.notify_screenshot_saved(&path);
             }
             Err(err) => self.notify_error(&err),
         }
