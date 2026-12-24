@@ -112,6 +112,11 @@ thumbnail-bar .thumbnail-bar-header {
   padding: 12px 16px;
 }
 
+// The image editor's crop toolbar, shown in the top child of its toolbar view above the picture.
+.image-edit-crop-toolbar {
+  padding: 8px 12px;
+}
+
 thumbnail-bar.dragging {
   opacity: 0.6;
 }

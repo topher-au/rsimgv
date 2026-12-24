@@ -185,8 +185,126 @@
         <property name="hexpand">true</property>
         <property name="vexpand">true</property>
     <child>
-      <object class="GtkBox" id="body">
+      <object class="AdwToolbarView" id="editor_toolbar_view">
+        <property name="hexpand">true</property>
         <property name="vexpand">true</property>
+            <child type="top">
+              <object class="GtkBox" id="crop_toolbar">
+                <property name="visible">false</property>
+                <property name="orientation">vertical</property>
+                <property name="spacing">8</property>
+                <style><class name="image-edit-crop-toolbar"/><class name="numeric"/></style>
+                <child>
+                  <object class="GtkBox" id="crop_fields">
+                    <property name="orientation">horizontal</property>
+                    <property name="halign">center</property>
+                    <property name="spacing">8</property>
+                    <child>
+                      <object class="GtkLabel"><property name="label">X</property><property name="tooltip-text">Left edge of the crop, in pixels</property></object>
+                    </child>
+                    <child>
+                      <object class="GtkSpinButton" id="crop_x">
+                        <property name="adjustment">
+                          <object class="GtkAdjustment">
+                            <property name="lower">0</property><property name="upper">1</property><property name="step-increment">1</property>
+                          </object>
+                        </property>
+                        <property name="numeric">true</property>
+                        <property name="digits">0</property>
+                        <property name="width-chars">5</property>
+                        <property name="tooltip-text">Left edge of the crop, in pixels</property>
+                      </object>
+                    </child>
+                    <child>
+                      <object class="GtkLabel"><property name="label">Y</property><property name="tooltip-text">Top edge of the crop, in pixels</property></object>
+                    </child>
+                    <child>
+                      <object class="GtkSpinButton" id="crop_y">
+                        <property name="adjustment">
+                          <object class="GtkAdjustment">
+                            <property name="lower">0</property><property name="upper">1</property><property name="step-increment">1</property>
+                          </object>
+                        </property>
+                        <property name="numeric">true</property>
+                        <property name="digits">0</property>
+                        <property name="width-chars">5</property>
+                        <property name="tooltip-text">Top edge of the crop, in pixels</property>
+                      </object>
+                    </child>
+                    <child>
+                      <object class="GtkLabel"><property name="label">Width</property></object>
+                    </child>
+                    <child>
+                      <object class="GtkSpinButton" id="crop_w">
+                        <property name="adjustment">
+                          <object class="GtkAdjustment">
+                            <property name="lower">0</property><property name="upper">1</property><property name="step-increment">1</property>
+                          </object>
+                        </property>
+                        <property name="numeric">true</property>
+                        <property name="digits">0</property>
+                        <property name="width-chars">5</property>
+                        <property name="tooltip-text">Width of the crop, in pixels</property>
+                      </object>
+                    </child>
+                    <child>
+                      <object class="GtkLabel"><property name="label">Height</property></object>
+                    </child>
+                    <child>
+                      <object class="GtkSpinButton" id="crop_h">
+                        <property name="adjustment">
+                          <object class="GtkAdjustment">
+                            <property name="lower">0</property><property name="upper">1</property><property name="step-increment">1</property>
+                          </object>
+                        </property>
+                        <property name="numeric">true</property>
+                        <property name="digits">0</property>
+                        <property name="width-chars">5</property>
+                        <property name="tooltip-text">Height of the crop, in pixels</property>
+                      </object>
+                    </child>
+                    <child>
+                      <object class="GtkSeparator">
+                        <property name="orientation">vertical</property>
+                        <property name="margin-start">2</property>
+                        <property name="margin-end">2</property>
+                      </object>
+                    </child>
+                    <child>
+                      <object class="GtkLabel"><property name="label">Aspect ratio</property></object>
+                    </child>
+                    <child>
+                      <object class="GtkDropDown" id="crop_aspect">
+                        <property name="tooltip-text">Shape of the crop</property>
+                      </object>
+                    </child>
+                  </object>
+                </child>
+                <child>
+                  <object class="GtkBox" id="crop_buttons">
+                    <property name="orientation">horizontal</property>
+                    <property name="halign">center</property>
+                    <property name="spacing">8</property>
+                    <child>
+                      <object class="GtkButton" id="crop_cancel_button">
+                        <property name="label">Cancel</property>
+                        <property name="tooltip-text">Stop cropping without changing the picture</property>
+                      </object>
+                    </child>
+                    <child>
+                      <object class="GtkButton" id="crop_apply_button">
+                        <property name="label">Apply Crop</property>
+                        <style><class name="suggested-action"/></style>
+                      </object>
+                    </child>
+                  </object>
+                </child>
+              </object>
+            </child>
+        <property name="content">
+          <object class="GtkBox" id="body">
+            <property name="hexpand">true</property>
+            <property name="vexpand">true</property>
     <child>
       <!-- The elements over the item are clipped to the item's frame, so one that is too big for it stays inside the widget. -->
       <object class="GtkOverlay" id="overlay">
@@ -221,126 +339,12 @@
             </child>
           </object>
         </child>
-        <child type="overlay">
-          <object class="GtkBox" id="crop_toolbar">
-            <property name="visible">false</property>
-            <property name="orientation">vertical</property>
-            <property name="halign">center</property>
-            <property name="valign">end</property>
-            <property name="margin-bottom">24</property>
-            <property name="spacing">8</property>
-            <style><class name="crop-actions"/><class name="numeric"/></style>
-            <child>
-              <object class="GtkBox" id="crop_fields">
-                <property name="orientation">horizontal</property>
-                <property name="halign">center</property>
-                <property name="spacing">8</property>
-                <child>
-                  <object class="GtkLabel"><property name="label">X</property><property name="tooltip-text">Left edge of the crop, in pixels</property></object>
-                </child>
-                <child>
-                  <object class="GtkSpinButton" id="crop_x">
-                    <property name="adjustment">
-                      <object class="GtkAdjustment">
-                        <property name="lower">0</property><property name="upper">1</property><property name="step-increment">1</property>
-                      </object>
-                    </property>
-                    <property name="numeric">true</property>
-                    <property name="digits">0</property>
-                    <property name="width-chars">5</property>
-                    <property name="tooltip-text">Left edge of the crop, in pixels</property>
-                  </object>
-                </child>
-                <child>
-                  <object class="GtkLabel"><property name="label">Y</property><property name="tooltip-text">Top edge of the crop, in pixels</property></object>
-                </child>
-                <child>
-                  <object class="GtkSpinButton" id="crop_y">
-                    <property name="adjustment">
-                      <object class="GtkAdjustment">
-                        <property name="lower">0</property><property name="upper">1</property><property name="step-increment">1</property>
-                      </object>
-                    </property>
-                    <property name="numeric">true</property>
-                    <property name="digits">0</property>
-                    <property name="width-chars">5</property>
-                    <property name="tooltip-text">Top edge of the crop, in pixels</property>
-                  </object>
-                </child>
-                <child>
-                  <object class="GtkLabel"><property name="label">Width</property></object>
-                </child>
-                <child>
-                  <object class="GtkSpinButton" id="crop_w">
-                    <property name="adjustment">
-                      <object class="GtkAdjustment">
-                        <property name="lower">0</property><property name="upper">1</property><property name="step-increment">1</property>
-                      </object>
-                    </property>
-                    <property name="numeric">true</property>
-                    <property name="digits">0</property>
-                    <property name="width-chars">5</property>
-                    <property name="tooltip-text">Width of the crop, in pixels</property>
-                  </object>
-                </child>
-                <child>
-                  <object class="GtkLabel"><property name="label">Height</property></object>
-                </child>
-                <child>
-                  <object class="GtkSpinButton" id="crop_h">
-                    <property name="adjustment">
-                      <object class="GtkAdjustment">
-                        <property name="lower">0</property><property name="upper">1</property><property name="step-increment">1</property>
-                      </object>
-                    </property>
-                    <property name="numeric">true</property>
-                    <property name="digits">0</property>
-                    <property name="width-chars">5</property>
-                    <property name="tooltip-text">Height of the crop, in pixels</property>
-                  </object>
-                </child>
-                <child>
-                  <object class="GtkSeparator">
-                    <property name="orientation">vertical</property>
-                    <property name="margin-start">2</property>
-                    <property name="margin-end">2</property>
-                  </object>
-                </child>
-                <child>
-                  <object class="GtkLabel"><property name="label">Aspect ratio</property></object>
-                </child>
-                <child>
-                  <object class="GtkDropDown" id="crop_aspect">
-                    <property name="tooltip-text">Shape of the crop</property>
-                  </object>
-                </child>
+      </object>
+    </child>
               </object>
-            </child>
-            <child>
-              <object class="GtkBox" id="crop_buttons">
-                <property name="orientation">horizontal</property>
-                <property name="halign">center</property>
-                <property name="spacing">8</property>
-                <child>
-                  <object class="GtkButton" id="crop_cancel_button">
-                    <property name="label">Cancel</property>
-                    <property name="tooltip-text">Stop cropping without changing the picture</property>
-                  </object>
-                </child>
-                <child>
-                  <object class="GtkButton" id="crop_apply_button">
-                    <property name="label">Apply Crop</property>
-                    <style><class name="suggested-action"/></style>
-                  </object>
-                </child>
-              </object>
-            </child>
+            </property>
           </object>
         </child>
-      </object>
-    </child>
-      </object>
-    </child>
     <child>
       <object class="GtkBox" id="status_bar">
         <property name="visible">false</property>
