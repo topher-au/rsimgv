@@ -495,11 +495,14 @@ fn load_entry(index: usize) {
         manifest::Runtime::Python => {
             #[cfg(feature = "python")]
             {
-                let loaded = MANAGER.with(|manager| {
+                // Clone what loading needs and drop the borrow before calling Python: activate() may call
+                // back into the app (ui.timeout_add tracks its source in the manager), which needs it free.
+                let (manifest, dir, generation) = MANAGER.with(|manager| {
                     let manager = manager.borrow();
                     let entry = &manager.entries[index];
-                    python::load_plugin(&entry.manifest, &entry.dir, entry.generation)
+                    (entry.manifest.clone(), entry.dir.clone(), entry.generation)
                 });
+                let loaded = python::load_plugin(&manifest, &dir, generation);
                 MANAGER.with(|manager| {
                     let mut manager = manager.borrow_mut();
                     let entry = &mut manager.entries[index];
