@@ -329,25 +329,6 @@ does not wait; it reports errors as window notifications.
 
 `au.topher.zip-archives` opens `.zip` and `.cbz` files as folders. See its README.
 
-## Bundled Stash plugin
-
-`au.topher.stash` serves a [Stash](https://github.com/stashapp/stash) server's scenes, images, galleries,
-performers, studios and tags under `stash:///`, listed under Locations in the sidebar. Set the server address and API
-key in its settings. What rsimgv holds of a file — its rating, views, time watched and favourite — is the truth and is
-sent to the matching scene, replacing what the server holds, a favourite as a `Favourite` tag; the **Export all data to
-Stash** button in its settings sends everything at once. A scene's or image's tags and performers are shown in the
-status bar and the browse tooltip, and the **Edit Tags** and **Edit Performers** actions change them on the server;
-for a file on this computer that the server also has, they are looked up by oshash the same way. A scene's or image's
-title is likewise shown for such a file in place of its file name, in the browse view, the playlist and the thumbnail
-bar, where remote titles are shown: the **Toggle Remote Titles** action and the *Show remote titles* setting turn that
-off. Titles and the rest of what the server says are asked for in batches and kept locally for a week, so a folder
-already asked about shows them at once. The **Edit Properties** action changes a scene's or image's title, code,
-details, director or photographer, date, URLs and organized flag on the server. A scene's cover image is shown as its
-thumbnail where no frame was chosen for it locally, and a frame chosen locally is sent to the server as its cover.
-A file that is also on this computer, at the server's path and with the same oshash, is read from disk.
-Other videos play from the server directly, with the key in the address given to the player and
-`ffmpeg`. See the plugin's README for the layout and limits.
-
 ## Bundled LLM Screenshot plugin
 
 Configuration is on the Plugins page or in

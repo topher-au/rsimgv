@@ -97,11 +97,11 @@ Playback via libmpv (or GTK/GStreamer): play/pause, seek by time, frame or chapt
 ### Plugins
 
 - Python plugins add actions and keybindings, menus, sidebar/viewer panels, settings, events and whole
-  filesystems of their own (the bundled ones serve `zip://` archives and a Stash server's `stash://`).
+  filesystems of their own (the bundled Zip Archives plugin serves `zip://`).
 - Off until enabled in **Preferences → Plugins**, where their settings live; reloading while developing is
   opt-in under the **Advanced** tab.
-- Bundled plugins open archives, browse and sync Stash, describe and upscale pictures, chat about them with
-  voice and serve the SVP socket — see the table under
+- Bundled plugins open archives, describe and upscale pictures, chat about them with voice and serve the SVP
+  socket — see the table under
   [Plugins and automation](#plugins-and-automation).
 - Around them, shell scripts run on the current item, and remote control over Unix socket, TCP or HTTP with
   an Open WebUI tool in [`clients/open-webui`](clients/open-webui) lets other programs drive the app.
